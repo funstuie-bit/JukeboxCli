@@ -27,6 +27,11 @@ import { CommandPalette } from "./components/CommandPalette";
 import { ListeningTools } from "./components/ListeningTools";
 import { MouseRow } from "./components/MouseRow";
 import { watchLifecycle } from "../player/lifecycle";
+import { startControlServer } from "../player/control-socket";
+import { createTrackNotifier } from "../player/notify";
+import { startMprisBridge } from "../player/mpris";
+import { searchMusic } from "../sources/music";
+import { fuzzyFilter } from "../util/fuzzy";
 import { Playback, type PlaybackState } from "../player/playback";
 import { closeFullscreenVisualizer } from "../player/fullscreen-visualizer";
 import { createStreamResolver } from "../player/resolve";
@@ -35,6 +40,11 @@ import { Listen } from "./sections/Listen";
 import { readSession, persistListeningSession } from "../player/session";
 import { existsSync } from "node:fs";
 import { PlayHistory } from "../player/history";
+import { SavedPlaylistsStore, WatchLaterStore } from "../player/saved-lists";
+import { PodcastStore } from "../sources/podcasts";
+import { MediaServerStore } from "../sources/media-server";
+import { Podcasts } from "./sections/Podcasts";
+import { Servers } from "./sections/Servers";
 import {
   StoreContext,
   type CaptureMode,
@@ -76,6 +86,10 @@ interface Boot {
   queue: DownloadQueue;
   playback: Playback;
   history: PlayHistory;
+  watchLater: WatchLaterStore;
+  savedPlaylists: SavedPlaylistsStore;
+  podcasts: PodcastStore;
+  mediaServers: MediaServerStore;
   session?: ReturnType<typeof persistListeningSession>;
 }
 
@@ -88,6 +102,10 @@ function Content({ section }: { section: Section }) {
       return <Discover key="music" />;
     case "videos":
       return <Discover key="videos" videos />;
+    case "podcasts":
+      return <Podcasts />;
+    case "servers":
+      return <Servers />;
     case "player":
       return <NowPlayingView embedded />;
     case "queue":
@@ -105,7 +123,7 @@ function Content({ section }: { section: Section }) {
   }
 }
 
-export function App({ initialAdd, initialOverrides }: { initialAdd?: string; initialOverrides?: Partial<Config> } = {}) {
+export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?: string; initialPlay?: string; initialOverrides?: Partial<Config> } = {}) {
   // Own bracketed paste for the whole session. Specific text fields subscribe
   // separately; elsewhere a paste must never be interpreted as app shortcuts.
   usePaste(() => {});
@@ -173,6 +191,35 @@ export function App({ initialAdd, initialOverrides }: { initialAdd?: string; ini
   const [pendingPlayerAction, setPendingPlayerAction] = useState<string>();
   const [lifecycleStatus, setLifecycleStatus] = useState("Platform events not active");
   const [systemLowPower, setSystemLowPower] = useState(false);
+  useEffect(() => {
+    if (!boot || process.env.NODE_ENV === "test") return;
+    let closeCtl: (() => void) | undefined;
+    let disposed = false;
+    void startControlServer(boot.playback).then(s => {
+      if (disposed) s.close();
+      else closeCtl = s.close;
+    }).catch(() => {});
+    const stopMpris = startMprisBridge(boot.playback);
+    return () => {
+      disposed = true;
+      closeCtl?.();
+      stopMpris();
+    };
+  }, [boot]);
+  useEffect(() => {
+    if (!boot) return;
+    const notifier = createTrackNotifier();
+    const onState = (s: PlaybackState) => {
+      if (!s.loading && !s.error && !s.paused && s.track) {
+        notifier.notify(s.track, config?.desktopNotifications === true, config?.lowPower === true || systemLowPower);
+      }
+    };
+    boot.playback.on("state", onState);
+    return () => {
+      boot.playback.off("state", onState);
+      notifier.dispose();
+    };
+  }, [boot, config?.desktopNotifications, config?.lowPower, systemLowPower]);
   useEffect(() => {
     if (!boot || config?.lifecycle === false) { setLifecycleStatus("Platform events off"); setSystemLowPower(false); return; }
     return watchLifecycle(event => {
@@ -251,12 +298,22 @@ export function App({ initialAdd, initialOverrides }: { initialAdd?: string; ini
       // Library is now the source of truth, so drop the legacy yt-dlp archive.
       void fs.rm(legacyArchiveFile, { force: true }).catch(() => {});
       const binaries = await ensureBinaries(setStatus, cfg.ytdlpChannel ?? "nightly", cfg.ytdlpProvider);
-      const playback = new Playback(binaries.mpv, undefined, createStreamResolver(async () => sessionConfig.get()));
+      const mediaServers = await MediaServerStore.load();
+      const podcasts = await PodcastStore.load();
+      const playback = new Playback(binaries.mpv, undefined, createStreamResolver(async () => sessionConfig.get(), id => mediaServers.get(id)));
       await playback.setEqualizer(cfg.equalizer ?? { enabled: false, gains: [] });
+      await playback.setReplayGain(cfg.replayGain ?? "off").catch(() => {});
+      await playback.setLoudnessNorm(cfg.loudnessNorm === true).catch(() => {});
+      await playback.setSpeed(cfg.playbackSpeed ?? 1).catch(() => {});
+      playback.setSleepFade(cfg.sleepFade !== false);
+      playback.setSponsorBlock(cfg.sponsorBlock ?? { enabled: false, categories: ["sponsor", "intro", "outro", "selfpromo"] });
+      playback.setAutoplayEnabled(cfg.autoplaySimilar === true);
 
       // Recently played: record every track the player actually starts,
       // including auto-advance and next/prev, not just explicit picks.
       const history = await PlayHistory.load();
+      const watchLater = await WatchLaterStore.load();
+      const savedPlaylists = await SavedPlaylistsStore.load();
       let lastPlayedId: string | undefined;
 
       const session = readSession();
@@ -368,7 +425,7 @@ export function App({ initialAdd, initialOverrides }: { initialAdd?: string; ini
       }
       await sessionConfig.save(cfg);
       setConfigState(cfg);
-      setBoot({ library, binaries, queue, playback, history, session: persistListeningSession(playback) });
+      setBoot({ library, binaries, queue, playback, history, watchLater, savedPlaylists, podcasts, mediaServers, session: persistListeningSession(playback) });
       void logEvent("app", "Session ready");
       // Silent drift hygiene (drop dead entries + dupes) runs behind the
       // first paint: a full music-dir walk on a big library kept the user on
@@ -395,6 +452,18 @@ export function App({ initialAdd, initialOverrides }: { initialAdd?: string; ini
         setSection("download");
         setRegion("content");
         setPendingAdd(initialAdd);
+      } else if (initialPlay) {
+        setSection("player");
+        setRegion("content");
+        const localMatch = fuzzyFilter(initialPlay, library.all(), t => [t.title, t.artist, t.album])[0];
+        if (localMatch) {
+          void playback.selectTrack(localMatch, [localMatch]).catch(() => {});
+        } else {
+          void searchMusic(initialPlay, "song").then(res => {
+            const first = res.items.find(i => i.track)?.track;
+            if (first) void playback.selectTrack(first, [first]).catch(() => {});
+          }).catch(() => {});
+        }
       }
     })()
       .catch((e: unknown) =>
@@ -512,7 +581,13 @@ export function App({ initialAdd, initialOverrides }: { initialAdd?: string; ini
       if (input === "Y") {
         setNowPlayingView(false); setSection("videos"); setRegion("content"); return;
       }
-      if (input === "o") {
+      if (input === "K" && uiCaptureMode === "none") {
+        setNowPlayingView(false); setSection("podcasts"); setRegion("content"); return;
+      }
+      if (input === "J" && uiCaptureMode === "none") {
+        setNowPlayingView(false); setSection("servers"); setRegion("content"); return;
+      }
+      if (input === "o" && !(section === "podcasts" && region === "content")) {
         setNowPlayingView(false); setSection("listen"); setRegion("content");
         setOpenUrlRequest(n => n + 1);
         return;
@@ -614,7 +689,7 @@ export function App({ initialAdd, initialOverrides }: { initialAdd?: string; ini
           if (
             section === "playlists" ||
             section === "download" ||
-            section === "history" || section === "videos" || section === "discover" || section === "listen"
+            section === "history" || section === "videos" || section === "discover" || section === "listen" || section === "podcasts" || section === "servers"
           )
             return;
           setSection(section === "home" ? "discover" : "library");
@@ -674,6 +749,10 @@ export function App({ initialAdd, initialOverrides }: { initialAdd?: string; ini
       queue: boot.queue,
       playback: boot.playback,
       history: boot.history,
+      watchLater: boot.watchLater,
+      savedPlaylists: boot.savedPlaylists,
+      podcasts: boot.podcasts,
+      mediaServers: boot.mediaServers,
       section,
       setSection,
       // While the cheatsheet or the Now Playing view is up, no pane owns the

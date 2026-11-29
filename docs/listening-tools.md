@@ -101,6 +101,24 @@ Physical lid/headphone/Bluetooth acceptance and Linux device behaviour still nee
 testing on the relevant hardware; they cannot be inferred from a Mac unit suite.
 
 Interaction inspiration: [Musinator](https://github.com/smanookian/musinator),
-[TubeTUI](https://github.com/polblancoo/tubetui) and
-[Cloofy](https://github.com/parda21/cloofy). Implemented independently using the
-existing JukeboxCli/mpv engine; no upstream source or artwork copied.
+[TubeTUI](https://github.com/polblancoo/tubetui),
+[Cloofy](https://github.com/parda21/cloofy),
+[pova](https://github.com/P0r0ro/pova),
+[SoulWave](https://github.com/AquaA1/SoulWave) and
+[Phaenna](https://github.com/abdullah-binmadhi/Phaenna). Implemented independently
+using the existing JukeboxCli/mpv engine; no upstream source or artwork copied.
+
+## Post-1.9.0 source preview additions
+
+- **ReplayGain & loudness normalisation:** `off`/`track`/`album` ReplayGain for local
+  tags, plus an opt-in `@jukebox-norm` dynamic loudness filter stage that never
+  overwrites `@jukebox-eq` or spectrum analysis pipes.
+- **Playback speed & sleep fade:** `0.5×`–`2.0×` pitch-locked speed (`←`/`→` in
+  Listening tools or Commands; live radio stays at `1×`) and a 10-second sleep-timer
+  fade-out that restores configured volume when paused.
+- **Tracks, PiP & SponsorBlock:** switch live `mpv` audio/subtitle tracks and toggle
+  Picture-in-Picture (`ontop`) from Commands or Listening tools; opt-in SponsorBlock
+  auto-skip (off by default, read-only public video-ID lookup, undo via `Ctrl+K`).
+- **Remote CLI, notifications & Linux MPRIS2:** `jukeboxcli --ctl play|pause|toggle|next|prev|stop|status [--json]`,
+  `jukeboxcli --bar` (Waybar/Omarchy JSON), `jukeboxcli --play "<query>"`, opt-in
+  debounced desktop track notifications, and a scoped Linux MPRIS2 helper.

@@ -1,5 +1,34 @@
 # Roadmap
 
+## Implemented in source preview — post-1.9.0 upgrades (Stages 1–6)
+
+Implemented on `soundstu/upgrades-v2` (not yet released; published stable Latest /
+Homebrew remains **1.9.0**). Independent TypeScript/mpv implementations inspired by
+Phaenna, pova, SoulWave, Musinator and Cloofy; no upstream source or assets copied.
+
+- [x] **Stage 1 — Audio & sleep polish:** ReplayGain (`off`/`track`/`album`), separate
+  bypass-default `@jukebox-norm` loudness filter, `0.5×`–`2.0×` pitch-locked playback
+  speed (live-radio safe), and 10-second sleep-timer volume fade-out with restoration.
+- [x] **Stage 2 — Lyrics & expanded themes:** per-song sync offsets (`[`/`]`/`{`/`}`/`\`),
+  full-screen lyrics mode (`e`), explicit local `.lrc` saving (`s`), plus Catppuccin
+  Mocha, Tokyo Night, Rosé Pine, Gruvbox Dark, Nord and Dracula palettes with WCAG
+  contrast checks.
+- [x] **Stage 3 — Video & SponsorBlock:** prefer original creator audio over AI dubs,
+  live `mpv` audio/subtitle track picker, Picture-in-Picture (`ontop`), and opt-in
+  read-only SponsorBlock auto-skip with category toggles and undo.
+- [x] **Stage 4 — Discovery & saved lists:** signed-out YouTube Music Quick Picks &
+  Moods (`M`), Song Radio and opt-in end-of-queue Autoplay, debounced search
+  suggestions, local Watch Later (`w`) and Save Queue as Playlist (`S`).
+- [x] **Stage 5 — Podcasts & Music Servers:** Podcasts (`K`, Apple Podcasts + RSS/Atom
+  feeds reusing resume/speed) and read-only Navidrome/Jellyfin/Subsonic servers (`J`)
+  with mode-`0600` token storage and credential-free session/history metadata.
+- [x] **Stage 6 — Desktop hooks:** profile-scoped remote-control CLI (`--ctl`, `--bar`,
+  `--play`), opt-in debounced desktop notifications, scoped Linux MPRIS2 bridge and
+  **Match Omarchy** live theme support.
+- [ ] Physical acceptance on macOS and Linux: live SponsorBlock/PiP, homelab
+  Navidrome/Jellyfin streaming, desktop notifications, MPRIS/`playerctl`, Omarchy
+  theme/bar integration, and Mac/Linux release CI before publication.
+
 ## Shipped in 1.9.0 — player polish and discovery
 
 Plan approved for all six stages; implementation started 12 November 2026.

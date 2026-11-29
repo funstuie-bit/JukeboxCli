@@ -202,6 +202,10 @@ export function footerHints(
         { keys: "o/R", label: "Play URL" }, { keys: "f/t", label: "Save/rename" }, ALWAYS];
     case "videos":
       return [{ keys: "/", label: "Search" }, { keys: "↵", label: "Video" }, { keys: "a", label: "Audio only" }, { keys: "c", label: "Actions" }, ALWAYS];
+    case "podcasts":
+      return [{ keys: "/", label: "Search" }, { keys: "o", label: "RSS URL" }, { keys: "↵", label: "Open/play" }, { keys: "f", label: "Subscribe" }, ALWAYS];
+    case "servers":
+      return [{ keys: "a", label: "Add server" }, { keys: "/", label: "Search" }, { keys: "[ ]", label: "View" }, { keys: "↵", label: "Open/play" }, ALWAYS];
     case "discover":
       return [{ keys: "/", label: "Search" }, { keys: "↵", label: "Stream" },
         { keys: "o", label: "Play URL" }, { keys: "A/P", label: "Queue" }, ALWAYS];

@@ -42,6 +42,13 @@ export function ListeningQueue({ height, width, active, framed = false, controls
       return;
     }
     if (input === "X") { setConfirmClear(true); return; }
+    if (input === "S" && store.savedPlaylists && allEntries.length) {
+      try {
+        const saved = store.savedPlaylists.saveQueue("", allEntries.map(e => e.track));
+        setError(`Saved queue as "${saved.name}" (available in ^K)`);
+      } catch (e) { setError(e instanceof Error ? e.message : "Could not save queue"); }
+      return;
+    }
     if (key.upArrow) setCursor(Math.max(0, selected - 1));
     else if (key.downArrow) setCursor(Math.min(entries.length - 1, selected + 1));
     else if (key.pageUp) setCursor(Math.max(0, selected - rows));

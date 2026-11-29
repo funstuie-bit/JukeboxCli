@@ -138,3 +138,124 @@ export async function searchYouTubeVideos(query: string, signal?: AbortSignal): 
   const youtube = await youtubeClient();
   return cancellable(signal, async () => youtubeVideoPage(await youtube.search(clean, { type: "video" }), clean));
 }
+
+export const QUICK_MUSIC_MOODS = [
+  "Relax",
+  "Focus",
+  "Workout",
+  "Energise",
+  "Commute",
+  "Feel Good",
+  "Chill",
+  "Sleep",
+] as const;
+
+/** Normalise a youtubei.js getUpNext playlist panel into StreamTracks for Song Radio / Autoplay. */
+export function radioTracksFromPanel(panel: any, seedVideoId?: string): StreamTrack[] {
+  const rawItems: unknown[] = Array.isArray(panel?.contents) ? panel.contents : Array.isArray(panel?.items) ? panel.items : [];
+  const seen = new Set<string>(seedVideoId ? [seedVideoId] : []);
+  const out: StreamTrack[] = [];
+  for (const raw of rawItems) {
+    if (out.length >= 25) break;
+    if (!raw || typeof raw !== "object") continue;
+    const r = raw as any;
+    const id = r.video_id ?? r.id ?? r.endpoint?.payload?.videoId;
+    if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{11}$/.test(id) || seen.has(id)) continue;
+    const title = r.title?.toString?.() ?? r.name;
+    if (typeof title !== "string" || !title || title === "[object Object]") continue;
+    seen.add(id);
+    const artist = r.artists?.map((a: any) => a.name).join(", ") ?? r.author?.name ?? r.byline?.toString?.();
+    const candidates = r.thumbnail ?? r.thumbnails ?? r.thumbnail?.contents ?? [];
+    const thumbs = Array.isArray(candidates) ? candidates : [];
+    const thumb = [...thumbs].filter((t: any) => isHttpUrl(t?.url))
+      .sort((a: any, b: any) => (b.width ?? 0) * (b.height ?? 1) - (a.width ?? 0) * (a.height ?? 1))[0]?.url;
+    out.push({
+      kind: "stream",
+      id: `stream:youtube:${id}`,
+      source: "youtube",
+      sourceTrackId: id,
+      title,
+      artist: typeof artist === "string" && artist !== "[object Object]" ? artist : undefined,
+      durationSec: typeof r.duration?.seconds === "number" ? r.duration.seconds : undefined,
+      streamUrl: `https://music.youtube.com/watch?v=${encodeURIComponent(id)}`,
+      thumbnailUrl: isHttpUrl(thumb) ? thumb : undefined,
+      addedAt: new Date().toISOString(),
+    });
+  }
+  return out;
+}
+
+/** Signed-out YouTube Music song radio via Up Next automix. */
+export async function fetchSongRadio(videoId: string, signal?: AbortSignal): Promise<StreamTrack[]> {
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return [];
+  const music = await musicClient();
+  return cancellable(signal, async () => radioTracksFromPanel(await music.getUpNext(videoId, true), videoId));
+}
+
+/** Signed-out YouTube Music Quick Picks / Home feed (never called on startup). */
+export async function fetchMusicQuickPicks(signal?: AbortSignal): Promise<MusicPage> {
+  const music = await musicClient();
+  return cancellable(signal, async () => {
+    const feed = await music.getHomeFeed();
+    const sections: any[] = Array.isArray((feed as any)?.sections) ? (feed as any).sections : [];
+    const items: MusicResult[] = [];
+    const seen = new Set<string>();
+    for (const section of sections.slice(0, 6)) {
+      const contents: unknown[] = Array.isArray(section?.contents) ? section.contents : [];
+      for (const raw of contents) {
+        const res = musicResult(raw, "song");
+        if (res && !seen.has(res.id)) {
+          seen.add(res.id);
+          items.push(res);
+          if (items.length >= 40) break;
+        }
+      }
+      if (items.length >= 40) break;
+    }
+    return { title: "Quick Picks · signed out", items };
+  });
+}
+
+/** Normalise search suggestion lists from YouTube or YouTube Music. */
+export function parseSearchSuggestions(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (value: unknown) => {
+    if (typeof value !== "string") return;
+    const clean = value.replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 120);
+    if (clean && !seen.has(clean.toLowerCase()) && out.length < 6) {
+      seen.add(clean.toLowerCase());
+      out.push(clean);
+    }
+  };
+  for (const item of raw) {
+    if (typeof item === "string") push(item);
+    else if (item && typeof item === "object") {
+      const r = item as any;
+      if (Array.isArray(r.contents)) {
+        for (const sub of r.contents) push(sub?.suggestion?.toString?.() ?? sub?.title?.toString?.() ?? sub?.query);
+      } else {
+        push(r.suggestion?.toString?.() ?? r.title?.toString?.() ?? r.query);
+      }
+    }
+  }
+  return out;
+}
+
+/** Debounced live search autocomplete; returns empty array on offline/error. */
+export async function fetchSearchSuggestions(query: string, videos: boolean, signal?: AbortSignal): Promise<string[]> {
+  const clean = query.trim();
+  if (clean.length < 2) return [];
+  try {
+    const yt = await youtubeClient();
+    return await cancellable(signal, async () => {
+      const raw = videos
+        ? await yt.getSearchSuggestions(clean)
+        : await yt.music.getSearchSuggestions(clean);
+      return parseSearchSuggestions(raw);
+    });
+  } catch {
+    return [];
+  }
+}

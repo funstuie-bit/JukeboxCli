@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { configFile } from "../src/config/paths";
 import { defaultConfig, loadConfig, saveConfig } from "../src/config/config";
-import { nextPlayerTheme, playerPalette, COLOR } from "../src/ui/theme";
+import { nextPlayerTheme, playerPalette, PLAYER_THEMES, COLOR } from "../src/ui/theme";
 
 describe("player appearance persistence", () => {
   it("keeps optional controls opt-in and validates persisted choices", async () => {
@@ -35,6 +35,7 @@ describe("player appearance persistence", () => {
     expect(playerPalette("calm").accent).not.toBe(COLOR.accent);
     expect(playerPalette("lavender").accent).toBe(COLOR.accent);
     expect(new Set(["lavender", "calm", "ember", "ocean", "forest"].map(t => playerPalette(t).accent)).size).toBe(5);
-    expect(nextPlayerTheme("forest")).toBe("lavender");
+    expect(nextPlayerTheme("forest")).toBe("catppuccin");
+    expect(nextPlayerTheme(PLAYER_THEMES.at(-1))).toBe("lavender");
   });
 });

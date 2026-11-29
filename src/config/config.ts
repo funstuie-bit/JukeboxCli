@@ -1,5 +1,7 @@
 import { promises as fs } from "node:fs";
-import { validEqualizer, type Equalizer } from "../player/audio-tools";
+import { validEqualizer, validPlaybackSpeed, validReplayGain, type Equalizer, type ReplayGainMode } from "../player/audio-tools";
+import { clampLyricLead } from "../player/lyrics";
+import { validSponsorBlock, type SponsorBlockConfig } from "../player/sponsorblock";
 import path from "node:path";
 import { parseSpotifyInput } from "../sources/spotify/public";
 import { normalizeSpotifyHandle } from "../sources/spotify/handle";
@@ -16,6 +18,18 @@ import { validBindings, type Bindings } from "../ui/shortcuts";
 
 export interface Config {
   equalizer?: Equalizer;
+  replayGain?: ReplayGainMode;
+  loudnessNorm?: boolean;
+  playbackSpeed?: number;
+  sleepFade?: boolean;
+  /** Prefer creator's original YouTube audio over AI auto-dubbed tracks (default true). */
+  preferOriginalAudio?: boolean;
+  /** Optional ISO language code to prefer for audio tracks (e.g. "en", "es"). */
+  preferredAudioLang?: string;
+  /** Opt-in SponsorBlock auto-skip for non-live YouTube items (off by default). */
+  sponsorBlock?: SponsorBlockConfig;
+  /** Opt-in desktop track-change notifications (off by default). */
+  desktopNotifications?: boolean;
   lowPower?: boolean;
   lifecycle?: boolean;
   downloadEstimates?: boolean;
@@ -24,6 +38,8 @@ export interface Config {
   playerLayout?: "classic" | "clean";
   appearance?: Appearance;
   queueContinuation?: boolean;
+  /** Opt-in Autoplay of similar YouTube Music tracks when a queue finishes (off by default). */
+  autoplaySimilar?: boolean;
   artworkColours?: boolean;
   vimNavigation?: boolean;
   mouseMode?: "off" | "wheel" | "click";
@@ -35,6 +51,8 @@ export interface Config {
   fullscreenAudio?: "player" | "system";
   /** Explicit opt-in to LRCLIB metadata queries while the lyrics panel is open. */
   lyricsOnline?: boolean;
+  /** Optional lyrics lookahead lead time in seconds (0..1.0). */
+  lyricsLeadSec?: number;
   /** Player/queue and navigation chrome palette. */
   playerTheme?: PlayerTheme;
   /** Disable decorative fallback animation (default true). */
@@ -142,12 +160,22 @@ export async function loadConfig(): Promise<Config> {
     const cfg = { ...defaultConfig, ...parsed };
     cfg.browseArtwork = parsed.browseArtwork === true;
     cfg.equalizer = validEqualizer(parsed.equalizer);
+    cfg.replayGain = validReplayGain(parsed.replayGain);
+    cfg.loudnessNorm = parsed.loudnessNorm === true;
+    cfg.playbackSpeed = validPlaybackSpeed(parsed.playbackSpeed);
+    cfg.sleepFade = parsed.sleepFade !== false;
+    cfg.preferOriginalAudio = parsed.preferOriginalAudio !== false;
+    cfg.preferredAudioLang = typeof parsed.preferredAudioLang === "string" && /^[a-z]{2,3}(?:-[a-zA-Z0-9]{2,4})?$/.test(parsed.preferredAudioLang.trim())
+      ? parsed.preferredAudioLang.trim() : undefined;
+    cfg.sponsorBlock = validSponsorBlock(parsed.sponsorBlock);
+    cfg.desktopNotifications = parsed.desktopNotifications === true;
     cfg.lowPower = parsed.lowPower === true;
     cfg.lifecycle = parsed.lifecycle !== false;
     cfg.downloadEstimates = parsed.downloadEstimates === true;
     cfg.playerLayout = parsed.playerLayout === "clean" ? "clean" : "classic";
     cfg.appearance = validAppearance(parsed.appearance);
     cfg.queueContinuation = parsed.queueContinuation === true;
+    cfg.autoplaySimilar = parsed.autoplaySimilar === true;
     cfg.keybindings = validBindings(parsed.keybindings);
     cfg.artworkColours = parsed.artworkColours === true;
     cfg.vimNavigation = parsed.vimNavigation === true;
@@ -157,6 +185,7 @@ export async function loadConfig(): Promise<Config> {
     cfg.fullscreenAudio = parsed.fullscreenAudio === "system" ? "system" : "player";
     cfg.fullscreenPresetPack = isPresetPack(parsed.fullscreenPresetPack) ? parsed.fullscreenPresetPack : "classic";
     cfg.lyricsOnline = parsed.lyricsOnline === true;
+    cfg.lyricsLeadSec = clampLyricLead(parsed.lyricsLeadSec);
     cfg.playerTheme = PLAYER_THEMES.includes(parsed.playerTheme as PlayerTheme) ? parsed.playerTheme as PlayerTheme : "lavender";
     cfg.reducedMotion = typeof parsed.reducedMotion === "boolean" ? parsed.reducedMotion : true;
     cfg.visualizerMode = SPECTRUM_MODES.includes(parsed.visualizerMode as SpectrumMode)

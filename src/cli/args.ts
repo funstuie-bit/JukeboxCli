@@ -2,9 +2,12 @@
 // dashboard". Kept as a pure function so it's trivially testable.
 
 import { isPresetPack, type PresetPack, type DownloadablePack, DOWNLOADABLE_PACKS } from "../player/linux-preset-packs";
+import { CTL_ACTIONS, type CtlAction } from "../player/control-socket";
 import type { Config } from "../config/config";
 
 export type CliCommand =
+  | { kind: "ctl"; action: CtlAction; json?: boolean }
+  | { kind: "bar" }
   | { kind: "install-linux-visualizer" }
   | { kind: "install-preset-pack"; pack?: DownloadablePack }
   | { kind: "preset-pack"; pack: PresetPack }
@@ -12,7 +15,7 @@ export type CliCommand =
   | { kind: "install-visualizer" }
   | { kind: "version" }
   | { kind: "help" }
-  | { kind: "run"; initialAdd?: string; overrides?: Partial<Config> }
+  | { kind: "run"; initialAdd?: string; initialPlay?: string; overrides?: Partial<Config> }
   | { kind: "invalid"; arg: string };
 
 /** Parse a --flag=value or --flag value pair. Returns [flagName, value] or null. */
@@ -75,6 +78,15 @@ function flagToConfig(name: string, value: string): Partial<Config> {
 export function parseCliArgs(argv: string[]): CliCommand {
   const args = argv.filter((a) => a.trim() !== "");
   if (args.length === 0) return { kind: "run" };
+  if (args.length === 1 && args[0] === "--bar") return { kind: "bar" };
+  if (args[0] === "--ctl") {
+    const action = args[1] as CtlAction | undefined;
+    const rest = args.slice(2);
+    const json = rest.length === 1 && rest[0] === "--json";
+    return action && CTL_ACTIONS.includes(action) && (rest.length === 0 || json)
+      ? { kind: "ctl", action, ...(json ? { json: true } : {}) }
+      : { kind: "invalid", arg: "--ctl (expected play|pause|toggle|next|prev|stop|status [--json])" };
+  }
   if (args.length === 1 && args[0] === "--install-linux-visualizer") return { kind: "install-linux-visualizer" };
 
   if (args[0] === "--install-preset-pack") {
@@ -98,6 +110,7 @@ export function parseCliArgs(argv: string[]): CliCommand {
 
   // Walk args: collect flags and the first non-flag (link/handle)
   let initialAdd: string | undefined;
+  let initialPlay: string | undefined;
   const overrides: Partial<Config> = {};
   let i = 0;
 
@@ -111,7 +124,8 @@ export function parseCliArgs(argv: string[]): CliCommand {
     if (arg.startsWith("--")) {
       const parsed = tryParseFlag(args, i);
       if (parsed) {
-        Object.assign(overrides, flagToConfig(parsed.name, parsed.value));
+        if (parsed.name === "play") initialPlay = parsed.value;
+        else Object.assign(overrides, flagToConfig(parsed.name, parsed.value));
         i = parsed.nextIndex;
         continue;
       }
@@ -129,6 +143,7 @@ export function parseCliArgs(argv: string[]): CliCommand {
   return {
     kind: "run",
     initialAdd,
+    ...(initialPlay ? { initialPlay } : {}),
     overrides: Object.keys(overrides).length > 0 ? overrides : undefined,
   };
 }
@@ -138,6 +153,9 @@ export const HELP_TEXT = `JukeboxCli — your music, your queue
 usage
   jukeboxcli                open the player and library
   jukeboxcli <link>         download that song on launch
+  jukeboxcli --play <query> open the player and play a matching song
+  jukeboxcli --ctl <action> control a running instance (play|pause|toggle|next|prev|stop|status [--json])
+  jukeboxcli --bar          print Waybar/Omarchy JSON status (empty when idle)
   jukeboxcli --version      print the version
   jukeboxcli --doctor       read-only installation/tool diagnostics
   jukeboxcli --install-visualizer  optional Mac projectM + Cream of the Crop install

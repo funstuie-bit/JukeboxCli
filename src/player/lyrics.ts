@@ -305,3 +305,103 @@ export function createLyricsService({ fetcher = fetch, cacheFile = path.join(pat
   };
 }
 export const loadLyrics = createLyricsService();
+
+const OFFSET_CAP = 500;
+const OFFSET_FILE = path.join(paths.data, "lyrics-offsets.json");
+export function clampLyricOffset(seconds: number): number {
+  if (!Number.isFinite(seconds)) return 0;
+  return Math.round(Math.max(-30, Math.min(30, seconds)) * 10) / 10;
+}
+export function clampLyricLead(seconds: unknown): number {
+  const n = typeof seconds === "number" ? seconds : Number(seconds);
+  if (!Number.isFinite(n)) return 0;
+  return Math.round(Math.max(0, Math.min(1, n)) * 10) / 10;
+}
+export function createLyricsOffsetStore(file = OFFSET_FILE) {
+  let cache: Record<string, number> | null = null;
+  let chain: Promise<void> = Promise.resolve();
+  const load = async (): Promise<Record<string, number>> => {
+    if (cache) return cache;
+    try {
+      const raw = JSON.parse(await readBounded(file, 256 * 1024));
+      if (raw && raw.version === 1 && raw.offsets && typeof raw.offsets === "object") {
+        const out: Record<string, number> = {};
+        for (const [k, v] of Object.entries(raw.offsets).slice(0, OFFSET_CAP)) {
+          if (typeof v === "number" && Number.isFinite(v) && v !== 0) out[k] = clampLyricOffset(v);
+        }
+        cache = out;
+        return cache;
+      }
+    } catch { /* fresh */ }
+    cache = {};
+    return cache;
+  };
+  const save = (next: Record<string, number>): Promise<void> => {
+    chain = chain.then(async () => {
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      const tmp = `${file}.${process.pid}.tmp`;
+      await fs.writeFile(tmp, JSON.stringify({ version: 1, offsets: next }, null, 2), { encoding: "utf8", mode: 0o600 });
+      await fs.rename(tmp, file);
+    }).catch(() => {});
+    return chain;
+  };
+  return {
+    async get(trackId: string): Promise<number> { return (await load())[trackId] ?? 0; },
+    async set(trackId: string, seconds: number): Promise<number> {
+      const map = await load();
+      const clamped = clampLyricOffset(seconds);
+      if (clamped === 0) delete map[trackId];
+      else {
+        delete map[trackId];
+        map[trackId] = clamped;
+        const keys = Object.keys(map);
+        while (keys.length > OFFSET_CAP) delete map[keys.shift()!];
+      }
+      await save({ ...map });
+      return clamped;
+    },
+    async flush(): Promise<void> { await chain; },
+  };
+}
+export const lyricsOffsets = createLyricsOffsetStore();
+
+function formatLrcStamp(seconds: number): string {
+  const s = Math.max(0, seconds);
+  const mins = Math.floor(s / 60);
+  const secs = Math.floor(s % 60);
+  const hundredths = Math.floor((s - Math.floor(s)) * 100);
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(hundredths).padStart(2, "0")}`;
+}
+export function serializeLrc(lyrics: Lyrics, offsetSec = 0): string {
+  const lines: string[] = [];
+  const offsetMs = Math.round(clampLyricOffset(offsetSec) * 1000);
+  if (offsetMs !== 0) lines.push(`[offset:${offsetMs > 0 ? `+${offsetMs}` : offsetMs}]`);
+  if (lyrics.lines.length && !lyrics.plainOnly) {
+    for (const line of lyrics.lines) {
+      if (line.words?.length) {
+        const body = line.words.map(w => `<${formatLrcStamp(w.at)}>${w.text}`).join(" ");
+        lines.push(`[${formatLrcStamp(line.at)}]${body}`);
+      } else {
+        lines.push(`[${formatLrcStamp(line.at)}]${line.text}`);
+      }
+    }
+  } else {
+    for (const text of lyrics.plain) lines.push(text);
+  }
+  return lines.join("\n") + "\n";
+}
+/** Explicit user-triggered save of fetched lyrics as a local .lrc beside the audio file. */
+export async function saveLocalLrc(track: PlayableTrack, lyrics: Lyrics, offsetSec = 0): Promise<string> {
+  if (isStream(track) || !track.filePath) throw Error("Only local library tracks can save a sidecar .lrc file.");
+  if (!lyrics.lines.length && !lyrics.plain.length) throw Error("No lyrics text available to save.");
+  const stat = await fs.stat(track.filePath).catch(() => null);
+  if (!stat?.isFile()) throw Error("Local audio file not found.");
+  const content = serializeLrc(lyrics, offsetSec);
+  if (Buffer.byteLength(content) > TEXT_LIMIT) throw Error("Lyrics exceed the 64 KiB .lrc limit.");
+  const base = track.filePath.slice(0, track.filePath.length - path.extname(track.filePath).length);
+  const target = `${base}.lrc`;
+  const tmp = `${target}.${process.pid}.tmp`;
+  await fs.writeFile(tmp, content, "utf8");
+  await fs.rename(tmp, target);
+  return target;
+}

@@ -4,21 +4,27 @@ import { useActionInput as useInput } from "../hooks/useActionInput";
 import stringWidth from "string-width";
 import { usePlayback, useStore } from "../store";
 import { playerPalette, RULE } from "../theme";
-import { loadLyrics, lyricIndex, lyricTitle, safeLyricMatch, lyricsSignature, type LyricsOptions, type LyricsResult } from "../../player/lyrics";
-import { isLive } from "../../player/media";
+import { loadLyrics, lyricIndex, lyricTitle, lyricsOffsets, safeLyricMatch, saveLocalLrc, lyricsSignature, clampLyricLead, type LyricsOptions, type LyricsResult } from "../../player/lyrics";
+import { isLive, isStream } from "../../player/media";
+import { cleanText, formatDuration, trackDisplayTitle } from "../../util/format";
 import { TextField } from "./TextField";
 import { wrapLyric } from "./lyric-layout";
 
-export function LyricsPanel({ width, height, active }: { width: number; height: number; active: boolean }) {
+export function LyricsPanel({ width, height, active, expanded = false, onToggleExpand }: {
+  width: number; height: number; active: boolean; expanded?: boolean; onToggleExpand?: () => void;
+}) {
   const store = useStore(), state = usePlayback(store.playback), palette = playerPalette(store.config.playerTheme);
   const [result, setResult] = useState<LyricsResult>({ message: "Loading lyrics…" });
   const [resolvedKey, setResolvedKey] = useState("");
   const [manual, setManual] = useState<number | null>(null);
   const [selection, setSelection] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [offsetSec, setOffsetSec] = useState(0);
+  const [saveNotice, setSaveNotice] = useState("");
   const [edit, setEdit] = useState<{ key: string; provider: "LRCLIB" | "lyrics.ovh" } | null>(null);
   const [action, setAction] = useState<{ key: string; options: Partial<LyricsOptions> } | null>(null);
   const track = state.track, live = isLive(track), online = store.config.lyricsOnline === true;
+  const leadSec = clampLyricLead(store.config.lyricsLeadSec);
   const requestKey = JSON.stringify([track?.id, track?.filePath, track?.title, track?.artist, track?.album, track?.durationSec, live, live ? state.broadcastTitle : ""]);
   const editing = edit?.key === requestKey ? edit : null;
   const candidates = resolvedKey === requestKey ? result.candidates : undefined;
@@ -30,8 +36,14 @@ export function LyricsPanel({ width, height, active }: { width: number; height: 
     return () => store.setCaptureMode("none");
   }, [active, captures, store.setCaptureMode]);
   useEffect(() => {
-    setManual(null); setSelection(0);
+    setManual(null); setSelection(0); setSaveNotice("");
   }, [requestKey, action]);
+  useEffect(() => {
+    let cancelled = false;
+    if (!track) { setOffsetSec(0); return; }
+    void lyricsOffsets.get(track.id).then(v => { if (!cancelled) setOffsetSec(v); });
+    return () => { cancelled = true; };
+  }, [track?.id]);
   useEffect(() => {
     if (!active || editing) return;
     setLoading(!!track);
@@ -47,15 +59,17 @@ export function LyricsPanel({ width, height, active }: { width: number; height: 
   }, [requestKey, active, online, action, editing]);
   const lyrics = resolvedKey === requestKey ? result.lyrics : undefined;
   const synced = !!lyrics?.lines.length && !lyrics.plainOnly && !live && state.engine === "mpv";
-  const current = synced ? lyricIndex(lyrics.lines, state.position) : -1;
+  const effectivePos = Math.max(0, state.position + offsetSec + leadSec);
+  const current = synced ? lyricIndex(lyrics.lines, effectivePos) : -1;
   const currentWords = synced && current >= 0 ? lyrics.lines[current]?.words : undefined;
-  const currentWord = currentWords ? lyricIndex(currentWords, state.position) : -1;
-  const dense = height < 9, rows = Math.max(0, height - (dense ? height >= 5 ? 4 : 3 : 6));
+  const currentWord = currentWords ? lyricIndex(currentWords, effectivePos) : -1;
+  const dense = height < 9, rows = Math.max(0, height - (dense ? height >= 5 ? 4 : 3 : expanded ? 7 : 6));
   const inner = Math.max(2, width - 4);
   const allRows = (synced ? lyrics.lines : (lyrics?.plain ?? []).map(text => ({ at: 0, text })))
     .flatMap((line, i) => wrapLyric(line, i, inner - 2));
   const maxStart = Math.max(0, allRows.length - rows);
-  const focusRows = allRows.filter(row => row.line >= Math.max(0, current - 2) && row.line <= Math.max(0, current) + 2);
+  const focusWindow = expanded ? 5 : 2;
+  const focusRows = allRows.filter(row => row.line >= Math.max(0, current - focusWindow) && row.line <= Math.max(0, current) + focusWindow);
   const focusAt = Math.max(0, focusRows.findIndex(row => row.line === current && (!currentWords || row.parts.some(p => p.word === currentWord))));
   const focusStart = Math.max(0, focusAt - Math.floor(rows / 2));
   const browseStart = Math.min(maxStart, Math.max(0, manual ?? 0));
@@ -65,6 +79,14 @@ export function LyricsPanel({ width, height, active }: { width: number; height: 
     if (!track) { setResult({ message: "Play a song before searching for lyrics." }); return; }
     if (!online) { setResult({ message: "Online lyrics disabled — Shift+L to enable before searching." }); return; }
     setEdit({ key: requestKey, provider });
+  };
+  const nudgeOffset = (delta: number) => {
+    if (!track || !synced) return;
+    const next = Math.round((offsetSec + delta) * 10) / 10;
+    void lyricsOffsets.set(track.id, next).then(saved => {
+      setOffsetSec(saved);
+      setSaveNotice(`Lyrics offset: ${saved >= 0 ? "+" : ""}${saved.toFixed(1)}s`);
+    });
   };
   useInput((input, key) => {
     if (editing) {
@@ -85,6 +107,22 @@ export function LyricsPanel({ width, height, active }: { width: number; height: 
       if (key.return && candidates[selection]) perform({ candidate: candidates[selection] });
       return;
     }
+    if (expanded && key.escape && onToggleExpand) { onToggleExpand(); return; }
+    if (input === "e" && onToggleExpand) { onToggleExpand(); return; }
+    if (input === "[") { nudgeOffset(-0.1); return; }
+    if (input === "]") { nudgeOffset(0.1); return; }
+    if (input === "{") { nudgeOffset(-0.5); return; }
+    if (input === "}") { nudgeOffset(0.5); return; }
+    if (input === "\\" && track && offsetSec !== 0) {
+      void lyricsOffsets.set(track.id, 0).then(() => { setOffsetSec(0); setSaveNotice("Lyrics offset reset to 0.0s"); });
+      return;
+    }
+    if (input === "s" && track && lyrics) {
+      if (isStream(track)) { setSaveNotice("Save .lrc is for local library files only."); return; }
+      void saveLocalLrc(track, lyrics, offsetSec).then(() => setSaveNotice("Saved .lrc beside local track"))
+        .catch(e => setSaveNotice(e instanceof Error ? e.message : "Could not save .lrc"));
+      return;
+    }
     if (input === "f") setManual(null);
     const currentStart = manual ?? Math.max(0, allRows.findIndex(row => row.line === Math.max(0, current)) - Math.floor(rows / 2));
     if (key.upArrow) setManual(Math.max(0, currentStart - 1));
@@ -95,13 +133,14 @@ export function LyricsPanel({ width, height, active }: { width: number; height: 
   const signature = track ? lyricsSignature(track, state.broadcastTitle) : null;
   const artist = signature?.artist ?? track?.artist ?? "", title = lyricTitle(signature?.title ?? track?.title ?? "");
   const defaultSearch = editing?.provider === "lyrics.ovh" ? artist + " - " + title : (title + " " + artist).trim();
-  const status = editing ? "Enter sends your search to " + editing.provider + " · Esc cancels" : !lyrics ? candidates?.length ? result.message :
+  const status = saveNotice || (editing ? "Enter sends your search to " + editing.provider + " · Esc cancels" : !lyrics ? candidates?.length ? result.message :
     online ? "Online lookup enabled · / search · O other provider" : "Online lyrics disabled — Shift+L to enable" :
     result.message || (lyrics.instrumental ? "Instrumental recording" : synced ? (currentWords ? "Word" : "Line") + "-synced · " + (manual === null ? "following playback" : "browsing") :
-      live ? "Radio · plain lyrics (song position unknown)" : lyrics.plainOnly ? "Selected lyrics · plain (recording timing unverified)" : "Plain lyrics · no timed highlighting");
+      live ? "Radio · plain lyrics (song position unknown)" : lyrics.plainOnly ? "Selected lyrics · plain (recording timing unverified)" : "Plain lyrics · no timed highlighting"));
   const choicesStart = Math.max(0, selection - Math.max(0, rows - 1));
   return <Box width={width} height={height} borderStyle="round" borderColor={RULE} paddingX={1} flexDirection="column">
-    <Text color={palette.alt} bold wrap="truncate-end">LYRICS · {editing?.provider ?? lyrics?.source ?? "local / cached / online"}{!editing && lyrics?.match ? " · " + lyrics.match : ""}</Text>
+    <Text color={palette.alt} bold wrap="truncate-end">LYRICS{expanded ? " · FULL" : ""} · {editing?.provider ?? lyrics?.source ?? "local / cached / online"}{!editing && lyrics?.match ? " · " + lyrics.match : ""}{offsetSec !== 0 ? ` · offset ${offsetSec > 0 ? "+" : ""}${offsetSec.toFixed(1)}s` : ""}</Text>
+    {expanded && track ? <Text color={palette.accent} wrap="truncate-end">{cleanText(trackDisplayTitle(track))}{track.artist ? ` — ${cleanText(track.artist)}` : ""} · {live ? "LIVE" : `${formatDuration(state.position)} / ${state.duration > 0 ? formatDuration(state.duration) : "—"}`}</Text> : null}
     {!dense ? <Text color={palette.muted} wrap="truncate-end">{status}</Text> : null}
     <Box height={rows} overflow="hidden" flexDirection="column" justifyContent={editing || candidates?.length ? "flex-start" : "center"}>
       {editing ? <>
@@ -128,7 +167,7 @@ export function LyricsPanel({ width, height, active }: { width: number; height: 
         </Text>;
       }) : <Text color={palette.muted}>{result.message}</Text>}
     </Box>
-    {!dense ? <Text color={palette.muted} wrap="truncate-end">{captures ? "↑↓ choose · Enter select · Esc cancel" : "↑↓/Pg scroll · f follow · / search · R retry · l queue"}</Text> : null}
+    {!dense ? <Text color={palette.muted} wrap="truncate-end">{captures ? "↑↓ choose · Enter select · Esc cancel" : `↑↓/Pg scroll · f follow · [/] sync${onToggleExpand ? " · e full" : ""}${track && !isStream(track) && lyrics ? " · s save .lrc" : ""} · / search · R retry · l queue`}</Text> : null}
     {height >= 5 ? <Text color={palette.alt} wrap="truncate-end">Shift+L Online {online ? "on" : "off"} · O lyrics.ovh (plain)</Text> : null}
   </Box>;
 }

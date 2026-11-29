@@ -21,6 +21,20 @@ keeps the lot in one editable queue. Streams stay streams unless you choose to s
 them. There are lyrics, cover artwork and live visualisers too, with optional
 fullscreen MilkDrop effects on Mac and Linux.
 
+**In source preview (unreleased — after 1.9.0):** ReplayGain + optional loudness
+normalisation, playback speed (`0.5×`–`2.0×`) with pitch lock, 10s sleep-timer
+fade-out, per-song lyrics sync offsets (`[`/`]`), full-screen lyrics (`e`) and
+explicit local `.lrc` saving (`s`), six new contrast-tested themes (Catppuccin Mocha,
+Tokyo Night, Rosé Pine, Gruvbox Dark, Nord, Dracula) plus **Match Omarchy**,
+original creator YouTube audio first (avoiding AI auto-dubs), live audio/subtitle
+track switching, video Picture-in-Picture (`ontop`), opt-in SponsorBlock auto-skip,
+signed-out YouTube Music Quick Picks & Moods (`M`), Song Radio & opt-in Autoplay,
+live search suggestions, local Watch Later (`w`) & Save Queue as Playlist (`S`),
+**Podcasts** (`K` — Apple Podcasts search + RSS feeds), read-only **Music Servers**
+(`J` — Navidrome / Jellyfin / Subsonic), remote-control CLI (`--ctl`, `--bar`, `--play`),
+opt-in desktop track notifications and a scoped Linux MPRIS2 helper. Published stable
+Latest / Homebrew remains **1.9.0**.
+
 **New in 1.9.0:** compact Home/mini-player, command search, sleep timers, EQ,
 audio details, per-item resume, chapters and pointer dragging. Press **Ctrl+K**
 for Commands, **Ctrl+E** for Listening tools, **Z** for mini mode and **Ctrl+B**
@@ -614,6 +628,14 @@ the wider family of visualiser styles and the idea of searching the community Ra
 Browser directory. Those features and the terminal drawings were implemented for
 JukeboxCli's own TypeScript/Ink/mpv stack; no source code or assets were copied from
 those projects.
+Interaction ideas in 1.9.0 and the post-1.9.0 source preview were independently
+inspired by [Musinator](https://github.com/smanookian/musinator),
+[TubeTUI](https://github.com/polblancoo/tubetui),
+[Cloofy](https://github.com/parda21/cloofy),
+[pova](https://github.com/P0r0ro/pova),
+[SoulWave](https://github.com/AquaA1/SoulWave) and
+[Phaenna](https://github.com/abdullah-binmadhi/Phaenna). All implementations are
+independent TypeScript/mpv code; no upstream source code or artwork is copied.
 
 [projectM](https://github.com/projectM-visualizer/projectm) supplies the optional
 fullscreen renderer and MilkDrop-compatible effects. The Mac companion links

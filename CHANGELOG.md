@@ -3,6 +3,29 @@
 Release notes describe what changed in each build. For what works now and the
 remaining limits, see [feature status](FEATURES.md).
 
+## Unreleased (source preview)
+
+- **Audio & sleep tools:** native `mpv` ReplayGain (`off`/`track`/`album`), separate
+  `@jukebox-norm` loudness normalisation filter (bypassed by default), playback speed
+  (`0.5×`–`2.0×`, pitch-locked, live-safe), and 10s sleep-timer fade-out restoring
+  configured volume on pause.
+- **Lyrics & themes:** per-track synced lyrics offsets (`[`/`]`/`{`/`}`/`\`), full-screen
+  lyrics view (`e` / Commands), explicit local `.lrc` sidecar saving (`s`), and
+  Catppuccin Mocha, Tokyo Night, Rosé Pine, Gruvbox Dark, Nord, Dracula, and Match
+  Omarchy palettes with automated WCAG contrast verification.
+- **YouTube & video:** prefer original creator audio over AI auto-dubs, live `mpv`
+  audio/subtitle track switcher, Picture-in-Picture (`ontop`), opt-in SponsorBlock
+  auto-skip with undo, signed-out YouTube Music Quick Picks & Moods (`M`), Song Radio
+  and opt-in Autoplay, debounced search suggestions, local Watch Later (`w`), and
+  Save Queue as Playlist (`S`).
+- **Podcasts & Music Servers:** Podcasts (`K` — Apple Podcasts directory + RSS/Atom
+  subscriptions reusing resume/speed) and read-only Navidrome/Jellyfin/Subsonic
+  servers (`J` — mode-`0600` tokens, zero credentials in session/history JSON).
+- **Desktop hooks:** profile-scoped control socket CLI (`--ctl`, `--bar`, `--play`),
+  opt-in debounced desktop track notifications, and scoped Linux MPRIS2 helper.
+- Independent interaction inspiration from Phaenna, pova, SoulWave, Musinator and
+  Cloofy; no upstream source or artwork copied.
+
 ## 1.9.0 — Player polish and listening tools
 
 - Compact Home cabinet/mini-player, optional sidebar and balanced Clean player.

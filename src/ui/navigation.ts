@@ -21,5 +21,7 @@ export const NAV: NavItem[] = [
   { key: "discover", shortcut: "7", label: "Music Discover" },
   { key: "listen", shortcut: "8", label: "Radio / URL" },
   { key: "videos", shortcut: "Y", label: "YouTube Videos" },
+  { key: "podcasts", shortcut: "K", label: "Podcasts" },
+  { key: "servers", shortcut: "J", label: "Music Servers" },
   { key: "settings", shortcut: "9", label: "Settings" },
 ];

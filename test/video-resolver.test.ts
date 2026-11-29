@@ -12,8 +12,8 @@ it("keeps audio and video caches separate and requests separate streams with a c
   const signal = new AbortController().signal;
   await resolve(t, signal); await resolve(t, signal, false, "video");
   expect(run).toHaveBeenCalledTimes(2);
-  expect(run.mock.calls[0][1]).toContain("bestaudio/best");
-  expect(run.mock.calls[1][1]).toContain("bestvideo+bestaudio/best/bestvideo");
+  expect(run.mock.calls[0][1]).toContain("bestaudio[format_note*=original]/bestaudio/best");
+  expect(run.mock.calls[1][1]).toContain("bestvideo+bestaudio[format_note*=original]/bestvideo+bestaudio/best/bestvideo");
   await resolve(t, signal); await resolve(t, signal, false, "video");
   expect(run).toHaveBeenCalledTimes(2);
 });
@@ -60,7 +60,9 @@ it.each(["audio", "video"] as const)("prefers an HLS soundtrack on a fresh YouTu
   const resolve = createStreamResolver(async () => ({cookiesFromBrowser:"firefox"} as any));
   const track = trackFromUrl("https://youtu.be/abcdefghijk");
   await resolve(track, new AbortController().signal, true, mode);
-  expect(run.mock.calls[0]![1]).toContain(mode === "video" ? "bestvideo+bestaudio[protocol^=m3u8]/bestvideo+bestaudio/best/bestvideo" : "bestaudio[protocol^=m3u8]/bestaudio/best");
+  expect(run.mock.calls[0]![1]).toContain(mode === "video"
+    ? "bestvideo+bestaudio[protocol^=m3u8][format_note*=original]/bestvideo+bestaudio[protocol^=m3u8]/bestvideo+bestaudio[format_note*=original]/bestvideo+bestaudio/best/bestvideo"
+    : "bestaudio[protocol^=m3u8][format_note*=original]/bestaudio[protocol^=m3u8]/bestaudio[format_note*=original]/bestaudio/best");
   expect(run.mock.calls[0]![1]).toEqual(expect.arrayContaining(["--cookies-from-browser", "firefox"]));
 });
 it("rejects unsafe separate URLs and conflicting per-stream headers", () => {
