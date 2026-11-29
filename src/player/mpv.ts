@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { equalizerFilter, validEqualizer, type Equalizer } from "./audio-tools";
+import { equalizerFilter, loudnessFilter, validEqualizer, validPlaybackSpeed, validReplayGain, type Equalizer, type ReplayGainMode } from "./audio-tools";
 import { EventEmitter } from "node:events";
 import net from "node:net";
 import os from "node:os";
@@ -33,6 +33,10 @@ const CONNECT_RETRY_MS = 100;
 export class MpvPlayer extends EventEmitter {
   private equalizer: Equalizer = validEqualizer(undefined);
   private eqChain: Promise<void> = Promise.resolve();
+  private replayGain: ReplayGainMode = "off";
+  private loudnessNorm = false;
+  private normChain: Promise<void> = Promise.resolve();
+  private speed = 1;
   async setEqualizer(value: Equalizer): Promise<void> {
     const next = validEqualizer(value);
     if (!this.processId) { this.equalizer = next; return; }
@@ -51,6 +55,38 @@ export class MpvPlayer extends EventEmitter {
     });
     this.eqChain = work.catch(() => {});
     return work;
+  }
+  async setReplayGain(mode: ReplayGainMode): Promise<void> {
+    const next = validReplayGain(mode);
+    this.replayGain = next;
+    if (!this.processId) return;
+    await this.command(["set_property", "replaygain", next === "off" ? "no" : next]);
+  }
+  async setLoudnessNorm(enabled: boolean): Promise<void> {
+    const next = enabled === true;
+    if (!this.processId) { this.loudnessNorm = next; return; }
+    const work = this.normChain.then(async () => {
+      const previous = this.loudnessNorm;
+      const filter = loudnessFilter(next);
+      await this.command(["af", "remove", "@jukebox-norm"]).catch(() => {});
+      try {
+        if (filter) await this.command(["af", "add", filter]);
+        this.loudnessNorm = next;
+      } catch {
+        const restore = loudnessFilter(previous);
+        if (restore) await this.command(["af", "add", restore]).catch(() => {});
+        throw Error("This mpv build could not apply loudness normalisation. Previous setting retained.");
+      }
+    });
+    this.normChain = work.catch(() => {});
+    return work;
+  }
+  async setSpeed(value: number): Promise<void> {
+    const next = validPlaybackSpeed(value);
+    this.speed = next;
+    if (!this.processId) return;
+    await this.command(["set_property", "audio-pitch-correction", true]).catch(() => {});
+    await this.command(["set_property", "speed", next]);
   }
   private proc: ChildProcess | null = null;
   get processId(): number | undefined {
@@ -172,6 +208,8 @@ export class MpvPlayer extends EventEmitter {
           "--cache=yes",
           "--demuxer-max-bytes=32MiB",
           "--demuxer-max-back-bytes=4MiB",
+          "--audio-pitch-correction=yes",
+          `--replaygain=${this.replayGain === "off" ? "no" : this.replayGain}`,
           `--volume=${this.initialVolume}`,
           `--input-ipc-server=${this.ipcPath}`,
         ],
@@ -314,7 +352,7 @@ export class MpvPlayer extends EventEmitter {
     this.write(["observe_property", 4, "volume"]).catch(() => undefined);
     this.write(["observe_property", 5, "seekable"]).catch(() => undefined);
     this.write(["observe_property", 6, "metadata"]).catch(() => undefined);
-    ["audio-codec-name", "audio-params", "audio-out-params", "audio-bitrate", "chapter-list", "chapter"].forEach((name, i) => {
+    ["audio-codec-name", "audio-params", "audio-out-params", "audio-bitrate", "chapter-list", "chapter", "track-list", "sub-visibility", "ontop"].forEach((name, i) => {
       this.write(["observe_property", 20 + i, name]).catch(() => undefined);
     });
   }
@@ -397,11 +435,17 @@ export class MpvPlayer extends EventEmitter {
         timer = setTimeout(() => reject(new Error("mpv file load timed out")), 10000);
       });
       try {
+        await this.command(["set_property", "replaygain", this.replayGain === "off" ? "no" : this.replayGain]).catch(() => {});
         await Promise.all([this.command(this.mediaCommand(media, "replace")), ready]);
         await this.setEqualizer(this.equalizer).catch(() => {
           this.equalizer = validEqualizer(undefined);
           this.emit("audio-tool-warning", "Equaliser unavailable in this mpv build · playing with EQ bypassed");
         });
+        await this.setLoudnessNorm(this.loudnessNorm).catch(() => {
+          this.loudnessNorm = false;
+          this.emit("audio-tool-warning", "Loudness normalisation unavailable in this mpv build · bypassed");
+        });
+        await this.setSpeed(this.speed).catch(() => {});
         if (epoch !== this.loadEpoch) throw new Error("mpv load cancelled");
         // Some HLS loads discard the loadfile external-audio option while
         // resolving the video playlist. Attach the soundtrack explicitly only
@@ -498,6 +542,27 @@ export class MpvPlayer extends EventEmitter {
   async getVolume(): Promise<number> {
     const v = await this.command(["get_property", "volume"]);
     return typeof v === "number" ? v : 100;
+  }
+
+  async setAudioTrack(id: number): Promise<void> {
+    if (!this.loaded) return;
+    await this.command(["set_property", "aid", id]);
+  }
+
+  async setSubtitleTrack(id: number | "no"): Promise<void> {
+    if (!this.loaded) return;
+    await this.command(["set_property", "sid", id]);
+    if (id !== "no") await this.command(["set_property", "sub-visibility", true]).catch(() => {});
+  }
+
+  async setSubVisibility(visible: boolean): Promise<void> {
+    if (!this.loaded) return;
+    await this.command(["set_property", "sub-visibility", visible]);
+  }
+
+  async setOnTop(enabled: boolean): Promise<void> {
+    if (!this.processId) return;
+    await this.command(["set_property", "ontop", enabled]);
   }
 
   /** Stop playback and unload the current file without killing the process. */

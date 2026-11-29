@@ -3,6 +3,28 @@
 These features are in the app now. That doesn't mean every station, terminal
 or online service will cooperate. The limits are listed below.
 
+## Source preview (unreleased — after 1.9.0)
+
+- **Audio & sleep polish:** native `mpv` ReplayGain (`off`/`track`/`album`), optional
+  bypassed-by-default `@jukebox-norm` loudness stage independent of EQ/visualiser,
+  playback speed (`0.5×`–`2.0×`) with pitch lock (1× guard on LIVE streams), and a
+  10-second gentle sleep-timer fade-out that restores configured volume on pause.
+- **Lyrics & themes:** per-song sync offsets (`[`/`]` ±0.1s, `{`/`}` ±0.5s, `\` reset),
+  full-screen lyrics mode (`e`), explicit local `.lrc` saving (`s`, local files only),
+  and seven additional contrast-tested palettes (Catppuccin Mocha, Tokyo Night,
+  Rosé Pine, Gruvbox Dark, Nord, Dracula, and Match Omarchy).
+- **YouTube & video finish:** prefer original creator audio over AI auto-dubs, live
+  `mpv` audio/subtitle track switching and Picture-in-Picture (`ontop`), opt-in
+  SponsorBlock auto-skip with undo, signed-out YouTube Music Quick Picks & Moods (`M`),
+  Song Radio and opt-in end-of-queue Autoplay, live search suggestions, local Watch
+  Later (`w`), and Save Queue as Playlist (`S`).
+- **Podcasts & remote libraries:** Podcasts (`K`) via Apple Podcasts directory and
+  RSS/Atom feeds reusing per-item resume and playback speed; read-only Navidrome,
+  Jellyfin and Subsonic servers (`J`) with mode-`0600` token storage and in-memory
+  stream resolution (zero credentials in session/history JSON).
+- **Desktop hooks:** profile-scoped remote-control CLI (`--ctl`, `--bar`, `--play`),
+  opt-in debounced desktop track notifications, and a scoped Linux MPRIS2 bridge.
+
 ## Current release — 1.9.0
 
 - Compact Home cabinet, three-line mini-player, collapsible sidebar and a more

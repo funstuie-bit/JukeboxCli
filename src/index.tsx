@@ -36,6 +36,28 @@ process.on("uncaughtException", (err) => {
 async function main(): Promise<void> {
   const command = parseCliArgs(process.argv.slice(2));
 
+  if (command.kind === "ctl" || command.kind === "bar") {
+    try {
+      const { sendControlCommand, formatStatusLine, formatBarJson } = await import("./player/control-socket");
+      const status = await sendControlCommand(command.kind === "bar" ? "status" : command.action);
+      if (command.kind === "bar") {
+        console.log(formatBarJson(status));
+        return;
+      }
+      if (!status) {
+        if (command.json) console.log(JSON.stringify({ running: false, state: "stopped" }));
+        else console.error("JukeboxCli is not running.");
+        process.exitCode = 1;
+        return;
+      }
+      console.log(command.json ? JSON.stringify(status, null, 2) : formatStatusLine(status));
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
+    return;
+  }
+
   if (command.kind === "install-linux-visualizer") {
     try {
       const { installLinuxVisualizer } = await import("./player/linux-visualizer-install");
@@ -134,7 +156,7 @@ async function main(): Promise<void> {
     try {
       app = render(
         <ThemeProvider theme={uiTheme}>
-          <App initialAdd={command.initialAdd} initialOverrides={command.overrides} />
+          <App initialAdd={command.initialAdd} initialPlay={command.initialPlay} initialOverrides={command.overrides} />
         </ThemeProvider>,
         {
           // Sixel images occupy terminal cells. Updating only changed text lines

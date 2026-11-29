@@ -4,7 +4,8 @@ import stringWidth from "string-width";
 import { useEffect, useRef, useState } from "react";
 import { Box, Text } from "ink";
 import { useActionInput as useInput } from "../hooks/useActionInput";
-import { browseMusic, searchMusic, searchYouTubeVideos, queueLoader, type MusicFilter, type MusicPage } from "../../sources/music";
+import { browseMusic, fetchMusicQuickPicks, fetchSearchSuggestions, QUICK_MUSIC_MOODS, searchMusic, searchYouTubeVideos, queueLoader, type MusicFilter, type MusicPage } from "../../sources/music";
+import { resolveSavedEntry } from "../../player/saved-lists";
 import { cleanText, truncate, formatDuration } from "../../util/format";
 import { useStore } from "../store";
 import { TextField } from "../components/TextField";
@@ -25,13 +26,15 @@ interface BrowseSnapshot {
 const sessions = new WeakMap<object, Map<boolean, BrowseSnapshot>>();
 export function Discover({ videos: youtube = false }: { videos?: boolean } = {}) {
   const COLOR = usePalette();
-  const { config, region, setCaptureMode, playback, history: playHistory, setPendingAdd, setSection, listRows, contentWidth, pendingSearch, setPendingSearch } = useStore();
+  const { config, region, setCaptureMode, playback, history: playHistory, library, watchLater, setPendingAdd, setSection, listRows, contentWidth, pendingSearch, setPendingSearch } = useStore();
   const focused = region === "content";
   const [history] = useState(() => searchHistoryFor(playback));
   const persisted = history.last(youtube);
   const saved = sessions.get(playback)?.get(youtube) ?? (persisted ? { ...persisted, parents: [] } : undefined);
   const [cached, setCached] = useState(!sessions.get(playback)?.has(youtube) && !!persisted);
   const [recentOpen, setRecentOpen] = useState(false);
+  const [moodsOpen, setMoodsOpen] = useState(false);
+  const [suggestions, setSuggestions] = useState<string[]>([]);
   const [preview, setPreview] = useState(true);
   const [query, setQuery] = useState(saved?.query ?? "");
   const [kind, setKind] = useState<MusicFilter>(saved?.kind ?? (youtube ? "video" : "song"));
@@ -44,7 +47,7 @@ export function Discover({ videos: youtube = false }: { videos?: boolean } = {})
   const [details, setDetails] = useState(false);
   const [menu, setMenu] = useState<number | null>(null);
   const [menuAnchor, setMenuAnchor] = useState<{ x: number; y: number }>();
-  const actions = ["Play audio", "Play video", "Play next", "Add to queue", "Download", "Details", "Resume", "Start again"];
+  const actions = ["Play audio", "Play video", "Play next", "Add to queue", "Download", "Details", "Resume", "Start again", "Start song radio", "Save to Watch Later"];
   const [estimate, setEstimate] = useState("");
   const [estimateSize] = useState(() => createSizeEstimator());
   const [notice, setNotice] = useState("");
@@ -61,9 +64,20 @@ export function Discover({ videos: youtube = false }: { videos?: boolean } = {})
   }, [playback, youtube, history]);
   useEffect(() => () => { request.current++; controller.current?.abort(); }, []);
   useEffect(() => {
-    setCaptureMode(focused && editing ? "text" : focused && (menu !== null || recentOpen) ? "menu" : focused && details ? "picker" : focused && (parents.length > 0 || busy) ? "esc" : "none");
+    setCaptureMode(focused && editing ? "text" : focused && (menu !== null || recentOpen || moodsOpen) ? "menu" : focused && details ? "picker" : focused && (parents.length > 0 || busy) ? "esc" : "none");
     return () => setCaptureMode("none");
-  }, [focused, editing, menu, recentOpen, details, parents.length, busy, setCaptureMode]);
+  }, [focused, editing, menu, recentOpen, moodsOpen, details, parents.length, busy, setCaptureMode]);
+  useEffect(() => {
+    if (!focused || !editing || query.trim().length < 2) { setSuggestions([]); return; }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => {
+      if (typeof fetchSearchSuggestions !== "function") return;
+      void fetchSearchSuggestions(query, youtube, ctrl.signal).then(list => {
+        if (!ctrl.signal.aborted) setSuggestions(list);
+      });
+    }, 300);
+    return () => { clearTimeout(timer); ctrl.abort(); };
+  }, [focused, editing, query, youtube]);
   const load = async (task: (signal: AbortSignal) => Promise<MusicPage>, mode: "search" | "browse" | "more", searched?: SavedSearch) => {
     const token = ++request.current;
     controller.current?.abort();
@@ -124,6 +138,17 @@ export function Discover({ videos: youtube = false }: { videos?: boolean } = {})
     const item = page.items[index];
     setMenu(null);
     if (!item?.track) return;
+    if (choice === 8) {
+      setNotice("Loading song radio…");
+      void playback.startSongRadio(item.track).then(n => setNotice(n ? `Song radio · queued ${n} similar tracks` : "No similar tracks returned"))
+        .catch(e => setNotice(e instanceof Error ? e.message : "Could not start song radio"));
+      return;
+    }
+    if (choice === 9) {
+      const added = watchLater?.toggle(item.track);
+      setNotice(added ? "Saved to local Watch Later" : "Removed from Watch Later");
+      return;
+    }
     if (choice === 6 || choice === 7) {
       const position = choice === 6 ? playHistory.progress(item.track.id)?.position ?? 0 : 0;
       void playback.resumeTrack(item.track, position, youtube ? "video" : "audio").catch(() => setNotice("Could not start playback. Try again in Queue."));
@@ -142,9 +167,21 @@ export function Discover({ videos: youtube = false }: { videos?: boolean } = {})
   };
   useInput((input, key) => {
     if (details) { if (key.escape || key.return) setDetails(false); return; }
-    if (menu !== null || recentOpen) return;
+    if (menu !== null || recentOpen || moodsOpen) return;
     if (editing) { if (key.escape) setEditing(false); return; }
     if (input === "h") { openRecent(); return; }
+    if (!youtube && input === "M") { setMoodsOpen(true); return; }
+    if (input === "w" && watchLater) {
+      const wlItems = watchLater.all().flatMap(e => {
+        const t = resolveSavedEntry(e, id => library.get(id));
+        if (!t || !("streamUrl" in t)) return [];
+        return [{ id: t.id, kind: (youtube ? "video" : "song") as MusicFilter, title: t.title, subtitle: t.artist, track: t }];
+      });
+      setParents(p => [...p, { page, cursor }].slice(-20));
+      setPage({ title: `Local Watch Later (${wlItems.length})`, items: wlItems });
+      setCursor(0); setNotice(wlItems.length ? "Local Watch Later · never synced to YouTube" : "Watch Later is empty · press c on any item to save");
+      return;
+    }
     if (youtube && input === "i") { setPreview(v => !v); return; }
     if (key.escape) {
       request.current++; controller.current?.abort(); setBusy(false);
@@ -202,6 +239,10 @@ export function Discover({ videos: youtube = false }: { videos?: boolean } = {})
       </MouseRow>
       <MouseRow allowDuringText active={focused} width={18} onClick={openRecent}><Text color={COLOR.alt}>Recent searches</Text></MouseRow>
     </Box> : null}
+    {focused && editing && suggestions.length > 0 ? <Box width={contentWidth} gap={2}>
+      <Text color={COLOR.muted} wrap="truncate-end">Suggestions:</Text>
+      {suggestions.slice(0, 4).map(sug => <MouseRow key={sug} allowDuringText active={focused} onClick={() => { setQuery(sug); search(sug); }}><Text color={COLOR.alt} wrap="truncate-end">[{sug}]</Text></MouseRow>)}
+    </Box> : null}
     {youtube ? <>
       <Text color={COLOR.muted} wrap="truncate-end">{busy ? "Searching… esc cancels" : notice || (editing ? "Editing search" : `Enter ${browseIcon("video")} video · a audio only · c actions · A/P queue · d download`)}</Text>
     </> : null}
@@ -234,7 +275,11 @@ export function Discover({ videos: youtube = false }: { videos?: boolean } = {})
         history.clear(youtube); setRecentOpen(false); setCached(false); setNotice(history.error ?? "Saved search history cleared");
       } },
     ]} /> : null}
-    {menu !== null ? <ContextMenu title={youtube ? "Video actions" : "Music actions"} actions={actions.map((label, i) => ({ label: i === 4 && page.items[menu]?.track?.isLive ? "Download: live stream (play only)" : i === 6 ? `Resume · ${formatDuration(playHistory.progress(page.items[menu]?.track?.id ?? "")?.position ?? 0)}` : label, disabled: i === 6 && (!playHistory.progress(page.items[menu]?.track?.id ?? "") || page.items[menu]?.track?.isLive), run: () => runAction(i) }))}
+    {moodsOpen ? <ContextMenu title="Quick Picks & Moods (signed out)" width={contentWidth} height={listRows} active={focused} close={() => setMoodsOpen(false)} actions={[
+      { label: "Quick Picks (YouTube Music Home)", run: () => { setMoodsOpen(false); void load(signal => fetchMusicQuickPicks(signal), "browse"); } },
+      ...QUICK_MUSIC_MOODS.map(mood => ({ label: `Mood: ${mood}`, run: () => { setMoodsOpen(false); setKind("playlist"); search(mood, false, "playlist"); } })),
+    ]} /> : null}
+    {menu !== null ? <ContextMenu title={youtube ? "Video actions" : "Music actions"} actions={actions.map((label, i) => ({ label: i === 4 && page.items[menu]?.track?.isLive ? "Download: live stream (play only)" : i === 6 ? `Resume · ${formatDuration(playHistory.progress(page.items[menu]?.track?.id ?? "")?.position ?? 0)}` : i === 9 && watchLater?.has(page.items[menu]?.track?.id ?? "") ? "Remove from Watch Later" : label, disabled: i === 6 && (!playHistory.progress(page.items[menu]?.track?.id ?? "") || page.items[menu]?.track?.isLive), run: () => runAction(i) }))}
       width={contentWidth} height={listRows} active={focused} anchor={menuAnchor} close={() => setMenu(null)} /> : null}
   </Box>;
 }

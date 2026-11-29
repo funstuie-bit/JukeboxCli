@@ -20,6 +20,7 @@ import { useArtworkPalette } from "../hooks/useArtworkPalette";
 import { playerBackground, playerBorder } from "../appearance";
 import { useShortcutInput } from "../hooks/useShortcutInput";
 import { shortcutLabel } from "../shortcuts";
+import { youtubeVideoId } from "../../player/sponsorblock";
 
 export function playerLayout(width: number, height: number, live = false, waveform = false) {
   const split = width >= 86 && height >= 16;
@@ -82,11 +83,13 @@ export function NowPlaying({ embedded = false, onDownload = () => {} }: { embedd
   const [menuOpen, setMenuOpen] = useState(false);
   const [artVisible, setArtVisible] = useState(true);
   const [lyricsVisible, setLyricsVisible] = useState(false);
+  const [lyricsExpanded, setLyricsExpanded] = useState(false);
   const [searchVisible, setSearchVisible] = useState(false);
   useEffect(() => {
     const action = store.pendingPlayerAction;
     if (!action || !(!embedded || store.region === "content")) return;
-    if (action === "lyrics") setLyricsVisible(v => !v);
+    if (action === "lyrics") { setLyricsVisible(v => !v); setLyricsExpanded(false); }
+    if (action === "fullscreenLyrics") { setLyricsVisible(true); setLyricsExpanded(v => !v); }
     if (action === "artwork") setArtVisible(v => !v);
     if (action === "playerSearch") setSearchVisible(true);
     if (action === "video") void store.playback.setPlaybackMode(st.mode === "video" ? "audio" : "video");
@@ -115,7 +118,7 @@ export function NowPlaying({ embedded = false, onDownload = () => {} }: { embedd
     if (input === "S" || (input === "/" && !lyricsVisible)) { setSearchVisible(true); return; }
     if (input === "W") { void store.playback.setPlaybackMode(st.mode === "video" ? "audio" : "video"); return; }
     if (input === "b") setArtVisible(v => !v);
-    if (input === "l") setLyricsVisible(v => !v);
+    if (input === "l") { setLyricsVisible(v => !v); setLyricsExpanded(false); }
     if (input === "T") store.setConfig({ ...store.config, playerTheme: nextPlayerTheme(store.config.playerTheme) });
     if (input === "V") store.setConfig({ ...store.config, reducedMotion: !(store.config.reducedMotion ?? true) });
     if (input === "v" && visualizer) store.setConfig({ ...store.config, visualizerMode: nextSpectrumMode(visualizerMode) });
@@ -189,13 +192,16 @@ export function NowPlaying({ embedded = false, onDownload = () => {} }: { embedd
     { label: "Volume up", disabled: unavailable, run: () => perform(() => store.playback.changeVolume(5)) },
     { label: "Volume down", disabled: unavailable, run: () => perform(() => store.playback.changeVolume(-5)) },
     { label: st.mode === "video" ? "Switch to audio only" : "Open video window", disabled: unavailable, run: () => perform(() => store.playback.setPlaybackMode(st.mode === "video" ? "audio" : "video")) },
+    ...(st.mode === "video" ? [{ label: st.onTop ? "Picture-in-Picture: off" : "Picture-in-Picture: on top", disabled: unavailable, run: () => perform(() => store.playback.setOnTop(!st.onTop)) }] : []),
+    ...(youtubeVideoId(t) ? [{ label: "Start song radio (similar tracks)", disabled: unavailable, run: () => perform(() => store.playback.startSongRadio(t!)) }] : []),
+    ...(t && store.watchLater ? [{ label: store.watchLater.has(t.id) ? "Remove from Watch Later" : "Save to Watch Later", run: () => perform(() => { store.watchLater?.toggle(t); }) }] : []),
     { label: "Fullscreen effects", disabled: unavailable || !["linux", "darwin"].includes(process.platform), run: () => perform(async () => {
       const result = await launchFullscreenVisualizer(store.playback.mpvProcessId); setFullscreenStatus(result.message);
     }) },
   ];
-  if (layout.showcase && (lyricsVisible || searchVisible)) return <Box width={width} height={height}>
+  if ((layout.showcase || lyricsExpanded) && (lyricsVisible || searchVisible)) return <Box width={width} height={height}>
     {searchVisible ? <PlayerSearch height={height} width={width} active={active} onClose={() => setSearchVisible(false)} onDownload={onDownload} />
-      : <LyricsPanel height={height} width={width} active={active} />}
+      : <LyricsPanel height={height} width={width} active={active} expanded={lyricsExpanded} onToggleExpand={() => setLyricsExpanded(v => !v)} />}
   </Box>;
   return <MouseRow active={clickable} width={width} onClick={() => {}} onContextMenu={point => { setMenuAnchor(point); setMenuOpen(true); }}><Box position="relative" width={width} height={height} backgroundColor={playerBackground(store.config.appearance)} flexDirection={layout.split ? "row" : "column"}>
     <Box width={layout.left} height={layout.balanced ? height - 1 : layout.split ? undefined : layout.showcase ? height : 6} alignSelf="flex-start" borderStyle={layout.split && !clean ? playerBorder(store.config.appearance) : undefined} borderColor={RULE} flexDirection="column" paddingX={1} flexShrink={0}>
@@ -217,7 +223,7 @@ export function NowPlaying({ embedded = false, onDownload = () => {} }: { embedd
       <Box display={lyricsVisible || searchVisible ? "none" : "flex"}>
         <ListeningQueue height={(layout.split ? height : Math.max(3, height - 6)) - 1} width={layout.split ? layout.right : width} active={active && !menuOpen && !lyricsVisible && !searchVisible} framed={!clean} upcoming={clean} controlsOutside={layout.balanced} />
       </Box>
-      {lyricsVisible ? <Box display={searchVisible ? "none" : "flex"}><LyricsPanel height={(layout.split ? height : Math.max(3, height - 6)) - 1} width={layout.split ? layout.right : width} active={active && !searchVisible} /></Box> : null}
+      {lyricsVisible ? <Box display={searchVisible ? "none" : "flex"}><LyricsPanel height={(layout.split ? height : Math.max(3, height - 6)) - 1} width={layout.split ? layout.right : width} active={active && !searchVisible} expanded={lyricsExpanded} onToggleExpand={() => setLyricsExpanded(v => !v)} /></Box> : null}
       {!searchVisible && !layout.balanced ? <Text color={COLOR.alt} wrap="truncate-end">{shortcutLabel("S", store.config.keybindings, "player")} Search · l: local / s: songs / v: videos</Text> : null}
       {searchVisible ? <PlayerSearch height={layout.split ? height : Math.max(3, height - 6)} width={layout.split ? layout.right : width}
         active={active} onClose={() => setSearchVisible(false)} onDownload={onDownload} /> : null}

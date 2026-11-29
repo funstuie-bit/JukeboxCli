@@ -6,6 +6,9 @@ import type { Library } from "../library/library";
 import type { PlayableTrack as Track, PlaybackMode } from "../player/media";
 import type { Playback, PlaybackState } from "../player/playback";
 import type { PlayHistory } from "../player/history";
+import type { SavedPlaylistsStore, WatchLaterStore } from "../player/saved-lists";
+import type { PodcastStore } from "../sources/podcasts";
+import type { MediaServerStore } from "../sources/media-server";
 
 /** Sidebar sections. */
 export type Section =
@@ -19,7 +22,9 @@ export type Section =
   | "queue"
   | "videos"
   | "discover"
-  | "listen";
+  | "listen"
+  | "podcasts"
+  | "servers";
 
 /**
  * Which pane currently owns up/down/enter. "help" means the `?` cheatsheet is
@@ -57,6 +62,10 @@ export interface Store {
   queue: DownloadQueue;
   playback: Playback;
   history: PlayHistory;
+  watchLater?: WatchLaterStore;
+  savedPlaylists?: SavedPlaylistsStore;
+  podcasts?: PodcastStore;
+  mediaServers?: MediaServerStore;
 
   section: Section;
   setSection: (s: Section) => void;

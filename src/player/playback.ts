@@ -1,5 +1,7 @@
 import { videoSource } from "./video-source";
-import { validChapters, validEqualizer, type AudioDetails, type Chapter, type Equalizer } from "./audio-tools";
+import { validChapters, validEqualizer, validMediaTracks, validPlaybackSpeed, validReplayGain, type AudioDetails, type Chapter, type Equalizer, type MediaTrack, type ReplayGainMode } from "./audio-tools";
+import { fetchSponsorSegments, validSponsorBlock, youtubeVideoId, type SkipSegment, type SponsorBlockConfig } from "./sponsorblock";
+import type { fetchSongRadio as FetchSongRadio } from "../sources/music";
 import { EventEmitter } from "node:events";
 import { logEvent } from "../diagnostics/log";
 import { existsSync } from "node:fs";
@@ -23,7 +25,14 @@ export interface PlaybackState {
   audioDetails?: AudioDetails;
   chapters?: Chapter[];
   chapter?: number;
+  mediaTracks?: MediaTrack[];
+  subVisible?: boolean;
+  onTop?: boolean;
+  lastSkippedSegment?: SkipSegment;
   sleepTimer?: { mode: "minutes" | "track" | "album"; remaining?: number };
+  speed?: number;
+  replayGain?: ReplayGainMode;
+  loudnessNorm?: boolean;
   notice?: string;
   mode?: PlaybackMode;
   continuationStatus?: string;
@@ -106,13 +115,114 @@ export function mpvInstallHint(): string {
 export class Playback extends EventEmitter {
   private sleepTimeout: ReturnType<typeof setTimeout> | undefined;
   private sleepDeadline = 0;
+  private sleepFade = true;
+  private preFadeVolume: number | null = null;
   private autoAdvanceBlocked = false;
   private eq: Equalizer = validEqualizer(undefined);
+  private replayGain: ReplayGainMode = "off";
+  private loudnessNorm = false;
+  private preferredSpeed = 1;
+  private sponsorBlock: SponsorBlockConfig = validSponsorBlock(undefined);
+  private sponsorFetcher: typeof fetchSponsorSegments = fetchSponsorSegments;
+  private sponsorAbort: AbortController | null = null;
+  private activeSegments: SkipSegment[] = [];
+  private skippedSegmentIds = new Set<string>();
   private resolvedChapters: Chapter[] = [];
+  setSponsorBlock(cfg: SponsorBlockConfig, fetcher?: typeof fetchSponsorSegments): void {
+    this.sponsorBlock = validSponsorBlock(cfg);
+    if (fetcher) this.sponsorFetcher = fetcher;
+    if (!this.sponsorBlock.enabled) {
+      this.sponsorAbort?.abort();
+      this.activeSegments = [];
+      this.skippedSegmentIds.clear();
+      this.update({ lastSkippedSegment: undefined });
+    } else if (this.state.track) {
+      this.loadSponsorSegments(this.state.track);
+    }
+  }
+  private loadSponsorSegments(track: Track | null): void {
+    this.sponsorAbort?.abort();
+    this.activeSegments = [];
+    this.skippedSegmentIds.clear();
+    if (!this.sponsorBlock.enabled || !track) return;
+    const vid = youtubeVideoId(track);
+    if (!vid) return;
+    const ctrl = new AbortController();
+    this.sponsorAbort = ctrl;
+    const trackId = track.id;
+    void this.sponsorFetcher(vid, this.sponsorBlock.categories, ctrl.signal).then(segments => {
+      if (ctrl.signal.aborted || this.state.track?.id !== trackId) return;
+      this.activeSegments = segments;
+    }).catch(() => {});
+  }
+  private checkSponsorSkip(posSec: number): void {
+    if (!this.sponsorBlock.enabled || !this.activeSegments.length || this.state.paused || this.state.loading) return;
+    const hit = this.activeSegments.find(s => !this.skippedSegmentIds.has(s.uuid) && posSec >= s.start && posSec < s.end - 0.5);
+    if (!hit) return;
+    this.skippedSegmentIds.add(hit.uuid);
+    this.update({ lastSkippedSegment: hit, notice: `Skipped ${hit.category} (undo in ^K)` });
+    void this.seekTo(hit.end);
+  }
+  async undoSponsorSkip(): Promise<void> {
+    const seg = this.state.lastSkippedSegment;
+    if (!seg) return;
+    this.skippedSegmentIds.add(seg.uuid);
+    this.update({ lastSkippedSegment: undefined, notice: `Returned to ${seg.category}` });
+    await this.seekTo(seg.start);
+  }
+  async setAudioTrack(id: number): Promise<void> {
+    await this.mpv?.setAudioTrack?.(id);
+  }
+  async setSubtitleTrack(id: number | "no"): Promise<void> {
+    await this.mpv?.setSubtitleTrack?.(id);
+  }
+  async toggleSubtitles(): Promise<void> {
+    const next = !(this.state.subVisible ?? true);
+    await this.mpv?.setSubVisibility?.(next);
+    this.update({ subVisible: next });
+  }
+  async setOnTop(enabled: boolean): Promise<void> {
+    await this.mpv?.setOnTop?.(enabled);
+    this.update({ onTop: enabled });
+  }
   async setEqualizer(value: Equalizer): Promise<void> {
     const eq = validEqualizer(value);
     await this.mpv?.setEqualizer(eq);
     this.eq = eq;
+  }
+  async setReplayGain(mode: ReplayGainMode): Promise<void> {
+    const next = validReplayGain(mode);
+    this.replayGain = next;
+    await this.mpv?.setReplayGain?.(next);
+    this.update({ replayGain: next });
+  }
+  async setLoudnessNorm(enabled: boolean): Promise<void> {
+    const next = enabled === true;
+    await this.mpv?.setLoudnessNorm?.(next);
+    this.loudnessNorm = next;
+    this.update({ loudnessNorm: next });
+  }
+  async setSpeed(value: number): Promise<void> {
+    const next = validPlaybackSpeed(value);
+    if (isLive(this.state.track)) {
+      this.preferredSpeed = next;
+      this.update({ speed: 1, notice: "Playback speed applies to non-live tracks; live radio stays at 1×" });
+      return;
+    }
+    this.preferredSpeed = next;
+    await this.mpv?.setSpeed?.(next);
+    this.update({ speed: next });
+  }
+  setSleepFade(enabled: boolean): void {
+    this.sleepFade = enabled !== false;
+    if (!this.sleepFade) void this.restoreFadeVolume();
+  }
+  private async restoreFadeVolume(): Promise<void> {
+    if (this.preFadeVolume === null) return;
+    const target = this.preFadeVolume;
+    this.preFadeVolume = null;
+    this.mpv?.setInitialVolume(target);
+    if (this.mpv?.processId) await this.mpv.setVolume(target).catch(() => {});
   }
   setSleepTimer(mode: "minutes" | "track" | "album" | "off", minutes = 30): void {
     if (mode !== "off" && !this.mpvPath) throw Error("Sleep timers need mpv; an external player must be paused in its own app.");
@@ -120,13 +230,24 @@ export class Playback extends EventEmitter {
     if (mode === "album" && !this.state.track?.album) throw Error("This item has no known album boundary.");
     if (mode !== "off" && mode !== "minutes" && (!this.state.track || isLive(this.state.track))) throw Error("Use a minute timer for live radio.");
     clearTimeout(this.sleepTimeout);
+    void this.restoreFadeVolume();
     this.update({ sleepTimer: mode === "off" ? undefined : { mode, ...(mode === "minutes" ? { remaining: minutes * 60 } : {}) } });
     if (mode === "track" || mode === "album") this.cancelPrefetch();
     if (mode !== "minutes") return;
     this.sleepDeadline = Date.now() + minutes * 60_000;
+    const FADE_SEC = 10;
     const tick = () => {
       const remaining = Math.max(0, Math.ceil((this.sleepDeadline - Date.now()) / 1000));
-      if (!remaining) { void this.suspendPlayback("Sleep timer finished"); this.update({ sleepTimer: undefined }); return; }
+      if (!remaining) {
+        void this.suspendPlayback("Sleep timer finished").finally(() => void this.restoreFadeVolume());
+        this.update({ sleepTimer: undefined });
+        return;
+      }
+      if (this.sleepFade && remaining <= FADE_SEC && this.mpv?.processId && !this.state.paused) {
+        if (this.preFadeVolume === null) this.preFadeVolume = this.state.volume;
+        const faded = Math.max(0, Math.round((this.preFadeVolume * remaining) / (FADE_SEC + 1)));
+        void this.mpv.setVolume(faded).catch(() => {});
+      }
       this.update({ sleepTimer: { mode: "minutes", remaining } });
       this.sleepTimeout = setTimeout(tick, 1000); this.sleepTimeout.unref?.();
     };
@@ -163,6 +284,32 @@ export class Playback extends EventEmitter {
   }
   private continuation?: QueueContinuation;
   private continuationEnabled = false;
+  private autoplayEnabled = false;
+  private radioProvider?: typeof FetchSongRadio;
+  setAutoplayEnabled(enabled: boolean, provider?: typeof FetchSongRadio): void {
+    this.autoplayEnabled = enabled === true;
+    if (provider) this.radioProvider = provider;
+  }
+  private async getRadio(vid: string, signal: AbortSignal): Promise<StreamTrack[]> {
+    if (this.radioProvider) return this.radioProvider(vid, signal);
+    const { fetchSongRadio } = await import("../sources/music");
+    return fetchSongRadio(vid, signal);
+  }
+  async startSongRadio(seed: Track): Promise<number> {
+    const vid = youtubeVideoId(seed);
+    if (!vid) throw Error("Song radio requires a non-live YouTube track.");
+    const ctrl = new AbortController();
+    const radioTracks = await this.getRadio(vid, ctrl.signal);
+    const existing = new Set(this.state.list.map(t => t.id));
+    const fresh = radioTracks.filter(t => !existing.has(t.id));
+    if (!fresh.length) {
+      this.update({ notice: "No additional song radio tracks returned" });
+      return 0;
+    }
+    this.enqueueMany(fresh, false);
+    this.update({ notice: `Song radio · added ${fresh.length} similar tracks` });
+    return fresh.length;
+  }
   setContinuationEnabled(enabled: boolean): void {
     this.continuationEnabled = enabled;
     if (!enabled) this.clearContinuation();
@@ -228,6 +375,9 @@ export class Playback extends EventEmitter {
       shuffle: false,
       loading: false,
       canControl: engine === "mpv",
+      speed: 1,
+      replayGain: "off",
+      loudnessNorm: false,
     };
   }
 
@@ -435,7 +585,10 @@ export class Playback extends EventEmitter {
     if (!this.mpvPath) return null;
     if (this.mpv) return this.mpv;
     const m = new MpvPlayer(this.mpvPath);
-    void m.setEqualizer(this.eq);
+    void m.setEqualizer?.(this.eq);
+    void m.setReplayGain?.(this.replayGain);
+    void m.setLoudnessNorm?.(this.loudnessNorm);
+    void m.setSpeed?.(isLive(this.state.track) ? 1 : this.preferredSpeed);
     m.setInitialVolume(this.state.volume);
     m.on("audio-tool-warning", (notice: string) => this.update({ notice }));
     m.on("media-key", (action: string) => {
@@ -444,6 +597,9 @@ export class Playback extends EventEmitter {
     m.on("property", (name: string, data: unknown) => {
       if (name === "chapter-list") { const chapters = validChapters(data); this.update({ chapters: chapters.length ? chapters : this.resolvedChapters }); return; }
       if (name === "chapter") { this.update({ chapter: typeof data === "number" && data >= 0 ? data : undefined }); return; }
+      if (name === "track-list") { this.update({ mediaTracks: validMediaTracks(data) }); return; }
+      if (name === "sub-visibility" && typeof data === "boolean") { this.update({ subVisible: data }); return; }
+      if (name === "ontop" && typeof data === "boolean") { this.update({ onTop: data }); return; }
       if (name === "audio-codec-name" || name === "audio-params" || name === "audio-out-params" || name === "audio-bitrate") {
         const details = { ...this.state.audioDetails };
         const p = data && typeof data === "object" ? data as Record<string, unknown> : {};
@@ -455,6 +611,7 @@ export class Playback extends EventEmitter {
         this.update({ audioDetails: details }); return;
       }
       if (name === "time-pos" && typeof data === "number") {
+        this.checkSponsorSkip(data);
         const pos = Math.floor(data);
         if (pos !== this.state.position) this.update({ position: pos });
       } else if (name === "duration" && typeof data === "number" && Number.isFinite(data) && data > 0 && !isLive(this.state.track)) {
@@ -468,6 +625,7 @@ export class Playback extends EventEmitter {
       } else if (name === "pause" && typeof data === "boolean") {
         this.update({ paused: data });
       } else if (name === "volume" && typeof data === "number") {
+        if (this.preFadeVolume !== null) return;
         const vol = clampVolume(data);
         if (vol !== this.state.volume) this.update({ volume: vol });
       }
@@ -484,9 +642,10 @@ export class Playback extends EventEmitter {
       this.prepared = null;
       this.resolvedChapters = next.media.chapters ?? [];
       this.update({ track: next.track, index: next.index, position: 0,
-        chapters: this.resolvedChapters, chapter: undefined,
+        chapters: this.resolvedChapters, chapter: undefined, mediaTracks: [], lastSkippedSegment: undefined,
         mode: "audio", duration: next.track.durationSec ?? 0, loading: false, engine: "mpv", canControl: true, error: undefined, cookieRetryAvailable: false, withoutCookies: next.withoutCookies,
         broadcastTitle: undefined, seekable: undefined });
+      this.loadSponsorSegments(next.track);
       this.schedulePrefetch();
     });
     m.on("media-error", (token: number | null) => {
@@ -547,6 +706,25 @@ export class Playback extends EventEmitter {
     );
     if (decision === "stop") {
       if (this.continuation?.available) { this.update({ paused: true, loading: false }); return; }
+      if (this.autoplayEnabled && this.state.repeat === "off" && !this.autoAdvanceBlocked && this.state.track) {
+        const vid = youtubeVideoId(this.state.track);
+        if (vid) {
+          try {
+            const ctrl = new AbortController();
+            const radio = await this.getRadio(vid, ctrl.signal);
+            if (request !== this.playRequest) return;
+            const existing = new Set(this.state.list.map(t => t.id));
+            const fresh = radio.filter(t => !existing.has(t.id));
+            if (fresh.length) {
+              const firstIndex = this.state.list.length;
+              this.enqueueMany(fresh, false);
+              this.update({ notice: `Autoplay · added ${fresh.length} similar tracks` });
+              await this.play(this.state.list[firstIndex]!, this.state.list, firstIndex);
+              return;
+            }
+          } catch { /* fall through to stop cleanly */ }
+        }
+      }
       // Nothing left to play. Clear cleanly so the now-playing bar returns to
       // its idle "pick a song" state. Without this, mpv idles at EOF (it stays
       // up with --idle=yes), the bar freezes at 100%, and every transport key
@@ -603,7 +781,8 @@ export class Playback extends EventEmitter {
   async play(track: Track, list: Track[] = [track], index = -1, startPaused = false, fresh = false, mode: PlaybackMode = "audio", startPosition = 0, withoutCookies = false): Promise<void> {
     this.autoAdvanceBlocked = false;
     this.resolvedChapters = [];
-    this.update({ notice: undefined, audioDetails: undefined, chapters: [], chapter: undefined });
+    this.update({ notice: undefined, audioDetails: undefined, chapters: [], chapter: undefined, mediaTracks: [], lastSkippedSegment: undefined });
+    this.loadSponsorSegments(track);
     const request = ++this.playRequest;
     this.resolving?.abort();
     const signal = (this.resolving = new AbortController()).signal;
@@ -648,7 +827,9 @@ export class Playback extends EventEmitter {
         this.applyMetadata(this.state.index, media);
         const load = async (resolved: ResolvedMedia) => {
           this.resolvedChapters = resolved.chapters ?? [];
-          this.update({ chapters: this.resolvedChapters });
+          const effectiveSpeed = isLive(track) ? 1 : this.preferredSpeed;
+          await m.setSpeed?.(effectiveSpeed)?.catch(() => {});
+          this.update({ chapters: this.resolvedChapters, speed: effectiveSpeed });
           await m.loadMedia({ ...resolved, mode, startPosition }, startPaused);
           if (request !== this.playRequest) return;
           if (mode === "video" && !(await m.command(["get_property", "vid"]))) throw new StreamResolutionError("no-video");
@@ -804,6 +985,7 @@ export class Playback extends EventEmitter {
 
   /** Set the absolute volume, clamped to 0..100. */
   async setVolume(v: number): Promise<void> {
+    this.preFadeVolume = null;
     const vol = clampVolume(v);
     this.update({ volume: vol });
     this.mpv?.setInitialVolume(vol);
@@ -914,6 +1096,7 @@ export class Playback extends EventEmitter {
 
   quit(): void {
     clearTimeout(this.sleepTimeout);
+    this.sponsorAbort?.abort();
     this.clearContinuation();
     this.resolving?.abort(); this.cancelPrefetch();
     this.playRequest++;

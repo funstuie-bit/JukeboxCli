@@ -1,5 +1,24 @@
 import { cleanText } from "../util/format";
 
+export type ReplayGainMode = "off" | "track" | "album";
+export const REPLAY_GAIN_MODES: readonly ReplayGainMode[] = ["off", "track", "album"];
+export function validReplayGain(value: unknown): ReplayGainMode {
+  return value === "track" || value === "album" ? value : "off";
+}
+export function nextReplayGain(value?: ReplayGainMode): ReplayGainMode {
+  const i = REPLAY_GAIN_MODES.indexOf(validReplayGain(value));
+  return REPLAY_GAIN_MODES[(i + 1) % REPLAY_GAIN_MODES.length]!;
+}
+export function validPlaybackSpeed(value: unknown): number {
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n)) return 1;
+  return Math.round(Math.max(0.5, Math.min(2, n)) * 20) / 20;
+}
+/** Separate labelled loudness stage; never replaces EQ or spectrum analysis pipes. */
+export function loudnessFilter(enabled: boolean): string | null {
+  return enabled ? "@jukebox-norm:lavfi=[dynaudnorm=f=150:g=15]" : null;
+}
+
 export const EQ_BANDS = [31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] as const;
 export interface Equalizer { enabled: boolean; gains: number[] }
 export const EQ_PRESETS: Record<string, number[]> = {
@@ -24,6 +43,21 @@ export function equalizerFilter(value: Equalizer): string | null {
 }
 export interface AudioDetails { codec?: string; bitrate?: number; decodedRate?: number; outputRate?: number; channels?: string }
 export interface Chapter { title: string; time: number }
+export interface MediaTrack { id: number; type: "audio" | "sub" | "video"; title?: string; lang?: string; selected: boolean; default?: boolean }
+export function validMediaTracks(value: unknown): MediaTrack[] {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, 128).flatMap(raw => {
+    if (!raw || typeof raw !== "object") return [];
+    const r = raw as Record<string, unknown>;
+    const type = r.type;
+    if (type !== "audio" && type !== "sub" && type !== "video") return [];
+    const id = typeof r.id === "number" && Number.isSafeInteger(r.id) && r.id > 0 ? r.id : 0;
+    if (!id) return [];
+    const title = typeof r.title === "string" && r.title.trim() ? cleanText(r.title).slice(0, 80) : undefined;
+    const lang = typeof r.lang === "string" && r.lang.trim() ? cleanText(r.lang).slice(0, 24) : undefined;
+    return [{ id, type, ...(title ? { title } : {}), ...(lang ? { lang } : {}), selected: r.selected === true, ...(r.default === true ? { default: true } : {}) }];
+  });
+}
 export function validChapters(value: unknown): Chapter[] {
   if (!Array.isArray(value)) return [];
   return value.slice(0, 1000).flatMap((v, i) => v && typeof v.time === "number" && Number.isFinite(v.time) && v.time >= 0

@@ -6,6 +6,7 @@ import { ytDlpLookupError } from "../ytdlp/errors";
 import { validChapters } from "./audio-tools";
 import type { Config } from "../config/config";
 import { isHttpUrl, StreamResolutionError, type MediaResolver, type ResolvedMedia, type PlaybackMode } from "./media";
+import { parseRemoteTrackId, resolveServerMedia, type MediaServerConfig } from "../sources/media-server";
 
 function safeHeaders(value: unknown): Record<string, string> {
   const headers: Record<string, string> = {};
@@ -51,18 +52,61 @@ export function resolvedMedia(info: Record<string, unknown>, now = Date.now(), m
   return { url: selected.url, ...(audioUrl ? { audioUrl } : {}), headers, expiresAt };
 }
 
-export function createStreamResolver(config: () => Promise<Config>): MediaResolver {
+/** Build a yt-dlp format selector that prefers creator original audio (avoiding AI auto-dubs) when enabled. */
+export function youtubeFormatSelector(
+  mode: PlaybackMode,
+  preferHlsAudio: boolean,
+  preferOriginalAudio = true,
+  preferredLang?: string,
+): string {
+  const safeLang = preferredLang && /^[a-z]{2,3}(?:-[a-zA-Z0-9]{2,4})?$/.test(preferredLang) ? preferredLang : undefined;
+  const audioPref = safeLang
+    ? `[language^=${safeLang}]`
+    : preferOriginalAudio
+      ? "[format_note*=original]"
+      : "";
+  if (mode === "video") {
+    const parts: string[] = [];
+    if (preferHlsAudio) {
+      if (audioPref) parts.push(`bestvideo+bestaudio[protocol^=m3u8]${audioPref}`);
+      parts.push("bestvideo+bestaudio[protocol^=m3u8]");
+    }
+    if (audioPref) parts.push(`bestvideo+bestaudio${audioPref}`);
+    parts.push("bestvideo+bestaudio", "best", "bestvideo");
+    return parts.join("/");
+  }
+  const parts: string[] = [];
+  if (preferHlsAudio) {
+    if (audioPref) parts.push(`bestaudio[protocol^=m3u8]${audioPref}`);
+    parts.push("bestaudio[protocol^=m3u8]");
+  }
+  if (audioPref) parts.push(`bestaudio${audioPref}`);
+  parts.push("bestaudio", "best");
+  return parts.join("/");
+}
+
+export function createStreamResolver(
+  config: () => Promise<Config>,
+  getServer?: (id: string) => MediaServerConfig | undefined,
+): MediaResolver {
   const cache = new Map<string, ResolvedMedia>();
   let cookieSelection: string | undefined;
   return async (track, signal, fresh = false, mode = "audio", options) => {
     if (!isHttpUrl(track.streamUrl)) throw new Error("Only HTTP(S) stream links are supported.");
     signal.throwIfAborted();
+    const remote = parseRemoteTrackId(track.id);
+    if (remote) {
+      const server = getServer?.(remote.serverId);
+      if (!server) throw new StreamResolutionError("authentication");
+      return resolveServerMedia(server, remote.itemId);
+    }
     if (track.streamType === "direct" || track.streamType === "radio") {
       return { url: track.streamUrl, expiresAt: Infinity };
     }
-    const cacheKey = `${options?.withoutCookies ? "anonymous" : "configured"}:${mode}:${track.streamUrl}`;
     const cfg = await config();
     signal.throwIfAborted();
+    const audioKey = `${cfg.preferOriginalAudio !== false ? "orig" : "any"}:${cfg.preferredAudioLang ?? ""}`;
+    const cacheKey = `${options?.withoutCookies ? "anonymous" : "configured"}:${mode}:${audioKey}:${track.streamUrl}`;
     const cookies = options?.withoutCookies ? [] : cookieArgs(cfg);
     const selectedCookies = JSON.stringify(cookieArgs(cfg));
     if (selectedCookies !== cookieSelection) { cache.clear(); cookieSelection = selectedCookies; }
@@ -74,9 +118,9 @@ export function createStreamResolver(config: () => Promise<Config>): MediaResolv
       // when opened. The existing single retry can choose HLS audio instead,
       // without dropping configured cookies or reducing the video resolution.
       const preferHlsAudio = fresh && track.source === "youtube";
-      const format = mode === "video"
-        ? `${preferHlsAudio ? "bestvideo+bestaudio[protocol^=m3u8]/" : ""}bestvideo+bestaudio/best/bestvideo`
-        : `${preferHlsAudio ? "bestaudio[protocol^=m3u8]/" : ""}bestaudio/best`;
+      const format = track.source === "youtube"
+        ? youtubeFormatSelector(mode, preferHlsAudio, cfg.preferOriginalAudio !== false, cfg.preferredAudioLang)
+        : mode === "video" ? "bestvideo+bestaudio/best/bestvideo" : "bestaudio/best";
       const { stdout } = await execa(resolvedYtDlpPath(), [
         "--ignore-config", "--no-warnings", "--no-playlist", "--skip-download", "--dump-single-json",
         "--format", format, "--socket-timeout", "15", "--retries", "1",

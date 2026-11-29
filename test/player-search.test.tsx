@@ -5,7 +5,10 @@ import { PlayerSearch, playerQuery } from "../src/ui/components/PlayerSearch";
 import { StoreContext } from "../src/ui/store";
 import { makeStore } from "../scripts/fake-data";
 import { searchMusic, type MusicPage } from "../src/sources/music";
-vi.mock("../src/sources/music", () => ({ searchMusic: vi.fn() }));
+vi.mock("../src/sources/music", async importOriginal => ({
+  ...await importOriginal<typeof import("../src/sources/music")>(),
+  searchMusic: vi.fn(),
+}));
 const tick = () => new Promise(r => setTimeout(r, 30));
 const page = (count = 1): MusicPage => ({ title: "fixture", items: Array.from({ length: count }, (_, i) => ({
   id: String(i), kind: "song", title: `Result ${i}`, track: { kind: "stream", id: String(i), source: "youtube", sourceTrackId: String(i),

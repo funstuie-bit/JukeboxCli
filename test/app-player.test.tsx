@@ -76,16 +76,19 @@ vi.mock("../src/player/mpv", async () => {
 });
 
 const tick = () => new Promise(r => setTimeout(r, 40));
-vi.mock("../src/sources/music", () => {
+vi.mock("../src/sources/music", async importOriginal => {
+  const actual = await importOriginal<typeof import("../src/sources/music")>();
   const track = { kind: "stream", id: "stream:youtube:fixture", source: "youtube", sourceTrackId: "fixture",
     title: "Online fixture song", artist: "Fixture artist", streamUrl: "https://music.youtube.com/watch?v=fixture", addedAt: "2026-09-07" };
   const song = { id: "fixture", kind: "song", title: track.title, track };
   return {
+    ...actual,
     searchMusic: async (_query: string, kind: string) => ({ title: "Fixture results", items: kind === "album"
       ? [{ id: "album", kind: "album", title: "Fixture album" }] : [song],
       more: async () => ({ title: "Fixture results", items: [{ ...song, id: "second", title: "More results" }] }) }),
     searchYouTubeVideos: async () => ({ title: "Video results", items: [{ ...song, title: "Video fixture" }] }),
     browseMusic: async () => ({ title: "Inside album", items: [song] }),
+    fetchSearchSuggestions: async () => [],
   };
 });
 vi.mock("../src/player/resolve", () => ({ createStreamResolver: (read: () => Promise<Config>) => {
