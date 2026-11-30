@@ -21,7 +21,7 @@ keeps the lot in one editable queue. Streams stay streams unless you choose to s
 them. There are lyrics, cover artwork and live visualisers too, with optional
 fullscreen MilkDrop effects on Mac and Linux.
 
-**In source preview (unreleased — after 1.9.0):** ReplayGain + optional loudness
+**In pre-release 2.0.0-beta.1:** ReplayGain + optional loudness
 normalisation, playback speed (`0.5×`–`2.0×`) with pitch lock, 10s sleep-timer
 fade-out, per-song lyrics sync offsets (`[`/`]`), full-screen lyrics (`e`) and
 explicit local `.lrc` saving (`s`), six new contrast-tested themes (Catppuccin Mocha,

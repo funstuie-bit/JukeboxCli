@@ -1,9 +1,9 @@
 # Roadmap
 
-## Implemented in source preview — post-1.9.0 upgrades (Stages 1–6)
+## Pre-release 2.0.0-beta.1 — post-1.9.0 upgrades (Stages 1–6)
 
-Implemented on `soundstu/upgrades-v2` (not yet released; published stable Latest /
-Homebrew remains **1.9.0**). Independent TypeScript/mpv implementations inspired by
+Published as GitHub pre-release **`v2.0.0-beta.1`** for hands-on testing (published
+stable Latest / Homebrew remains **1.9.0**). Independent TypeScript/mpv implementations inspired by
 Phaenna, pova, SoulWave, Musinator and Cloofy; no upstream source or assets copied.
 
 - [x] **Stage 1 — Audio & sleep polish:** ReplayGain (`off`/`track`/`album`), separate
