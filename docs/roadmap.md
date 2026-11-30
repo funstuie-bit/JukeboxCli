@@ -1,8 +1,10 @@
 # Roadmap
 
-## Pre-release 2.0.0-beta.1 — post-1.9.0 upgrades (Stages 1–6)
+## Pre-release 2.0.0-beta.2 — post-1.9.0 upgrades (Stages 1–6)
 
-Published as GitHub pre-release **`v2.0.0-beta.1`** for hands-on testing (published
+Published as GitHub pre-release **`v2.0.0-beta.2`** (following `v2.0.0-beta.1`, adding
+the 64 MiB `yt-dlp` metadata buffer fix, redacted stream-lookup diagnostic logging,
+arched compact/laptop ASCII jukebox cabinet, and visible version in Settings; published
 stable Latest / Homebrew remains **1.9.0**). Independent TypeScript/mpv implementations inspired by
 Phaenna, pova, SoulWave, Musinator and Cloofy; no upstream source or assets copied.
 

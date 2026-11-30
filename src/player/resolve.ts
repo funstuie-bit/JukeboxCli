@@ -4,6 +4,7 @@ import { jsRuntimeArgs, toolEnv } from "../bin/binaries";
 import { cookieArgs } from "../ytdlp/args";
 import { ytDlpLookupError } from "../ytdlp/errors";
 import { validChapters } from "./audio-tools";
+import { logEvent } from "../diagnostics/log";
 import type { Config } from "../config/config";
 import { isHttpUrl, StreamResolutionError, type MediaResolver, type ResolvedMedia, type PlaybackMode } from "./media";
 import { parseRemoteTrackId, resolveServerMedia, type MediaServerConfig } from "../sources/media-server";
@@ -125,7 +126,7 @@ export function createStreamResolver(
         "--ignore-config", "--no-warnings", "--no-playlist", "--skip-download", "--dump-single-json",
         "--format", format, "--socket-timeout", "15", "--retries", "1",
         ...jsRuntimeArgs(), ...cookies, "--", track.streamUrl,
-      ], { env: toolEnv(), cancelSignal: signal, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 });
+      ], { env: toolEnv(), cancelSignal: signal, timeout: 45_000, maxBuffer: 64 * 1024 * 1024 });
       signal.throwIfAborted();
       const info = JSON.parse(stdout);
       const media = resolvedMedia(info, Date.now(), mode);
@@ -144,6 +145,12 @@ export function createStreamResolver(
       return media;
     } catch (error) {
       signal.throwIfAborted();
+      const e = error as { code?: unknown; shortMessage?: unknown; stderr?: unknown } | null;
+      const errLine = typeof e?.stderr === "string"
+        ? e.stderr.split(/\r?\n/).find(l => /\bERROR:/i.test(l)) ?? e.stderr.split(/\r?\n/)[0] ?? ""
+        : "";
+      const summary = [typeof e?.code === "string" ? e.code : "", errLine || (typeof e?.shortMessage === "string" ? e.shortMessage : "")].filter(Boolean).join(" · ");
+      if (summary) void logEvent("player", `Stream lookup failed (${mode}): ${summary.slice(0, 300)}`);
       throw ytDlpLookupError(error, cookies.length > 0);
     }
   };

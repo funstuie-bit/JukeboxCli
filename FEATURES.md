@@ -3,7 +3,13 @@
 These features are in the app now. That doesn't mean every station, terminal
 or online service will cooperate. The limits are listed below.
 
-## Pre-release — 2.0.0-beta.1 (stable Latest / Homebrew stays 1.9.0)
+## Pre-release — 2.0.0-beta.2 (stable Latest / Homebrew stays 1.9.0)
+
+- **Beta.2 polish & fixes:** 64 MiB `yt-dlp` JSON buffer for YouTube videos with
+  large caption/format tables, redacted stream-lookup failure logging into
+  `9 Settings → Session diagnostics` (`E` exports a sanitised report), visible
+  version label in Settings, and an arched compact ASCII jukebox with a 32-row
+  threshold for the full cabinet on laptop screens.
 
 - **Audio & sleep polish:** native `mpv` ReplayGain (`off`/`track`/`album`), optional
   bypassed-by-default `@jukebox-norm` loudness stage independent of EQ/visualiser,

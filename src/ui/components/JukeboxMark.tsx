@@ -22,7 +22,15 @@ export const JUKEBOX_MARK = [
   "  '-------------------'  ",
 ].join("\n");
 export const ASCII_JUKEBOX = JUKEBOX_MARK.replace(/[♫♬]/g, "*").replace(/─/g, "-").replace(/⠿/g, ":");
-export const COMPACT_JUKEBOX = "  .-------.  \n / JUKEBOX \\\n | [C L I] |\n | ::::::: |\n '---------'";
+export const COMPACT_JUKEBOX = [
+  "    .-------.    ",
+  "  .' JUKEBOX '.  ",
+  " /  ♫  ───  ♬  \\ ",
+  " |  [ C L I ]  | ",
+  " |   ⠿⠿⠿⠿⠿⠿⠿   | ",
+  " '-------------' ",
+].join("\n");
+export const ASCII_COMPACT_JUKEBOX = COMPACT_JUKEBOX.replace(/[♫♬]/g, "*").replace(/─/g, "-").replace(/⠿/g, ":");
 export function JukeboxMark({ animate = false, color = COLOR.alt, compact = false }: { animate?: boolean; color?: string; compact?: boolean }) {
   const [phase, setPhase] = useState(0);
   useEffect(() => {
@@ -31,9 +39,16 @@ export function JukeboxMark({ animate = false, color = COLOR.alt, compact = fals
     return () => clearInterval(timer);
   }, [animate]);
   const ascii = process.env.JUKEBOXCLI_LOGO === "ascii";
-  let mark = ascii ? ASCII_JUKEBOX : JUKEBOX_MARK;
+  let mark = compact ? (ascii ? ASCII_COMPACT_JUKEBOX : COMPACT_JUKEBOX) : (ascii ? ASCII_JUKEBOX : JUKEBOX_MARK);
   // Decorative cabinet lights only, never presented as an audio spectrum.
-  if (animate) mark = mark.replace(ascii ? ":".repeat(9) : "⠿".repeat(9),
-    (ascii ? [":::::::::", "::..:..::", ":..:::..:", "...:::..."] : ["⠿⠿⠿⠿⠿⠿⠿⠿⠿", "⠿⠿⠶⠶⠿⠶⠶⠿⠿", "⠿⠶⠶⠿⠿⠿⠶⠶⠿", "⠶⠶⠶⠿⠿⠿⠶⠶⠶"])[phase]!);
-  return <Text color={color}>{compact ? COMPACT_JUKEBOX : mark}</Text>;
+  if (animate) {
+    if (compact) {
+      mark = mark.replace(ascii ? ":".repeat(7) : "⠿".repeat(7),
+        (ascii ? [":::::::", "::.:.::", ":..:..:", "...:..."] : ["⠿⠿⠿⠿⠿⠿⠿", "⠿⠿⠶⠿⠶⠿⠿", "⠿⠶⠿⠿⠿⠶⠿", "⠶⠶⠿⠿⠿⠶⠶"])[phase]!);
+    } else {
+      mark = mark.replace(ascii ? ":".repeat(9) : "⠿".repeat(9),
+        (ascii ? [":::::::::", "::..:..::", ":..:::..:", "...:::..."] : ["⠿⠿⠿⠿⠿⠿⠿⠿⠿", "⠿⠿⠶⠶⠿⠶⠶⠿⠿", "⠿⠶⠶⠿⠿⠿⠶⠶⠿", "⠶⠶⠶⠿⠿⠿⠶⠶⠶"])[phase]!);
+    }
+  }
+  return <Text color={color}>{mark}</Text>;
 }

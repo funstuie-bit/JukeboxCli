@@ -22,7 +22,7 @@ export function estimateLabel(value?: DownloadEstimate): string {
 }
 /** One bounded cache per UI consumer. An aborted/failed lookup is never cached. */
 export function createSizeEstimator(lookup = async (args: string[], signal: AbortSignal) => {
-  const { stdout } = await execa(resolvedYtDlpPath(), args, { env: toolEnv(), cancelSignal: signal, timeout: 15_000, maxBuffer: 8 * 1024 * 1024 });
+  const { stdout } = await execa(resolvedYtDlpPath(), args, { env: toolEnv(), cancelSignal: signal, timeout: 15_000, maxBuffer: 64 * 1024 * 1024 });
   return JSON.parse(stdout);
 }) {
   const cache = new Map<string, { at: number; value: DownloadEstimate }>();

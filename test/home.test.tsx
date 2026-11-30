@@ -3,7 +3,7 @@ import { render, cleanup } from "ink-testing-library";
 import { StoreContext } from "../src/ui/store";
 import { makeStore } from "../scripts/fake-data";
 import { Home } from "../src/ui/sections/Home";
-import { ASCII_JUKEBOX, JUKEBOX_MARK } from "../src/ui/components/JukeboxMark";
+import { ASCII_COMPACT_JUKEBOX, ASCII_JUKEBOX, COMPACT_JUKEBOX, JUKEBOX_MARK } from "../src/ui/components/JukeboxMark";
 afterEach(cleanup);
 const tick = () => new Promise(r => setTimeout(r, 30));
 describe("listening-first Home", () => {
@@ -74,5 +74,25 @@ describe("listening-first Home", () => {
         expect(row.indexOf(mark === JUKEBOX_MARK ? "⠿" : ":") + 4).toBe(12);
       }
     }
+  });
+  it("centres the arched compact jukebox and restores the full mark on laptop heights", () => {
+    for (const mark of [COMPACT_JUKEBOX, ASCII_COMPACT_JUKEBOX]) {
+      const lines = mark.split("\n");
+      expect(lines.length).toBe(6);
+      expect(lines.every(row => row.length === 17)).toBe(true);
+      for (const row of lines) {
+        expect(row.search(/\S/) + row.trimEnd().length - 1).toBe(16);
+      }
+      expect(lines[1]!.indexOf("JUKEBOX") + 3).toBe(8);
+      expect(lines[3]!.indexOf("[ C L I ]") + 4).toBe(8);
+    }
+    expect(ASCII_COMPACT_JUKEBOX).toMatch(/^[\x20-\x7e\n]+$/);
+    const compactStore = makeStore({ rows: 34, cols: 120, listRows: 28, contentWidth: 92 });
+    const compactView = render(<StoreContext.Provider value={compactStore}><Home /></StoreContext.Provider>);
+    expect(compactView.lastFrame()).toContain(".-------.");
+    expect(compactView.lastFrame()).toContain("♫  ───  ♬");
+    const fullStore = makeStore({ rows: 40, cols: 120, listRows: 33, contentWidth: 92 });
+    const fullView = render(<StoreContext.Provider value={fullStore}><Home /></StoreContext.Provider>);
+    expect(fullView.lastFrame()).toContain(".-----------.");
   });
 });
