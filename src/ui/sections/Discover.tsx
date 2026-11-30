@@ -115,7 +115,20 @@ export function Discover({ videos: youtube = false }: { videos?: boolean } = {})
   const showPreview = youtube && preview && contentWidth >= 88 && listRows >= 15 && !details;
   const previewWidth = showPreview ? Math.min(38, Math.floor(contentWidth * .34)) : 0;
   const resultsWidth = contentWidth - previewWidth;
-  const rows = Math.max(1, listRows - (youtube ? 5 : 4) - (editing ? 1 : 0) - (details ? 6 : 0));
+  const visibleSuggestions = (() => {
+    if (!focused || !editing || !suggestions.length || contentWidth < 26) return [];
+    const fitted: string[] = [];
+    let used = "Suggestions:".length;
+    for (const sug of suggestions.slice(0, 4)) {
+      const w = stringWidth(`[${cleanText(sug)}]`) + 2;
+      if (used + w > contentWidth) break;
+      fitted.push(sug);
+      used += w;
+    }
+    return fitted;
+  })();
+  const showSuggestions = visibleSuggestions.length > 0;
+  const rows = Math.max(1, listRows - (youtube ? 5 : 4) - (focused && editing ? 1 : 0) - (showSuggestions ? 1 : 0) - (details ? 6 : 0));
   const selected = Math.min(cursor, Math.max(0, page.items.length - 1));
   const highlighted = page.items[selected]?.track;
   useEffect(() => {
@@ -226,26 +239,26 @@ export function Discover({ videos: youtube = false }: { videos?: boolean } = {})
   }, [history, youtube, query, kind, selected, busy, editing, parents.length]);
   const start = Math.max(0, Math.min(selected - Math.floor(rows / 2), page.items.length - rows));
   return <Box position="relative" flexDirection="column" width={contentWidth} height={listRows}>
-    <Text bold color={COLOR.alt} wrap="truncate-end">{browseIcon(youtube ? "video" : "music")} {youtube ? "YouTube Videos" : "Music Discover"} · {cleanText(page.title)}</Text>
-    {!youtube ? <Text color={COLOR.muted} wrap="truncate-end">{filters.map(f => f === kind ? `[${f}]` : f).join("  ")}</Text> : null}
-    {focused && editing ? <TextField defaultValue={query} width={contentWidth} placeholder={youtube ? "Search YouTube videos…" : "Search music…"} onChange={setQuery}
+    <Box height={1} flexShrink={0}><Text bold color={COLOR.alt} wrap="truncate-end">{browseIcon(youtube ? "video" : "music")} {youtube ? "YouTube Videos" : "Music Discover"} · {cleanText(page.title)}</Text></Box>
+    {!youtube ? <Box height={1} flexShrink={0}><Text color={COLOR.muted} wrap="truncate-end">{filters.map(f => f === kind ? `[${f}]` : f).join("  ")}</Text></Box> : null}
+    <Box height={1} flexShrink={0}>{focused && editing ? <TextField defaultValue={query} width={contentWidth} placeholder={youtube ? "Search YouTube videos…" : "Search music…"} onChange={setQuery}
       onSubmit={value => { setQuery(value); search(value); }} />
       : youtube ? <MouseRow active={focused && menu === null && !recentOpen && !details} onClick={() => { setEditing(true); }} width={contentWidth}>
         <Text color={COLOR.muted} wrap="truncate-end">Search: {query || "type a video, channel or topic"} · / edit</Text>
-      </MouseRow> : <Text color={COLOR.muted} wrap="truncate-end">{busy ? "Loading… esc cancels" : notice || `/ search${youtube ? "" : " · [ ] type"} · enter audio/open · c actions · A/P queue · d download`}</Text>}
-    {focused && editing ? <Box width={contentWidth}>
+      </MouseRow> : <Text color={COLOR.muted} wrap="truncate-end">{busy ? "Loading… esc cancels" : notice || `/ search${youtube ? "" : " · [ ] type"} · enter audio/open · c actions · A/P queue · d download`}</Text>}</Box>
+    {focused && editing ? <Box width={contentWidth} height={1} flexShrink={0}>
       <MouseRow allowDuringText active={focused} width={Math.max(1, contentWidth - 18)} onClick={() => setEditing(false)}>
         <Text color={COLOR.alt} wrap="truncate-end">Enter searches · Esc / click here cancels</Text>
       </MouseRow>
       <MouseRow allowDuringText active={focused} width={18} onClick={openRecent}><Text color={COLOR.alt}>Recent searches</Text></MouseRow>
     </Box> : null}
-    {focused && editing && suggestions.length > 0 ? <Box width={contentWidth} gap={2}>
-      <Text color={COLOR.muted} wrap="truncate-end">Suggestions:</Text>
-      {suggestions.slice(0, 4).map(sug => <MouseRow key={sug} allowDuringText active={focused} onClick={() => { setQuery(sug); search(sug); }}><Text color={COLOR.alt} wrap="truncate-end">[{sug}]</Text></MouseRow>)}
+    {showSuggestions ? <Box width={contentWidth} height={1} flexShrink={0} gap={2}>
+      <Text color={COLOR.muted}>Suggestions:</Text>
+      {visibleSuggestions.map(sug => <MouseRow key={sug} allowDuringText active={focused} onClick={() => { setQuery(sug); search(sug); }}><Text color={COLOR.alt}>[{cleanText(sug)}]</Text></MouseRow>)}
     </Box> : null}
-    {youtube ? <>
+    {youtube ? <Box height={1} flexShrink={0}>
       <Text color={COLOR.muted} wrap="truncate-end">{busy ? "Searching… esc cancels" : notice || (editing ? "Editing search" : `Enter ${browseIcon("video")} video · a audio only · c actions · A/P queue · d download`)}</Text>
-    </> : null}
+    </Box> : null}
     <Box width={contentWidth} height={youtube ? rows + 1 : rows}>
     <Box flexDirection="column" width={resultsWidth}>
     {youtube ? <Text color={COLOR.alt} wrap="truncate-end">{resultsWidth >= 112 ? "  " + padColumn("Title", resultsWidth - 64) + padColumn("Channel", 22) + padColumn("Published", 20) + padColumn("Views", 12) + "Duration" : resultsWidth >= 65 ? "   Title".padEnd(Math.floor(resultsWidth * .58)) + "Channel".padEnd(Math.floor(resultsWidth * .26)) + "Duration" : "Video · Channel · Duration"}</Text> : null}

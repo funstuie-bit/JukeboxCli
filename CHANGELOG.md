@@ -3,6 +3,13 @@
 Release notes describe what changed in each build. For what works now and the
 remaining limits, see [feature status](FEATURES.md).
 
+## 2.0.0-beta.3 — Pre-release (Discover search bar layout fix)
+
+- **Search bar & suggestions layout:** account for the live suggestions row in the
+  `YouTube Videos` and `Music Discover` height budget, fit suggestion chips cleanly
+  on a single line, and lock header/search/status rows (`flexShrink={0}`) so typing
+  never jumps onto the section header or collides with `Editing search`.
+
 ## 2.0.0-beta.2 — Pre-release (stream buffer fix, jukebox cabinet & Settings version)
 
 - **Large YouTube metadata fix:** raise `yt-dlp --dump-single-json` `maxBuffer` from

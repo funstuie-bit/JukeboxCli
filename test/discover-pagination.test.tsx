@@ -8,15 +8,16 @@ import { makeStore } from "../scripts/fake-data";
 import { mouseEvents, mousePresses } from "../src/ui/mouse";
 import { Discover } from "../src/ui/sections/Discover";
 import { trackFromUrl } from "../src/player/url";
-const fixture = vi.hoisted(() => ({ more: vi.fn(), browse: vi.fn(), videos: vi.fn() }));
+const fixture = vi.hoisted(() => ({ more: vi.fn(), browse: vi.fn(), videos: vi.fn(), suggest: vi.fn(async () => [] as string[]) }));
 vi.mock("../src/sources/music", async importOriginal => ({
   ...await importOriginal<typeof import("../src/sources/music")>(),
   searchMusic: async () => ({ title: "Results", items: [{ id: "1", title: "First album", kind: "album" }], more: fixture.more }),
   browseMusic: fixture.browse,
   searchYouTubeVideos: fixture.videos,
+  fetchSearchSuggestions: fixture.suggest,
 }));
 vi.mock("../src/player/art", () => ({ loadCoverArt: async () => null }));
-beforeEach(() => { rmSync(searchHistoryFile, { force: true }); });
+beforeEach(() => { rmSync(searchHistoryFile, { force: true }); fixture.suggest.mockReset().mockResolvedValue([]); });
 it("only auto-fetches with opt-in and stops at an empty continuation", async () => {
   fixture.more.mockResolvedValue({ title: "Results", items: [], more: fixture.more });
   const store = makeStore({ region: "content" }); store.config.autoLoadMore = true;
@@ -202,4 +203,34 @@ it("keeps a responsive preview beside results, follows selection and suspends it
   expect(view.lastFrame()).not.toContain("Video preview");
   expect(Math.max(...view.lastFrame()!.split("\n").map(stringWidth))).toBeLessThanOrEqual(40);
   expect(view.lastFrame()!.split("\n").length).toBeLessThanOrEqual(12);
+});
+
+it("keeps header, search input, suggestions and status on separate rows when search suggestions load", async () => {
+  const track = { ...trackFromUrl("https://www.youtube.com/watch?v=abcdefghijk"), artist: "The AI Daily Brief", durationSec: 1578 };
+  fixture.videos.mockResolvedValue({
+    title: "ai daily brief",
+    items: Array.from({ length: 20 }, (_, i) => ({ id: `v${i}`, kind: "video", title: `Episode ${i}`, track })),
+  });
+  fixture.suggest.mockResolvedValue(["blade runner 2099", "blade runner", "blade runner 2099 review", "blade runner 2049"]);
+  const store = makeStore({ region: "content", contentWidth: 100, listRows: 24 });
+  const view = await renderReady(<StoreContext.Provider value={store}><Discover videos /></StoreContext.Provider>, 120);
+  await press(view, "ai daily brief"); await press(view, "\r");
+  await vi.waitFor(() => expect(view.lastFrame()).toContain("Episode 0"));
+  await press(view, "/");
+  // Clear existing query and type a new one to trigger suggestions
+  await press(view, "\x15");
+  await press(view, "blade runner");
+  await vi.waitFor(() => expect(view.lastFrame()).toContain("Suggestions:"), { timeout: 2000 });
+  const lines = view.lastFrame()!.split("\n");
+  expect(lines.length).toBeLessThanOrEqual(24);
+  expect(lines[0]).toContain("YouTube Videos · ai daily brief");
+  expect(lines[0]).not.toContain("blade runner");
+  expect(lines[1]).toContain("blade runner");
+  expect(lines[2]).toContain("Enter searches");
+  expect(lines[3]).toContain("Suggestions:");
+  expect(lines[3]).toContain("[blade runner 2099]");
+  expect(lines[4]).toContain("Editing search");
+  expect(lines[4]).not.toContain("[blade runner");
+  expect(Math.max(...lines.map(stringWidth))).toBeLessThanOrEqual(100);
+  view.unmount();
 });
