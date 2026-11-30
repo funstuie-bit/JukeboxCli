@@ -3,6 +3,19 @@
 Release notes describe what changed in each build. For what works now and the
 remaining limits, see [feature status](FEATURES.md).
 
+## 2.0.0-beta.2 — Pre-release (stream buffer fix, jukebox cabinet & Settings version)
+
+- **Large YouTube metadata fix:** raise `yt-dlp --dump-single-json` `maxBuffer` from
+  8 MiB to 64 MiB in stream resolution and size estimation so videos with large caption
+  and format tables resolve cleanly.
+- **Diagnostics:** log redacted stream-lookup failure codes to `9 Settings → Session
+  diagnostics` so exported sanitised reports (`E`) capture real lookup causes.
+- **Home ASCII jukebox:** lower the full 10-line cabinet threshold to 32 terminal rows
+  for laptop windows and redesign the compact cabinet as a symmetric 6-line arched
+  jukebox with speaker grille and ASCII fallback.
+- **Settings version:** display `JukeboxCli v<version>` in the `9 Settings` header
+  and Session diagnostics row.
+
 ## 2.0.0-beta.1 — Pre-release (audio/lyrics/themes, video/SponsorBlock, podcasts/servers & desktop hooks)
 
 - **Audio & sleep tools:** native `mpv` ReplayGain (`off`/`track`/`album`), separate

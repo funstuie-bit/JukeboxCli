@@ -59,6 +59,7 @@ import { ThemeEditor } from "../components/ThemeEditor";
 import { SettingsChoices } from "../components/SettingsChoices";
 import { ShortcutEditor } from "../components/ShortcutEditor";
 import { installMacVisualizer, macVisualizerSupported } from "../../player/macos-visualizer-install";
+import pkg from "../../../package.json";
 
 type Mode =
   | "theme-editor"
@@ -248,7 +249,7 @@ export function Settings() {
     },
     { value: "appearance", name: "Player appearance", detail: `${playerThemeLabel(config.playerTheme)} · visualizer ${config.visualizerMode ?? "classic"}` },
     { value: "tools", name: "Listening tools", detail: "Audio format · sleep timer · equaliser · power" },
-    { value: "diagnostics", name: "Session diagnostics", detail: "Read errors · export a sanitised report" },
+    { value: "diagnostics", name: "Session diagnostics", detail: `Read errors · export a sanitised report · v${pkg.version}` },
     { value: "genres", name: "Scan genre tags", detail: "Read local tags without changing audio" },
     { value: "controls", name: "Keyboard and mouse", detail: config.mouseMode === "click" ? "Mouse: click · left plays, right opens actions" : `Mouse: ${config.mouseMode ?? "wheel"} · choose click to enable left/right actions` },
   ];
@@ -1280,7 +1281,7 @@ export function Settings() {
 
   return (
     <Box flexDirection="column">
-      <Header title="Settings" focused={focused} />
+      <Header title={`Settings · JukeboxCli v${pkg.version}`} focused={focused} />
       <Box flexDirection="column">
         {entries.slice(menuStart, menuStart + menuRows).map((it, i) => {
           const here = i + menuStart === cursor && focused;
