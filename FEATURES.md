@@ -3,7 +3,10 @@
 These features are in the app now. That doesn't mean every station, terminal
 or online service will cooperate. The limits are listed below.
 
-## Pre-release — 2.0.0-beta.2 (stable Latest / Homebrew stays 1.9.0)
+## Pre-release — 2.0.0-beta.3 (stable Latest / Homebrew stays 1.9.0)
+
+- **Beta.3 fix:** keep the YouTube Videos / Music Discover header, search input,
+  live search suggestions and status rows strictly non-overlapping on separate lines.
 
 - **Beta.2 polish & fixes:** 64 MiB `yt-dlp` JSON buffer for YouTube videos with
   large caption/format tables, redacted stream-lookup failure logging into
