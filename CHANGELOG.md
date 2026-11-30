@@ -3,7 +3,7 @@
 Release notes describe what changed in each build. For what works now and the
 remaining limits, see [feature status](FEATURES.md).
 
-## Unreleased (source preview)
+## 2.0.0-beta.1 — Pre-release (audio/lyrics/themes, video/SponsorBlock, podcasts/servers & desktop hooks)
 
 - **Audio & sleep tools:** native `mpv` ReplayGain (`off`/`track`/`album`), separate
   `@jukebox-norm` loudness normalisation filter (bypassed by default), playback speed
