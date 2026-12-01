@@ -69,6 +69,9 @@ export function youtubeFormatSelector(
   if (mode === "video") {
     const parts: string[] = [];
     if (preferHlsAudio) {
+      if (audioPref) parts.push(`bestvideo[protocol^=m3u8]+bestaudio[protocol^=m3u8]${audioPref}`);
+      parts.push("bestvideo[protocol^=m3u8]+bestaudio[protocol^=m3u8]");
+      parts.push("best[protocol^=m3u8]");
       if (audioPref) parts.push(`bestvideo+bestaudio[protocol^=m3u8]${audioPref}`);
       parts.push("bestvideo+bestaudio[protocol^=m3u8]");
     }
@@ -115,9 +118,9 @@ export function createStreamResolver(
     if (!fresh && cached && cached.expiresAt > Date.now()) return cached;
     signal.throwIfAborted();
     try {
-      // Some YouTube direct audio links resolve successfully but return 403
-      // when opened. The existing single retry can choose HLS audio instead,
-      // without dropping configured cookies or reducing the video resolution.
+      // Some YouTube direct HTTPS video or audio links resolve successfully but
+      // return HTTP 403 when mpv opens them. The single fresh retry switches to
+      // HLS (m3u8) video + audio first without dropping configured cookies.
       const preferHlsAudio = fresh && track.source === "youtube";
       const format = track.source === "youtube"
         ? youtubeFormatSelector(mode, preferHlsAudio, cfg.preferOriginalAudio !== false, cfg.preferredAudioLang)
