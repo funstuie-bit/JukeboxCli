@@ -32,10 +32,11 @@ signed-out YouTube Music Quick Picks & Moods (`M`), Song Radio & opt-in Autoplay
 live search suggestions, local Watch Later (`w`) & Save Queue as Playlist (`S`),
 **Podcasts** (`K` — Apple Podcasts search + RSS feeds), read-only **Music Servers**
 (`J` — Navidrome / Jellyfin / Subsonic), remote-control CLI (`--ctl`, `--bar`, `--play`),
-opt-in desktop track notifications, scoped Linux MPRIS2 helper, 64 MiB `yt-dlp`
-JSON buffer for large YouTube videos, version display in Settings, and a restored
-arched ASCII jukebox cabinet on laptop-sized windows. Published stable Latest /
-Homebrew remains **1.9.0**.
+opt-in desktop track notifications, scoped Linux MPRIS2 D-Bus player
+(`org.mpris.MediaPlayer2.jukeboxcli`), Linux keyring cookie-error recovery,
+64 MiB `yt-dlp` JSON buffer for large YouTube videos, version display in Settings,
+and a restored arched ASCII jukebox cabinet on laptop-sized windows. Published
+stable Latest / Homebrew remains **1.9.0**.
 
 **New in 1.9.0:** compact Home/mini-player, command search, sleep timers, EQ,
 audio details, per-item resume, chapters and pointer dragging. Press **Ctrl+K**

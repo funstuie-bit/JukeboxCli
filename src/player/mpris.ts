@@ -12,6 +12,8 @@ export interface MprisMetadata {
   album: string;
   lengthUs: number;
   positionUs: number;
+  volume?: number;
+  rate?: number;
 }
 
 export function mprisPayload(playback: Playback): MprisMetadata {
@@ -23,6 +25,8 @@ export function mprisPayload(playback: Playback): MprisMetadata {
     album: s.track?.album ? cleanText(s.track.album).slice(0, 200) : "",
     lengthUs: isLive(s.track) ? 0 : Math.max(0, Math.round(s.duration * 1_000_000)),
     positionUs: isLive(s.track) ? 0 : Math.max(0, Math.round(s.position * 1_000_000)),
+    volume: Math.max(0, Math.min(1, s.volume / 100)),
+    rate: s.speed ?? 1,
   };
 }
 

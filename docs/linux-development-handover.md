@@ -5,11 +5,18 @@ Linux and macOS use one source history and release process.
 
 ## Current state
 
-- Current source: `1.8.1`, including Home setup/artwork and [audio/video controls](video-playback.md).
-- Production release/Homebrew: `v1.8.1`; the accepted native-thumbnail fixes are included.
+- Current source (`main`): `2.0.0-beta.3` + Linux MPRIS2, keyring cookie-error classification and dependency security fixes.
+- Production release/Homebrew: `v1.9.0` (stable Latest; `Formula/jukeboxcli.rb` untouched at `1.9.0`).
 - Public source: `https://github.com/funstuie-bit/JukeboxCli.git`
 - Private mirror connection details belong in private maintainer notes, not here
 - Branch: `main`; both remotes must contain the same commits
+
+### 2026-12-01 Linux sync & fixes (post-2.0.0-beta.3)
+
+- **Real Linux MPRIS2 D-Bus service (`native/platform-events/mpris.mjs`):** replaced the `dbus-monitor` stub with a zero-dependency pure-Node session D-Bus client that registers `org.mpris.MediaPlayer2.jukeboxcli` (or `.instance<pid>` when another instance is active), serves `Introspectable`, `Peer`, `Properties.Get`/`GetAll` (`PlaybackStatus`, `Metadata`, `Position`, `Volume`, `Rate`, capability flags), emits `PropertiesChanged` on state/track updates, handles `Play`/`Pause`/`PlayPause`/`Next`/`Previous`/`Stop`, and releases the bus name cleanly on parent stdin EOF without installing any daemon. Verified live with `busctl --user` on Arch Linux and covered by a mock-bus unit test in `test/platform-events.test.ts`.
+- **Linux Secret Service / keyring cookie-error classification (`src/ytdlp/errors.ts`):** classify `Item does not exist!` and GNOME Keyring / `secretstorage` / KWallet lookup failures as `cookies` errors when browser cookies are configured, so JukeboxCli reports a cookie-read issue and surfaces the explicit `Retry without cookies` action instead of a generic stream-lookup failure.
+- **Dependencies:** patched `cross-spawn`, `vitest`/`@vitest/mocker` and `vite` in `package-lock.json`; `npm audit` and `npm audit --omit=dev` both report zero vulnerabilities.
+- **Linux verification:** full test suite, `typecheck`, `prepublishOnly` (build, dist-imports, 600-redraw guard), `smoke-listening-tools.ts`, `smoke-video.ts`, `smoke-install.ts`, `linux.mjs` logind observer, and live `busctl --user` MPRIS2 verification passed on Arch Linux.
 
 ### 2026-10-17 stable release — 1.8.1
 

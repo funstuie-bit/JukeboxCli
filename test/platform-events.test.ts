@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { spawn } from "node:child_process";
+import net from "node:net";
 import { mkdtemp, writeFile, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -19,4 +20,107 @@ it("Linux observer reports logind events and removes its owned monitor on parent
     await wait(()=>{try{process.kill(owned!,0);return false;}catch{return true;}});
     owned=undefined;
   } finally {child.kill("SIGTERM");if(owned)try{process.kill(owned,"SIGTERM");}catch{} await rm(dir,{recursive:true,force:true});}
+});
+
+it("Linux MPRIS2 helper registers bus name, serves metadata/methods and exits cleanly on EOF", async () => {
+  if (process.platform === "win32") return;
+  const dir = await mkdtemp(path.join(os.tmpdir(), "jukebox-mpris-"));
+  const sockPath = path.join(dir, "bus");
+  const buildMsg = (type: number, serial: number, fields: [number, string, Buffer][], sig = "", body = Buffer.alloc(0)) => {
+    const pad = (len: number, align: number) => (align - (len % align)) % align;
+    const chunks: Buffer[] = [];
+    let pos = 0;
+    const push = (b: Buffer) => { chunks.push(b); pos += b.length; };
+    const align = (a: number) => { const n = pad(pos, a); if (n) push(Buffer.alloc(n)); };
+    const u32 = (v: number) => { align(4); const b = Buffer.alloc(4); b.writeUInt32LE(v, 0); push(b); };
+    const str = (s: string) => { const u = Buffer.from(s, "utf8"); u32(u.length); push(u); push(Buffer.from([0])); };
+    const sigBuf = (s: string) => { const a = Buffer.from(s, "ascii"); push(Buffer.from([a.length])); push(a); push(Buffer.from([0])); };
+    push(Buffer.from([0x6c, type, 0, 1]));
+    u32(body.length); u32(serial);
+    const allFields = sig ? [...fields, [8, "g", Buffer.concat([Buffer.from([sig.length]), Buffer.from(sig, "ascii"), Buffer.from([0])])] as [number, string, Buffer]] : fields;
+    align(4);
+    const lenBuf = Buffer.alloc(4); push(lenBuf); align(8);
+    const start = pos;
+    for (const [code, fsig, fval] of allFields) { align(8); push(Buffer.from([code])); sigBuf(fsig); if (fsig === "u" || fsig === "s" || fsig === "o") align(4); push(fval); }
+    lenBuf.writeUInt32LE(pos - start, 0);
+    align(8);
+    if (body.length) push(body);
+    return Buffer.concat(chunks);
+  };
+  const dbusStr = (s: string) => { const u = Buffer.from(s, "utf8"); const b = Buffer.alloc(4 + u.length + 1); b.writeUInt32LE(u.length, 0); u.copy(b, 4); return b; };
+  const dbusU32 = (v: number) => { const b = Buffer.alloc(4); b.writeUInt32LE(v, 0); return b; };
+
+  const seenBodies: string[] = [];
+  let serverSerial = 100;
+  let clientConn: net.Socket | undefined;
+  const server = net.createServer((conn) => {
+    clientConn = conn;
+    let buf = Buffer.alloc(0);
+    let authed = false;
+    conn.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (!authed) {
+        const nl = buf.indexOf("\r\n");
+        if (nl < 0) return;
+        buf = buf.subarray(nl + 2);
+        conn.write("OK 0123456789abcdef\r\n");
+        authed = true;
+        return;
+      }
+      if (buf.subarray(0, 7).toString("ascii") === "BEGIN\r\n") buf = buf.subarray(7);
+      while (buf.length >= 16) {
+        const bodyLen = buf.readUInt32LE(4), serial = buf.readUInt32LE(8), fieldsLen = buf.readUInt32LE(12);
+        const total = ((16 + fieldsLen + 7) & ~7) + bodyLen;
+        if (buf.length < total) break;
+        const pkt = buf.subarray(0, total);
+        buf = buf.subarray(total);
+        const text = pkt.toString("utf8");
+        seenBodies.push(text);
+        if (text.includes("Hello")) {
+          conn.write(buildMsg(2, serverSerial++, [[5, "u", dbusU32(serial)]], "s", dbusStr(":1.99")));
+        } else if (text.includes("RequestName")) {
+          conn.write(buildMsg(2, serverSerial++, [[5, "u", dbusU32(serial)]], "u", dbusU32(1)));
+        }
+      }
+    });
+  });
+
+  await new Promise<void>((res) => server.listen(sockPath, res));
+  const child = spawn(process.execPath, [path.resolve("native/platform-events/mpris.mjs")], {
+    env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: `unix:path=${sockPath}` },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stdout = "";
+  child.stdout.on("data", (d) => { stdout += d.toString(); });
+  const exited = new Promise<number | null>((res) => child.once("exit", res));
+  const wait = async (pred: () => boolean) => {
+    const end = Date.now() + 4000;
+    while (!pred()) { if (Date.now() > end) throw Error(`MPRIS test timed out; stdout=${stdout}`); await new Promise((r) => setTimeout(r, 20)); }
+  };
+
+  try {
+    await wait(() => stdout.includes('"type":"ready"'));
+    expect(stdout).toContain("org.mpris.MediaPlayer2.jukeboxcli");
+    expect(seenBodies.some((s) => s.includes("org.mpris.MediaPlayer2.jukeboxcli"))).toBe(true);
+
+    child.stdin.write(JSON.stringify({ status: "Playing", title: "Track One", artist: "Artist", album: "Album", lengthUs: 120_000_000, positionUs: 10_000_000 }) + "\n");
+    await wait(() => seenBodies.some((s) => s.includes("PropertiesChanged") && s.includes("Track One")));
+
+    // Send PlayPause method call from mock bus and expect action + reply
+    clientConn!.write(buildMsg(1, serverSerial++, [
+      [1, "o", dbusStr("/org/mpris/MediaPlayer2")],
+      [2, "s", dbusStr("org.mpris.MediaPlayer2.Player")],
+      [3, "s", dbusStr("PlayPause")],
+      [7, "s", dbusStr(":1.1")],
+    ]));
+    await wait(() => stdout.includes('"type":"play-pause"'));
+
+    child.stdin.end();
+    const code = await Promise.race([exited, new Promise<never>((_, rej) => setTimeout(() => rej(Error("MPRIS helper did not exit")), 4000))]);
+    expect(code).toBe(0);
+  } finally {
+    child.kill("SIGTERM");
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
