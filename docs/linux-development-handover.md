@@ -5,8 +5,8 @@ Linux and macOS use one source history and release process.
 
 ## Current state
 
-- Current source (`main`): `2.0.0-beta.3` + Linux MPRIS2, keyring cookie-error classification and dependency security fixes.
-- Production release/Homebrew: `v1.9.0` (stable Latest; `Formula/jukeboxcli.rb` untouched at `1.9.0`).
+- Current source (`main`): `2.0.0` (shared macOS/Linux stable release).
+- Production release/Homebrew: `v2.0.0` (stable Latest; `Formula/jukeboxcli.rb` pinned to `v2.0.0`).
 - Public source: `https://github.com/funstuie-bit/JukeboxCli.git`
 - Private mirror connection details belong in private maintainer notes, not here
 - Branch: `main`; both remotes must contain the same commits

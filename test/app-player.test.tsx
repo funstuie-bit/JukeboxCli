@@ -137,12 +137,12 @@ describe("App player workflow", () => {
   it("restores text ownership after shrinking into mini mode and returns focus from a hidden sidebar",async()=>{
     const view=await app(); await tick();await tick();
     await press(view,"\t");expect(view.lastFrame()).toContain("Tab for Home choices");
-    Object.defineProperty(view.stdout,"columns",{value:60,configurable:true});view.stdout.emit("resize");await tick();
-    expect(view.lastFrame()).toContain("↑↓ choose · Enter open");
+    Object.defineProperty(view.stdout,"columns",{value:60,configurable:true});view.stdout.emit("resize");
+    await vi.waitFor(()=>expect(view.lastFrame()).toContain("↑↓ choose · Enter open"));
     Object.defineProperty(view.stdout,"columns",{value:100,configurable:true});view.stdout.emit("resize");await tick();
     await press(view,"9");await press(view,"\r"); // YouTube handle text field
-    Object.defineProperty(view.stdout,"columns",{value:40,configurable:true});view.stdout.emit("resize");await tick();
-    expect(view.lastFrame()).toContain("Enlarge for full view");
+    Object.defineProperty(view.stdout,"columns",{value:40,configurable:true});view.stdout.emit("resize");
+    await vi.waitFor(()=>expect(view.lastFrame()).toContain("Enlarge for full view"));
     Object.defineProperty(view.stdout,"columns",{value:100,configurable:true});view.stdout.emit("resize");await tick();
     await press(view,"n");await press(view,"\x0b");
     expect(view.lastFrame()).not.toContain("Commands · type");

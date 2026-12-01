@@ -3,16 +3,7 @@
 These features are in the app now. That doesn't mean every station, terminal
 or online service will cooperate. The limits are listed below.
 
-## Pre-release — 2.0.0-beta.3 (stable Latest / Homebrew stays 1.9.0)
-
-- **Beta.3 fix:** keep the YouTube Videos / Music Discover header, search input,
-  live search suggestions and status rows strictly non-overlapping on separate lines.
-
-- **Beta.2 polish & fixes:** 64 MiB `yt-dlp` JSON buffer for YouTube videos with
-  large caption/format tables, redacted stream-lookup failure logging into
-  `9 Settings → Session diagnostics` (`E` exports a sanitised report), visible
-  version label in Settings, and an arched compact ASCII jukebox with a 32-row
-  threshold for the full cabinet on laptop screens.
+## Current release — 2.0.0
 
 - **Audio & sleep polish:** native `mpv` ReplayGain (`off`/`track`/`album`), optional
   bypassed-by-default `@jukebox-norm` loudness stage independent of EQ/visualiser,
@@ -25,16 +16,23 @@ or online service will cooperate. The limits are listed below.
 - **YouTube & video finish:** prefer original creator audio over AI auto-dubs, live
   `mpv` audio/subtitle track switching and Picture-in-Picture (`ontop`), opt-in
   SponsorBlock auto-skip with undo, signed-out YouTube Music Quick Picks & Moods (`M`),
-  Song Radio and opt-in end-of-queue Autoplay, live search suggestions, local Watch
-  Later (`w`), and Save Queue as Playlist (`S`).
+  Song Radio and opt-in end-of-queue Autoplay, live search suggestions on their own
+  non-overlapping row, local Watch Later (`w`), Save Queue as Playlist (`S`), 64 MiB
+  `yt-dlp` JSON buffer for large YouTube videos, and redacted lookup-error logging into
+  `9 Settings → Session diagnostics` (`E` exports a sanitised report).
 - **Podcasts & remote libraries:** Podcasts (`K`) via Apple Podcasts directory and
-  RSS/Atom feeds reusing per-item resume and playback speed; read-only Navidrome,
-  Jellyfin and Subsonic servers (`J`) with mode-`0600` token storage and in-memory
-  stream resolution (zero credentials in session/history JSON).
-- **Desktop hooks:** profile-scoped remote-control CLI (`--ctl`, `--bar`, `--play`),
-  opt-in debounced desktop track notifications, and a scoped Linux MPRIS2 bridge.
+  RSS/Atom feeds reusing per-item resume, chapters and playback speed; read-only
+  Navidrome, Jellyfin and Subsonic servers (`J`) with mode-`0600` token storage and
+  in-memory stream resolution (zero credentials in session/history JSON).
+- **Desktop hooks, Linux MPRIS2 & UX polish:** profile-scoped remote-control CLI
+  (`--ctl`, `--bar`, `--play`), opt-in debounced desktop track notifications, a
+  zero-dependency pure-Node Linux session D-Bus MPRIS2 service owning
+  `org.mpris.MediaPlayer2.jukeboxcli` (clean exit, no daemon), Linux keyring
+  cookie-error classification (`Retry without cookies`), `Clear cookies` pinned first
+  in `Settings → Cookies`, `Select` scroll hints, visible version in `9 Settings`,
+  and an arched compact ASCII jukebox with a 32-row full-cabinet threshold.
 
-## Current release — 1.9.0
+## Also included from 1.9.0
 
 - Compact Home cabinet, three-line mini-player, collapsible sidebar and a more
   balanced Clean layout. Responsive real-history/Continue and station covers.

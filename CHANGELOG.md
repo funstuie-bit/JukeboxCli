@@ -3,22 +3,42 @@
 Release notes describe what changed in each build. For what works now and the
 remaining limits, see [feature status](FEATURES.md).
 
-## Unreleased (post-2.0.0-beta.3 Linux fixes)
+## 2.0.0 — Audio/lyrics/themes, video & SponsorBlock, Podcasts, Music Servers & Linux MPRIS2
 
-- **Linux MPRIS2 D-Bus service:** register `org.mpris.MediaPlayer2.jukeboxcli`
-  (or `.instance<pid>`) directly on the session D-Bus while running, serving
-  MPRIS2 metadata/status properties, `PropertiesChanged` signals, and
-  `Play`/`Pause`/`PlayPause`/`Next`/`Previous`/`Stop` with zero external
-  binaries or persistent services.
-- **Linux keyring cookie-error recovery & Cookies picker visibility:** classify
-  GNOME Keyring / `secretstorage` / KWallet lookup failures (such as
-  `ERROR: Item does not exist!`) as cookie-read errors when browser cookies are
-  configured so JukeboxCli offers the explicit `Retry without cookies` action
-  instead of a generic stream error; place `Clear cookies` at the top of
-  `Settings → Cookies` when cookies are configured and show `↑/↓ N more` scroll
-  indicators on `Select` lists so options below row 5 are never silently hidden.
-- **Dependency security patches:** update `package-lock.json` (`cross-spawn`,
-  `vitest`/`@vitest/mocker`, `vite`) so `npm audit` reports zero vulnerabilities.
+Promotes the `2.0.0-beta.1`–`beta.3` and Linux follow-up work to the shared macOS
+and Linux stable release (and updates the macOS Homebrew formula pin).
+
+- **Audio & sleep tools:** native `mpv` ReplayGain (`off`/`track`/`album`), separate
+  `@jukebox-norm` loudness normalisation filter (bypassed by default), pitch-locked
+  playback speed (`0.5×`–`2.0×`, live-safe), and 10s sleep-timer fade-out restoring
+  configured volume on pause.
+- **Lyrics & themes:** per-track synced lyrics offsets (`[`/`]`/`{`/`}`/`\`), full-screen
+  lyrics view (`e` / Commands), explicit local `.lrc` sidecar saving (`s`), and seven
+  new WCAG-verified palettes (Catppuccin Mocha, Tokyo Night, Rosé Pine, Gruvbox Dark,
+  Nord, Dracula, and Match Omarchy).
+- **YouTube, discovery & video:** prefer original creator audio over AI auto-dubs, live
+  `mpv` audio/subtitle track switcher, Picture-in-Picture (`ontop`), opt-in SponsorBlock
+  auto-skip with undo, signed-out YouTube Music Quick Picks & Moods (`M`), Song Radio
+  and opt-in Autoplay, debounced search suggestions on their own non-overlapping row,
+  local Watch Later (`w`), Save Queue as Playlist (`S`), 64 MiB `yt-dlp` JSON buffer for
+  large metadata tables, and redacted stream-lookup failure logging in `9 Settings →
+  Session diagnostics`.
+- **Podcasts & Music Servers:** Podcasts (`K` — Apple Podcasts directory + RSS/Atom
+  feeds reusing resume/chapters/speed) and read-only Navidrome/Jellyfin/Subsonic servers
+  (`J` — mode-`0600` tokens, zero credentials in session/history JSON).
+- **Desktop hooks & Linux MPRIS2:** profile-scoped remote-control CLI (`--ctl`, `--bar`,
+  `--play`), opt-in debounced desktop track notifications, and a zero-dependency pure-Node
+  Linux session D-Bus MPRIS2 service owning `org.mpris.MediaPlayer2.jukeboxcli` (or
+  `.instance<pid>`) with clean release on exit.
+- **UX, cookies & security:** arched compact ASCII jukebox + 32-row full-cabinet
+  threshold, visible `JukeboxCli v2.0.0` version in `9 Settings`, Linux keyring
+  cookie-error recovery (`Retry without cookies`), `Clear cookies` pinned first in
+  `Settings → Cookies`, `↑/↓ N more` scroll indicators on `Select` lists, and zero
+  `npm audit` vulnerabilities (`cross-spawn`, `vitest`, `vite` patched).
+- Independent interaction inspiration from Phaenna, pova, SoulWave, Musinator and
+  Cloofy; no upstream source or artwork copied.
+
+### Beta & pre-release history (included in 2.0.0)
 
 ## 2.0.0-beta.3 — Pre-release (Discover search bar layout fix)
 
