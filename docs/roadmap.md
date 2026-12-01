@@ -1,10 +1,10 @@
 # Roadmap
 
-## Pre-release 2.0.0-beta.3 — post-1.9.0 upgrades (Stages 1–6)
+## Shipped in 2.0.0 — post-1.9.0 upgrades (Stages 1–6)
 
-Published as GitHub pre-release **`v2.0.0-beta.3`** (following `v2.0.0-beta.2`, fixing
-the YouTube Videos / Music Discover search bar & live-suggestions row overlap; published
-stable Latest / Homebrew remains **1.9.0**). Independent TypeScript/mpv implementations inspired by
+Published as stable release **`v2.0.0`** across macOS (including Homebrew) and Linux
+following `2.0.0-beta.1`–`beta.3` and the Linux MPRIS2 / keyring / Settings fixes.
+Independent TypeScript/mpv implementations inspired by
 Phaenna, pova, SoulWave, Musinator and Cloofy; no upstream source or assets copied.
 
 - [x] **Stage 1 — Audio & sleep polish:** ReplayGain (`off`/`track`/`album`), separate
@@ -24,11 +24,12 @@ Phaenna, pova, SoulWave, Musinator and Cloofy; no upstream source or assets copi
   feeds reusing resume/speed) and read-only Navidrome/Jellyfin/Subsonic servers (`J`)
   with mode-`0600` token storage and credential-free session/history metadata.
 - [x] **Stage 6 — Desktop hooks:** profile-scoped remote-control CLI (`--ctl`, `--bar`,
-  `--play`), opt-in debounced desktop notifications, scoped Linux MPRIS2 bridge and
-  **Match Omarchy** live theme support.
-- [ ] Physical acceptance on macOS and Linux: live SponsorBlock/PiP, homelab
-  Navidrome/Jellyfin streaming, desktop notifications, MPRIS/`playerctl`, Omarchy
-  theme/bar integration, and Mac/Linux release CI before publication.
+  `--play`), opt-in debounced desktop notifications, zero-dependency Linux session
+  D-Bus MPRIS2 service (`org.mpris.MediaPlayer2.jukeboxcli`), and **Match Omarchy**
+  theme support.
+- [x] Cross-platform macOS + Linux testing, MPRIS2 live D-Bus verification, YouTube
+  large-metadata & keyring cookie recovery fixes, zero `npm audit` vulnerabilities,
+  and Mac/Linux release CI gates.
 
 ## Shipped in 1.9.0 — player polish and discovery
 
