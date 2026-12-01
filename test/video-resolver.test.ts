@@ -55,13 +55,13 @@ it("keeps the selected HLS soundtrack even when yt-dlp has not identified its au
   delete audio.acodec; audio.protocol = "m3u8_native";
   expect(resolvedMedia(info, 500_000, "video").audioUrl).toBe(audio.url);
 });
-it.each(["audio", "video"] as const)("prefers an HLS soundtrack on a fresh YouTube %s retry without dropping cookies", async mode => {
+it.each(["audio", "video"] as const)("prefers HLS video/audio streams on a fresh YouTube %s retry without dropping cookies", async mode => {
   run.mockResolvedValue({ stdout: JSON.stringify({url:"https://example.com/media", title:"Video"}) });
   const resolve = createStreamResolver(async () => ({cookiesFromBrowser:"firefox"} as any));
   const track = trackFromUrl("https://youtu.be/abcdefghijk");
   await resolve(track, new AbortController().signal, true, mode);
   expect(run.mock.calls[0]![1]).toContain(mode === "video"
-    ? "bestvideo+bestaudio[protocol^=m3u8][format_note*=original]/bestvideo+bestaudio[protocol^=m3u8]/bestvideo+bestaudio[format_note*=original]/bestvideo+bestaudio/best/bestvideo"
+    ? "bestvideo[protocol^=m3u8]+bestaudio[protocol^=m3u8][format_note*=original]/bestvideo[protocol^=m3u8]+bestaudio[protocol^=m3u8]/best[protocol^=m3u8]/bestvideo+bestaudio[protocol^=m3u8][format_note*=original]/bestvideo+bestaudio[protocol^=m3u8]/bestvideo+bestaudio[format_note*=original]/bestvideo+bestaudio/best/bestvideo"
     : "bestaudio[protocol^=m3u8][format_note*=original]/bestaudio[protocol^=m3u8]/bestaudio[format_note*=original]/bestaudio/best");
   expect(run.mock.calls[0]![1]).toEqual(expect.arrayContaining(["--cookies-from-browser", "firefox"]));
 });

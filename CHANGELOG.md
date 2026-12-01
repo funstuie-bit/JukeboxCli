@@ -3,6 +3,13 @@
 Release notes describe what changed in each build. For what works now and the
 remaining limits, see [feature status](FEATURES.md).
 
+## Unreleased (post-2.0.0)
+
+- **YouTube HLS video fallback on HTTP 403:** include `bestvideo[protocol^=m3u8]`
+  (plus `best[protocol^=m3u8]`) on the single fresh YouTube video retry so videos
+  whose direct HTTPS video stream returns 403 (such as 4K AV1 `401`) automatically
+  recover onto full-resolution HLS video + audio instead of failing in `mpv`.
+
 ## 2.0.0 — Audio/lyrics/themes, video & SponsorBlock, Podcasts, Music Servers & Linux MPRIS2
 
 Promotes the `2.0.0-beta.1`–`beta.3` and Linux follow-up work to the shared macOS
