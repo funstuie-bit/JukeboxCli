@@ -3,6 +3,20 @@
 Release notes describe what changed in each build. For what works now and the
 remaining limits, see [feature status](FEATURES.md).
 
+## Unreleased (post-2.0.0-beta.3 Linux fixes)
+
+- **Linux MPRIS2 D-Bus service:** register `org.mpris.MediaPlayer2.jukeboxcli`
+  (or `.instance<pid>`) directly on the session D-Bus while running, serving
+  MPRIS2 metadata/status properties, `PropertiesChanged` signals, and
+  `Play`/`Pause`/`PlayPause`/`Next`/`Previous`/`Stop` with zero external
+  binaries or persistent services.
+- **Linux keyring cookie-error recovery:** classify GNOME Keyring / `secretstorage`
+  / KWallet lookup failures (such as `ERROR: Item does not exist!`) as cookie-read
+  errors when browser cookies are configured so JukeboxCli offers the explicit
+  `Retry without cookies` action instead of a generic stream error.
+- **Dependency security patches:** update `package-lock.json` (`cross-spawn`,
+  `vitest`/`@vitest/mocker`, `vite`) so `npm audit` reports zero vulnerabilities.
+
 ## 2.0.0-beta.3 — Pre-release (Discover search bar layout fix)
 
 - **Search bar & suggestions layout:** account for the live suggestions row in the

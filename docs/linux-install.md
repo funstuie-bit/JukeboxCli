@@ -104,8 +104,11 @@ erase and flash unchanged artwork rows. Set `JUKEBOXCLI_ART=blocks` to request b
 explicitly. Ghostty and Kitty-compatible terminals use their persistent image
 protocol. The live visualizer is also enabled by default on Linux; use
 `JUKEBOXCLI_VISUALIZER=0 jukeboxcli` for the static waveform and no live analysis.
-macOS media-key bridging is not available on Linux; playback controls
-inside JukeboxCli work normally.
+macOS-specific media-key bridging does not apply on Linux; instead JukeboxCli
+exposes a scoped Linux MPRIS2 D-Bus player (`org.mpris.MediaPlayer2.jukeboxcli`)
+while running (disable with `JUKEBOXCLI_MPRIS=0`) plus profile-scoped `--ctl`
+and `--bar` CLI controls, and all playback controls inside JukeboxCli work
+normally.
 
 The optional fullscreen effects mode uses projectM's PulseAudio frontend.
 The current Arch installer includes it by default. For an older/minimal install:

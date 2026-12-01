@@ -34,6 +34,8 @@ it.each([
 it("offers cookie-file recovery only when a cookie source was actually used",()=>{
   const error={stderr:"ERROR: failed to decrypt cookies /private/profile"};
   expect(ytDlpLookupError(error,true).reason).toBe("cookies");expect(ytDlpLookupError(error,false).reason).not.toBe("cookies");
+  const keyringError={stderr:"ERROR: Item does not exist!"};
+  expect(ytDlpLookupError(keyringError,true).reason).toBe("cookies");expect(ytDlpLookupError(keyringError,false).reason).toBe("lookup");
 });
 it("does not retry a bot challenge repeatedly or inspect a browser automatically",async()=>{
   run.mockRejectedValue({stderr:"ERROR: Sign in to confirm you are not a bot. Use --cookies"});

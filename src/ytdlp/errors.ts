@@ -6,7 +6,7 @@ export function ytDlpLookupError(error: unknown, cookiesConfigured: boolean): St
   const stderr = typeof (error as { stderr?: unknown } | null)?.stderr === "string" ? (error as {stderr:string}).stderr : "";
   // Warnings/help often mention cookies even when the final error is unrelated.
   const errors = stderr.split(/\r?\n/).filter(line => /\bERROR:/i.test(line)).join("\n") || stderr;
-  if (cookiesConfigured && /could not find.*cookies|could not copy.*cookies|failed to (?:decrypt|load).*cookies|could not.*decrypt|does not look like a Netscape|permission denied.*cookies/i.test(stderr)) return new StreamResolutionError("cookies");
+  if (cookiesConfigured && /could not find.*cookies|could not copy.*cookies|failed to (?:decrypt|load).*cookies|could not.*decrypt|does not look like a Netscape|permission denied.*cookies|item does not exist|secretstorage|itemnotfoundexception|lockedexception|prompt.?dismissed|cannot unlock|no such secret|kwallet|gnome.?keyring|keyring.*(?:fail|error|locked|unavailable)/i.test(stderr)) return new StreamResolutionError("cookies");
   if (/HTTP(?: Error)?\s*429|too many requests|rate.?limit|temporarily blocked/i.test(errors)) return new StreamResolutionError("rate-limit");
   if (/confirm.*(?:bot|human)|not a bot|verify.*(?:human|connection)|bot verification/i.test(errors)) return new StreamResolutionError("verification");
   if (/private video|age.?restrict|confirm your age|members.only|join this channel|authentication required/i.test(errors)) return new StreamResolutionError("authentication");
