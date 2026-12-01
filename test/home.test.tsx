@@ -12,7 +12,7 @@ describe("listening-first Home", () => {
     const store = makeStore({ rows: 48, cols:120, listRows:40, contentWidth: 90, setConfig, setSection, setPendingSearch });
     const view = render(<StoreContext.Provider value={store}><Home firstRun /></StoreContext.Provider>);
     expect(view.lastFrame()).toContain("Welcome to JukeboxCli");
-    expect(view.lastFrame()).toContain("⠿⠿");
+    expect(view.lastFrame()).toContain("╠═░▒▓▒░═╣");
     expect(setConfig).not.toHaveBeenCalled();
     await tick(); view.stdin.write("\r"); await tick();
     expect(setConfig).toHaveBeenCalledWith(expect.objectContaining({ firstRunComplete: true }));
@@ -32,7 +32,7 @@ describe("listening-first Home", () => {
     const setSection = vi.fn();
     const store = makeStore({ rows: 18, cols: 60, contentWidth: 35, region: "sidebar", setSection });
     const view = render(<StoreContext.Provider value={store}><Home /></StoreContext.Provider>);
-    expect(view.lastFrame()).not.toContain("⠿"); expect(view.lastFrame()).toContain("Search and play online");
+    expect(view.lastFrame()).not.toContain("╠═░▒▓▒░═╣"); expect(view.lastFrame()).toContain("Search and play online");
     expect(view.lastFrame()!.split("\n").length).toBeLessThanOrEqual(store.listRows);
     await tick(); view.stdin.write("\r"); await tick(); expect(setSection).not.toHaveBeenCalled();
   });
@@ -44,9 +44,11 @@ describe("listening-first Home", () => {
     for (const mark of [JUKEBOX_MARK, ASCII_JUKEBOX]) {
       const lines = mark.split("\n");
       const bottom = lines.at(-1)!;
-      for (const row of lines.slice(3, -1)) {
-        expect(row.indexOf("|")).toBe(bottom.indexOf("'"));
-        expect(row.lastIndexOf("|")).toBe(bottom.lastIndexOf("'"));
+      const leftCorner = bottom.search(/\S/);
+      const rightCorner = bottom.trimEnd().length - 1;
+      for (const row of lines.slice(4, -1)) {
+        expect(row.search(/\S/)).toBe(leftCorner);
+        expect(row.trimEnd().length - 1).toBe(rightCorner);
       }
     }
   });
@@ -56,8 +58,9 @@ describe("listening-first Home", () => {
       const buttons = lines[6]!;
       const centre = (buttons.indexOf("[") + buttons.indexOf("]")) / 2;
       for (const row of lines.slice(7, 9)) {
-        const dot = row.includes("⠿") ? "⠿" : ":";
-        expect((row.indexOf(dot) + row.lastIndexOf(dot)) / 2).toBe(centre);
+        const innerLeft = row.indexOf(mark === JUKEBOX_MARK ? "┃ " : "| ") + 2;
+        const innerRight = row.lastIndexOf(mark === JUKEBOX_MARK ? " ┃" : " |") - 1;
+        expect((innerLeft + innerRight) / 2).toBe(centre);
       }
     }
   });
@@ -70,9 +73,6 @@ describe("listening-first Home", () => {
       }
       expect(lines[1]!.indexOf("JUKEBOX") + 3).toBe(12);
       expect(lines[6]!.indexOf("[ C L I ]") + 4).toBe(12);
-      for (const row of lines.slice(7, 9)) {
-        expect(row.indexOf(mark === JUKEBOX_MARK ? "⠿" : ":") + 4).toBe(12);
-      }
     }
   });
   it("centres the arched compact jukebox and restores the full mark on laptop heights", () => {
@@ -84,15 +84,15 @@ describe("listening-first Home", () => {
         expect(row.search(/\S/) + row.trimEnd().length - 1).toBe(16);
       }
       expect(lines[1]!.indexOf("JUKEBOX") + 3).toBe(8);
-      expect(lines[3]!.indexOf("[ C L I ]") + 4).toBe(8);
+      expect((lines[3]!.indexOf("[") + lines[3]!.indexOf("]")) / 2).toBe(8);
     }
     expect(ASCII_COMPACT_JUKEBOX).toMatch(/^[\x20-\x7e\n]+$/);
     const compactStore = makeStore({ rows: 34, cols: 120, listRows: 28, contentWidth: 92 });
     const compactView = render(<StoreContext.Provider value={compactStore}><Home /></StoreContext.Provider>);
-    expect(compactView.lastFrame()).toContain(".-------.");
-    expect(compactView.lastFrame()).toContain("♫  ───  ♬");
+    expect(compactView.lastFrame()).toContain("╭━━━━━━━━━╮");
+    expect(compactView.lastFrame()).toContain("▅▇█▆█▅▄");
     const fullStore = makeStore({ rows: 40, cols: 120, listRows: 33, contentWidth: 92 });
     const fullView = render(<StoreContext.Provider value={fullStore}><Home /></StoreContext.Provider>);
-    expect(fullView.lastFrame()).toContain(".-----------.");
+    expect(fullView.lastFrame()).toContain("╠═░▒▓▒░═╣");
   });
 });
