@@ -57,3 +57,22 @@ it("shows anonymous mode as a valid choice and leaves preferences unchanged",asy
   expect(save).not.toHaveBeenCalled();await press(view,"\r");
   expect(save).not.toHaveBeenCalled();expect(view.lastFrame()).toContain("Anonymous · cookies optional");
 });
+it("shows Clear cookies immediately on the first row when a browser profile is configured", async () => {
+  vi.mocked(detectBrowserProfiles).mockResolvedValue([
+    { browser: "chromium", profileName: "Default", label: "Chromium · Default", profilePath: "/tmp/chromium/Default", keyring: "gnomekeyring" },
+  ]);
+  const save = vi.fn();
+  function Harness() {
+    const [store] = useState(() => makeStore({ region: "content", listRows: 30 }));
+    const [config, setConfig] = useState(() => ({ ...store.config, cookiesFromBrowser: "chromium+gnomekeyring:Default" }));
+    const [captureMode, setCaptureMode] = useState<CaptureMode>("none");
+    return <StoreContext.Provider value={{ ...store, config, captureMode, setCaptureMode, setConfig: next => { save(next); setConfig(next); } }}><Settings /></StoreContext.Provider>;
+  }
+  const view = await renderReady(<Harness />);
+  for (let i = 0; i < 4; i++) await press(view, "\x1b[B");
+  await press(view, "\r");
+  await vi.waitFor(() => expect(view.lastFrame()).toContain("Clear cookies"));
+  expect(view.lastFrame()).toContain("↓ 1 more");
+  await press(view, "\r");
+  expect(save).toHaveBeenCalledWith(expect.objectContaining({ cookiesFromBrowser: undefined, cookiesFile: undefined }));
+});

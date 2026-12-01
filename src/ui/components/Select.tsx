@@ -24,12 +24,18 @@ export function Select({ options, onChange, isDisabled = false, visibleOptionCou
     else if (key.end) setCursor(options.length - 1);
     else if (key.return) choose(index);
   }, { isActive: !isDisabled });
-  return <Box flexDirection="column">{options.slice(start, start + count).map((item, offset) => {
-    const at = highlightText ? item.label.indexOf(highlightText) : -1;
-    return <MouseRow key={item.value} active={!isDisabled} allowDuringText onClick={() => choose(start + offset)}>
-      <Text color={!isDisabled && index === start + offset ? COLOR.accent : selected === item.value ? COLOR.good : undefined}>
-        {!isDisabled && index === start + offset ? `${ICON.pointer} ` : "  "}{at < 0 ? item.label : <>{item.label.slice(0, at)}<Text bold>{highlightText}</Text>{item.label.slice(at + highlightText!.length)}</>}
-      </Text>
-    </MouseRow>;
-  })}</Box>;
+  const hiddenAbove = start;
+  const hiddenBelow = Math.max(0, options.length - (start + count));
+  return <Box flexDirection="column">
+    {hiddenAbove > 0 ? <Text dimColor>{`  ↑ ${hiddenAbove} more`}</Text> : null}
+    {options.slice(start, start + count).map((item, offset) => {
+      const at = highlightText ? item.label.indexOf(highlightText) : -1;
+      return <MouseRow key={item.value} active={!isDisabled} allowDuringText onClick={() => choose(start + offset)}>
+        <Text color={!isDisabled && index === start + offset ? COLOR.accent : selected === item.value ? COLOR.good : undefined}>
+          {!isDisabled && index === start + offset ? `${ICON.pointer} ` : "  "}{at < 0 ? item.label : <>{item.label.slice(0, at)}<Text bold>{highlightText}</Text>{item.label.slice(at + highlightText!.length)}</>}
+        </Text>
+      </MouseRow>;
+    })}
+    {hiddenBelow > 0 ? <Text dimColor>{`  ↓ ${hiddenBelow} more`}</Text> : null}
+  </Box>;
 }

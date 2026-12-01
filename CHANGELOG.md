@@ -10,10 +10,13 @@ remaining limits, see [feature status](FEATURES.md).
   MPRIS2 metadata/status properties, `PropertiesChanged` signals, and
   `Play`/`Pause`/`PlayPause`/`Next`/`Previous`/`Stop` with zero external
   binaries or persistent services.
-- **Linux keyring cookie-error recovery:** classify GNOME Keyring / `secretstorage`
-  / KWallet lookup failures (such as `ERROR: Item does not exist!`) as cookie-read
-  errors when browser cookies are configured so JukeboxCli offers the explicit
-  `Retry without cookies` action instead of a generic stream error.
+- **Linux keyring cookie-error recovery & Cookies picker visibility:** classify
+  GNOME Keyring / `secretstorage` / KWallet lookup failures (such as
+  `ERROR: Item does not exist!`) as cookie-read errors when browser cookies are
+  configured so JukeboxCli offers the explicit `Retry without cookies` action
+  instead of a generic stream error; place `Clear cookies` at the top of
+  `Settings → Cookies` when cookies are configured and show `↑/↓ N more` scroll
+  indicators on `Select` lists so options below row 5 are never silently hidden.
 - **Dependency security patches:** update `package-lock.json` (`cross-spawn`,
   `vitest`/`@vitest/mocker`, `vite`) so `npm audit` reports zero vulnerabilities.
 
