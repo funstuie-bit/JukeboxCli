@@ -147,8 +147,8 @@ export function Home({ firstRun = false }: { firstRun?: boolean }) {
   if (setup) return <HomeSetup firstRun={firstRun} onBack={() => setSetup(false)} onSettings={openSettings} />;
   return <Box flexDirection="column" width={width} height={height} flexShrink={0}>
     <Box height={layout.hero} flexShrink={0} gap={3}>
-      {layout.mark ? <Box width={25} flexShrink={0}><JukeboxMark color={C.alt} animate={!firstRun && !paused && !loading && !s.powerSaving && s.region !== "help" && s.config.reducedMotion === false} /></Box> : null}
-      {layout.compactMark ? <Box width={17} flexShrink={0}><JukeboxMark compact color={C.alt} animate={!firstRun && !paused && !loading && !s.powerSaving && s.region !== "help" && s.config.reducedMotion === false} /></Box> : null}
+      {layout.mark ? <Box width={25} flexShrink={0}><JukeboxMark palette={C} color={C.alt} animate={!firstRun && !paused && !loading && !s.powerSaving && s.region !== "help" && s.config.reducedMotion === false} /></Box> : null}
+      {layout.compactMark ? <Box width={17} flexShrink={0}><JukeboxMark compact palette={C} color={C.alt} animate={!firstRun && !paused && !loading && !s.powerSaving && s.region !== "help" && s.config.reducedMotion === false} /></Box> : null}
       <Box flexDirection="column" flexGrow={1} minWidth={0}>
         <Text bold color={C.accent} wrap="truncate-end">{firstRun ? "Welcome to JukeboxCli" : !layout.mark && !layout.compactMark ? "♫ Your jukebox" : "Your jukebox"}</Text>
         {layout.mark ? <Text bold color={C.alt} wrap="truncate-end">THE LISTENING ROOM  ━━━━━━━━━━━━━</Text> : null}

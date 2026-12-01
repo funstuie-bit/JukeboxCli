@@ -5,6 +5,11 @@ remaining limits, see [feature status](FEATURES.md).
 
 ## Unreleased (post-2.0.0)
 
+- **Neon Wurlitzer jukebox mark:** redesign the Home cabinet (`JukeboxMark`) with
+  layered theme colours, rounded neon arch, chasing side bubble tubes, spinning
+  vinyl dome, Art-Deco speaker grille (full 10-line mark), and glowing EQ speaker
+  bars (6-line compact mark), retaining a symmetric plain-ASCII fallback for
+  `JUKEBOXCLI_LOGO=ascii`.
 - **YouTube HLS video fallback on HTTP 403:** include `bestvideo[protocol^=m3u8]`
   (plus `best[protocol^=m3u8]`) on the single fresh YouTube video retry so videos
   whose direct HTTPS video stream returns 403 (such as 4K AV1 `401`) automatically
