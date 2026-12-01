@@ -860,7 +860,10 @@ export function Settings() {
   if (mode === "cookies") {
     // Build the options for the cookies sub-page.
     const cookieOptions: { label: string; value: string }[] = [];
-    if (!config.cookiesFromBrowser && !config.cookiesFile) cookieOptions.push({
+    if (config.cookiesFromBrowser || config.cookiesFile) cookieOptions.push({
+      label: "Clear cookies (use anonymous playback)", value: "clear",
+    });
+    else cookieOptions.push({
       label: "Keep anonymous playback (no browser cookies)", value: "anonymous",
     });
 
@@ -886,14 +889,6 @@ export function Settings() {
       label: "Choose cookies file…",
       value: "file",
     });
-
-    // Clear option (only if something is set)
-    if (config.cookiesFromBrowser || config.cookiesFile) {
-      cookieOptions.push({
-        label: "Clear cookies",
-        value: "clear",
-      });
-    }
 
     if (profilesLoading) {
       return frame(
