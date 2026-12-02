@@ -3,7 +3,7 @@
 Release notes describe what changed in each build. For what works now and the
 remaining limits, see [feature status](FEATURES.md).
 
-## Unreleased (post-2.0.0)
+## 2.0.1 — Neon Wurlitzer animated Home mark & YouTube 403 HLS video fallback
 
 - **Neon Wurlitzer jukebox mark:** redesign the Home cabinet (`JukeboxMark`) with
   layered theme colours, rounded neon arch, chasing side bubble tubes, spinning

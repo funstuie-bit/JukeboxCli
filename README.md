@@ -21,6 +21,11 @@ keeps the lot in one editable queue. Streams stay streams unless you choose to s
 them. There are lyrics, cover artwork and live visualisers too, with optional
 fullscreen MilkDrop effects on Mac and Linux.
 
+**New in 2.0.1:** animated multi-colour **Neon Wurlitzer** Home jukebox cabinet
+(layered theme/artwork colours, chasing bubble tubes, spinning vinyl dome, and
+compact glowing EQ bars with plain-ASCII fallbacks) and automatic HLS video+audio
+fallback when YouTube returns HTTP 403 on a direct HTTPS video stream.
+
 **New in 2.0.0:** ReplayGain + optional loudness normalisation, playback speed
 (`0.5×`–`2.0×`) with pitch lock, 10s sleep-timer fade-out, per-song lyrics sync
 offsets (`[`/`]`), full-screen lyrics (`e`) and explicit local `.lrc` saving (`s`),
