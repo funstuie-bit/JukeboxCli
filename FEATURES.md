@@ -3,7 +3,16 @@
 These features are in the app now. That doesn't mean every station, terminal
 or online service will cooperate. The limits are listed below.
 
-## Current release — 2.0.0
+## Current release — 2.0.1
+
+- **Neon Wurlitzer Home cabinet:** multi-colour animated Home jukebox mark tracking
+  the active theme and artwork palette (chasing bubble tubes, spinning vinyl dome,
+  Art-Deco speaker grille in full size, glowing EQ bars in compact size; symmetric
+  plain-ASCII fallback via `JUKEBOXCLI_LOGO=ascii`; respects `reducedMotion`).
+- **YouTube HTTP 403 HLS video fallback:** fresh video retry prefers HLS
+  video+audio (`m3u8`) when direct HTTPS video streams return 403.
+
+## Also included from 2.0.0
 
 - **Audio & sleep polish:** native `mpv` ReplayGain (`off`/`track`/`album`), optional
   bypassed-by-default `@jukebox-norm` loudness stage independent of EQ/visualiser,
