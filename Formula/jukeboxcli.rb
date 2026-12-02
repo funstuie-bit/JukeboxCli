@@ -2,9 +2,9 @@ class Jukeboxcli < Formula
   desc "Terminal music player with local music, online search and live radio"
   homepage "https://github.com/funstuie-bit/JukeboxCli"
   url "https://github.com/funstuie-bit/JukeboxCli.git",
-      tag: "v2.0.0",
-      revision: "4a5e24b916b2e9538d07eddd30650b053d91de2a"
-  version "2.0.0"
+      tag: "v2.0.1",
+      revision: "7bc7c4c4d4d312f0f8e0bfed66bb4d99d3312051"
+  version "2.0.1"
   license "MIT"
 
   depends_on :macos
