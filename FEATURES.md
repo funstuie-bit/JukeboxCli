@@ -3,7 +3,15 @@
 These features are in the app now. That doesn't mean every station, terminal
 or online service will cooperate. The limits are listed below.
 
-## Current release — 2.0.1
+## Current release — 2.0.2
+
+- **Music Servers (`J`) artist sorting & drill-down:** `albums by artist` view
+  (`alphabeticalByArtist` on Navidrome/Subsonic, `AlbumArtist,SortName` on Jellyfin),
+  remembered default browse view (`serverBrowseTab` saved on `[` / `]`), lifted
+  200-artist limit, and **Artist → Albums → Tracks** drill-down preserving cursor
+  position on `Esc`.
+
+## Also included from 2.0.1
 
 - **Neon Wurlitzer Home cabinet:** multi-colour animated Home jukebox mark tracking
   the active theme and artwork palette (chasing bubble tubes, spinning vinyl dome,
