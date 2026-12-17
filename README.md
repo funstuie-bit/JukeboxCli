@@ -21,6 +21,11 @@ keeps the lot in one editable queue. Streams stay streams unless you choose to s
 them. There are lyrics, cover artwork and live visualisers too, with optional
 fullscreen MilkDrop effects on Mac and Linux.
 
+**New in 2.0.2:** **Music Servers (`J`)** now supports **`albums by artist`**
+sorting on Navidrome/Subsonic/Jellyfin, remembers your preferred server view
+(`recent` / `albums by artist` / `artists` / `playlists`), lifts the 200-artist
+cap, and adds **Artist → Albums → Tracks** drill-down with cursor preservation.
+
 **New in 2.0.1:** animated multi-colour **Neon Wurlitzer** Home jukebox cabinet
 (layered theme/artwork colours, chasing bubble tubes, spinning vinyl dome, and
 compact glowing EQ bars with plain-ASCII fallbacks) and automatic HLS video+audio

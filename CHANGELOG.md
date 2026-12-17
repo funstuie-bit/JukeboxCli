@@ -3,7 +3,7 @@
 Release notes describe what changed in each build. For what works now and the
 remaining limits, see [feature status](FEATURES.md).
 
-## Unreleased (post-2.0.1)
+## 2.0.2 — Music Servers artist sorting, saved default view & Artist → Albums drill-down
 
 - **Music Servers (`J`) artist sorting & drill-down:** add an **`albums by artist`**
   browse view (`getAlbumList2?type=alphabeticalByArtist` on Navidrome/Subsonic,
