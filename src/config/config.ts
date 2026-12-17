@@ -16,7 +16,12 @@ import type { YtDlpProvider } from "../bin/ytdlp-policy";
 import { validAppearance, type Appearance } from "../ui/appearance";
 import { validBindings, type Bindings } from "../ui/shortcuts";
 
+export type ServerBrowseTab = "recent" | "by-artist" | "artists" | "playlists";
+export const SERVER_BROWSE_TABS: readonly ServerBrowseTab[] = ["recent", "by-artist", "artists", "playlists"];
+
 export interface Config {
+  /** Remembered default browse view for Music Servers (Navidrome/Subsonic/Jellyfin). */
+  serverBrowseTab?: ServerBrowseTab;
   equalizer?: Equalizer;
   replayGain?: ReplayGainMode;
   loudnessNorm?: boolean;
@@ -159,6 +164,7 @@ export async function loadConfig(): Promise<Config> {
     const parsed = JSON.parse(raw) as Partial<Config>;
     const cfg = { ...defaultConfig, ...parsed };
     cfg.browseArtwork = parsed.browseArtwork === true;
+    cfg.serverBrowseTab = SERVER_BROWSE_TABS.includes(parsed.serverBrowseTab as ServerBrowseTab) ? parsed.serverBrowseTab as ServerBrowseTab : "recent";
     cfg.equalizer = validEqualizer(parsed.equalizer);
     cfg.replayGain = validReplayGain(parsed.replayGain);
     cfg.loudnessNorm = parsed.loudnessNorm === true;

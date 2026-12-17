@@ -7,22 +7,36 @@ import { TextField } from "../components/TextField";
 import { MouseRow } from "../components/MouseRow";
 import { cleanText, formatDuration } from "../../util/format";
 import { detectAndAuthServer, MediaServerClient, type MediaServerConfig, type RemoteCollection } from "../../sources/media-server";
+import { SERVER_BROWSE_TABS, type ServerBrowseTab } from "../../config/config";
 import type { StreamTrack } from "../../player/media";
 
-type ViewMode = "servers" | "browse" | "tracks" | "add-url" | "add-user" | "add-secret" | "search" | "loading";
+type ViewMode = "servers" | "browse" | "artist-albums" | "tracks" | "add-url" | "add-user" | "add-secret" | "search" | "loading";
+
+const TAB_LABELS: Record<ServerBrowseTab, string> = {
+  recent: "recent",
+  "by-artist": "albums by artist",
+  artists: "artists",
+  playlists: "playlists",
+};
 
 export function Servers() {
   const C = usePalette();
-  const { region, setCaptureMode, playback, mediaServers, listRows, contentWidth } = useStore();
+  const { config, setConfig, region, setCaptureMode, playback, mediaServers, listRows, contentWidth } = useStore();
   const focused = region === "content";
   const [servers, setServers] = useState<MediaServerConfig[]>(() => mediaServers?.all() ?? []);
   const [activeServer, setActiveServer] = useState<MediaServerConfig | null>(null);
-  const [tab, setTab] = useState<"recent" | "artists" | "playlists">("recent");
+  const [tab, setTab] = useState<ServerBrowseTab>(() => config.serverBrowseTab ?? "recent");
   const [collections, setCollections] = useState<RemoteCollection[]>([]);
+  const [activeArtist, setActiveArtist] = useState<RemoteCollection | null>(null);
+  const [artistAlbums, setArtistAlbums] = useState<RemoteCollection[]>([]);
   const [tracks, setTracks] = useState<StreamTrack[]>([]);
+  const [tracksParent, setTracksParent] = useState<"browse" | "artist-albums">("browse");
   const [heading, setHeading] = useState("");
   const [mode, setMode] = useState<ViewMode>("servers");
+  const [loadingReturn, setLoadingReturn] = useState<"servers" | "browse" | "artist-albums">("servers");
   const [cursor, setCursor] = useState(0);
+  const [browseCursor, setBrowseCursor] = useState(0);
+  const [artistCursor, setArtistCursor] = useState(0);
   const [draftUrl, setDraftUrl] = useState("");
   const [draftUser, setDraftUser] = useState("");
   const [notice, setNotice] = useState("");
@@ -35,45 +49,74 @@ export function Servers() {
   }, [mediaServers]);
   useEffect(() => () => ctrl.current?.abort(), []);
   useEffect(() => {
-    setCaptureMode(focused && ["add-url", "add-user", "add-secret", "search"].includes(mode) ? "text" : focused && ["browse", "tracks", "loading"].includes(mode) ? "esc" : "none");
+    setCaptureMode(focused && ["add-url", "add-user", "add-secret", "search"].includes(mode) ? "text" : focused && ["browse", "artist-albums", "tracks", "loading"].includes(mode) ? "esc" : "none");
     return () => setCaptureMode("none");
   }, [focused, mode, setCaptureMode]);
 
   const rows = Math.max(1, listRows - 6);
-  const items = mode === "servers" ? servers : mode === "browse" ? collections : tracks;
+  const items = mode === "servers" ? servers : mode === "browse" ? collections : mode === "artist-albums" ? artistAlbums : tracks;
   const selected = Math.min(cursor, Math.max(0, items.length - 1));
   const start = Math.max(0, Math.min(selected - Math.floor(rows / 2), items.length - rows));
 
-  const loadBrowse = async (srv: MediaServerConfig, nextTab: "recent" | "artists" | "playlists") => {
+  const loadBrowse = async (srv: MediaServerConfig, nextTab: ServerBrowseTab, remember = false) => {
     ctrl.current?.abort();
     const ac = new AbortController(); ctrl.current = ac;
-    setActiveServer(srv); setTab(nextTab); setMode("loading"); setNotice(`Loading ${nextTab} from ${srv.name}…`);
+    setActiveServer(srv); setTab(nextTab); setActiveArtist(null); setArtistAlbums([]);
+    if (remember && config.serverBrowseTab !== nextTab) setConfig({ ...config, serverBrowseTab: nextTab });
+    setLoadingReturn("servers");
+    setMode("loading"); setNotice(`Loading ${TAB_LABELS[nextTab]} from ${srv.name}…`);
     try {
       const client = new MediaServerClient(srv);
-      const list = nextTab === "recent" ? await client.listRecentAlbums(ac.signal)
-        : nextTab === "artists" ? await client.listArtists(ac.signal)
-          : await client.listPlaylists(ac.signal);
+      const list = nextTab === "recent" ? await client.listAlbums("newest", ac.signal)
+        : nextTab === "by-artist" ? await client.listAlbums("byArtist", ac.signal)
+          : nextTab === "artists" ? await client.listArtists(ac.signal)
+            : await client.listPlaylists(ac.signal);
       if (ac.signal.aborted) return;
-      setCollections(list); setCursor(0); setMode("browse");
-      setNotice(`${list.length} items · [ ] switch view · / search · Enter opens`);
+      setCollections(list); setCursor(0); setBrowseCursor(0); setMode("browse");
+      setNotice(`${list.length} ${TAB_LABELS[nextTab]} · [ ] switch view (saved) · / search · Enter opens`);
     } catch (e) {
       if (!ac.signal.aborted) { setMode("servers"); setNotice(e instanceof Error ? e.message : "Could not reach server."); }
     }
   };
 
-  const openCollection = async (col: RemoteCollection) => {
+  const openCollection = async (col: RemoteCollection, parent: "browse" | "artist-albums" = "browse") => {
     if (!activeServer) return;
     ctrl.current?.abort();
     const ac = new AbortController(); ctrl.current = ac;
+    if (parent === "browse") setBrowseCursor(selected);
+    else setArtistCursor(selected);
+    setLoadingReturn(parent);
     setMode("loading"); setNotice(`Loading ${col.title}…`);
     try {
       const client = new MediaServerClient(activeServer);
       const list = await client.getCollectionTracks(col, ac.signal);
       if (ac.signal.aborted) return;
-      setTracks(list); setHeading(col.title); setCursor(0); setMode("tracks");
+      setTracks(list); setTracksParent(parent); setHeading(col.title); setCursor(0); setMode("tracks");
       setNotice(`${list.length} tracks · Enter plays · A/P queues`);
     } catch (e) {
-      if (!ac.signal.aborted) { setMode("browse"); setNotice(e instanceof Error ? e.message : "Could not load tracks."); }
+      if (!ac.signal.aborted) { setMode(parent); setNotice(e instanceof Error ? e.message : "Could not load tracks."); }
+    }
+  };
+
+  const openArtist = async (artist: RemoteCollection) => {
+    if (!activeServer) return;
+    ctrl.current?.abort();
+    const ac = new AbortController(); ctrl.current = ac;
+    setBrowseCursor(selected);
+    setLoadingReturn("browse");
+    setMode("loading"); setNotice(`Loading albums for ${artist.title}…`);
+    try {
+      const client = new MediaServerClient(activeServer);
+      const albums = await client.listArtistAlbums(artist.id, ac.signal);
+      if (ac.signal.aborted) return;
+      if (albums.length === 0) {
+        await openCollection(artist, "browse");
+        return;
+      }
+      setActiveArtist(artist); setArtistAlbums(albums); setCursor(0); setArtistCursor(0); setMode("artist-albums");
+      setNotice(`${albums.length} albums for ${artist.title} · Enter opens tracks · esc artists`);
+    } catch (e) {
+      if (!ac.signal.aborted) { setMode("browse"); setNotice(e instanceof Error ? e.message : "Could not load artist albums."); }
     }
   };
 
@@ -81,12 +124,13 @@ export function Servers() {
     if (!activeServer) return;
     ctrl.current?.abort();
     const ac = new AbortController(); ctrl.current = ac;
+    setLoadingReturn("browse");
     setMode("loading"); setNotice(`Searching ${activeServer.name}…`);
     try {
       const client = new MediaServerClient(activeServer);
       const found = await client.searchTracks(query, ac.signal);
       if (ac.signal.aborted) return;
-      setTracks(found); setHeading(`Search: ${query}`); setCursor(0); setMode("tracks");
+      setTracks(found); setTracksParent("browse"); setHeading(`Search: ${query}`); setCursor(0); setMode("tracks");
       setNotice(`${found.length} matching tracks`);
     } catch (e) {
       if (!ac.signal.aborted) { setMode("browse"); setNotice(e instanceof Error ? e.message : "Search failed."); }
@@ -96,6 +140,7 @@ export function Servers() {
   const connectServer = async (secret: string) => {
     ctrl.current?.abort();
     const ac = new AbortController(); ctrl.current = ac;
+    setLoadingReturn("servers");
     setMode("loading"); setNotice("Connecting and verifying token (read-only)…");
     try {
       const cfg = await detectAndAuthServer({ url: draftUrl, username: draftUser, passwordOrApiKey: secret }, ac.signal);
@@ -114,17 +159,25 @@ export function Servers() {
       if (key.escape) setMode(mode === "search" ? "browse" : "servers");
       return;
     }
-    if (mode === "loading") { if (key.escape) { ctrl.current?.abort(); setMode(activeServer ? "browse" : "servers"); setNotice("Cancelled"); } return; }
+    if (mode === "loading") {
+      if (key.escape) { ctrl.current?.abort(); setMode(loadingReturn); setNotice("Cancelled"); }
+      return;
+    }
     if (key.escape) {
-      if (mode === "tracks") { setMode("browse"); setCursor(0); return; }
+      if (mode === "tracks") {
+        if (tracksParent === "artist-albums" && activeArtist) { setMode("artist-albums"); setCursor(artistCursor); }
+        else { setMode("browse"); setCursor(browseCursor); }
+        return;
+      }
+      if (mode === "artist-albums") { setMode("browse"); setActiveArtist(null); setCursor(browseCursor); return; }
       if (mode === "browse") { setMode("servers"); setActiveServer(null); setCursor(0); return; }
     }
     if (mode === "servers" && input === "a") { setDraftUrl(""); setDraftUser(""); setMode("add-url"); setNotice(""); return; }
-    if (mode === "browse" && input === "/") { setMode("search"); setNotice(""); return; }
+    if ((mode === "browse" || mode === "artist-albums") && input === "/") { setMode("search"); setNotice(""); return; }
     if (mode === "browse" && (input === "[" || input === "]") && activeServer) {
-      const order: ("recent" | "artists" | "playlists")[] = ["recent", "artists", "playlists"];
-      const next = order[(order.indexOf(tab) + (input === "]" ? 1 : 2)) % 3]!;
-      void loadBrowse(activeServer, next);
+      const idx = SERVER_BROWSE_TABS.indexOf(tab);
+      const next = SERVER_BROWSE_TABS[(idx + (input === "]" ? 1 : SERVER_BROWSE_TABS.length - 1)) % SERVER_BROWSE_TABS.length]!;
+      void loadBrowse(activeServer, next, true);
       return;
     }
     if (key.upArrow) setCursor(Math.max(0, selected - 1));
@@ -134,11 +187,16 @@ export function Servers() {
     else if (mode === "servers") {
       const srv = servers[selected];
       if (!srv) return;
-      if (key.return) void loadBrowse(srv, "recent");
+      if (key.return) void loadBrowse(srv, config.serverBrowseTab ?? "recent", false);
       else if (input === "x" || input === "d") { mediaServers?.remove(srv.id); setNotice(`Removed ${srv.name}`); }
     } else if (mode === "browse") {
       const col = collections[selected];
-      if (col && key.return) void openCollection(col);
+      if (!col || !key.return) return;
+      if (col.kind === "artist") void openArtist(col);
+      else void openCollection(col, "browse");
+    } else if (mode === "artist-albums") {
+      const album = artistAlbums[selected];
+      if (album && key.return) void openCollection(album, "artist-albums");
     } else if (mode === "tracks") {
       const track = tracks[selected];
       if (!track) return;
@@ -147,9 +205,22 @@ export function Servers() {
     }
   }, { isActive: focused });
 
+  const formatCollection = (col: RemoteCollection) => {
+    if (mode === "browse" && tab === "by-artist" && col.artist) {
+      return `${cleanText(col.artist)} — ${cleanText(col.title)}${col.year ? ` (${col.year})` : ""}`;
+    }
+    return `${cleanText(col.title)}${col.subtitle ? ` · ${cleanText(col.subtitle)}` : ""}`;
+  };
+  const tabBar = SERVER_BROWSE_TABS.map(t => t === tab ? `[${TAB_LABELS[t]}]` : TAB_LABELS[t]).join(" · ");
+  const posTag = items.length ? `${selected + 1}/${items.length} · ` : "";
+
   return <Box flexDirection="column" width={contentWidth}>
-    <Text bold color={C.alt}>Music Servers · {mode === "tracks" ? `${activeServer?.name} · ${cleanText(heading)}` : mode === "browse" && activeServer ? `${activeServer.name} (${activeServer.kind}) · [${tab}]` : "Navidrome · Jellyfin · Subsonic (read-only)"}</Text>
-    <Text color={C.muted} wrap="truncate-end">{mode === "servers" ? "a add server · enter browse · x remove · credentials stay 0600, never in session/history" : mode === "browse" ? "[ ] recent / artists / playlists · / search · enter open · esc servers" : "enter play · A/P queue · esc back"}</Text>
+    <Text bold color={C.alt} wrap="truncate-end">
+      Music Servers · {mode === "tracks" ? `${activeServer?.name} · ${cleanText(heading)}` : mode === "artist-albums" && activeArtist ? `${activeServer?.name} · ${cleanText(activeArtist.title)} · albums` : mode === "browse" && activeServer ? `${activeServer.name} (${activeServer.kind}) · ${tabBar}` : "Navidrome · Jellyfin · Subsonic (read-only)"}
+    </Text>
+    <Text color={C.muted} wrap="truncate-end">
+      {mode === "servers" ? `a add server · enter browse (opens ${TAB_LABELS[config.serverBrowseTab ?? "recent"]}) · x remove` : mode === "browse" ? "[ ] switch view (saved) · / search · enter open · esc servers" : mode === "artist-albums" ? "enter open album tracks · / search · esc back to artists" : "enter play · A/P queue · esc back"}
+    </Text>
     {mode === "add-url" ? <>
       <Text color={C.accent}>Server URL (e.g. http://192.168.1.50:4533 or https://music.tailnet.ts.net):</Text>
       {focused ? <TextField width={contentWidth - 1} placeholder="https://…" onSubmit={v => { setDraftUrl(v.trim()); setMode("add-user"); }} /> : null}
@@ -164,19 +235,26 @@ export function Servers() {
       {focused ? <TextField width={contentWidth - 1} placeholder="Song, artist or album…" onSubmit={v => void runSearch(v)} /> : null}
     </> : mode === "loading" ? <Text color={C.accent}>{notice}</Text>
       : mode === "servers" ? (servers.length ? servers.slice(start, start + rows).map((srv, i) => (
-        <MouseRow key={srv.id} active={focused} width={contentWidth} onClick={() => { setCursor(start + i); void loadBrowse(srv, "recent"); }}>
+        <MouseRow key={srv.id} active={focused} width={contentWidth} onClick={() => { setCursor(start + i); void loadBrowse(srv, config.serverBrowseTab ?? "recent", false); }}>
           <Text wrap="truncate-end" color={selected === start + i ? C.selectedText : C.text} backgroundColor={selected === start + i ? C.selection : undefined}>
             {selected === start + i ? "› " : "  "}[{srv.kind}] {cleanText(srv.name)} · {srv.url}
           </Text>
         </MouseRow>
       )) : <Text color={C.muted}>No music servers configured. Press a to connect Navidrome, Jellyfin or Subsonic.</Text>)
       : mode === "browse" ? (collections.length ? collections.slice(start, start + rows).map((col, i) => (
-        <MouseRow key={col.id} active={focused} width={contentWidth} onClick={() => { setCursor(start + i); void openCollection(col); }}>
+        <MouseRow key={col.id} active={focused} width={contentWidth} onClick={() => { setCursor(start + i); if (col.kind === "artist") void openArtist(col); else void openCollection(col, "browse"); }}>
           <Text wrap="truncate-end" color={selected === start + i ? C.selectedText : C.text} backgroundColor={selected === start + i ? C.selection : undefined}>
-            {selected === start + i ? "› " : "  "}{cleanText(col.title)}{col.subtitle ? ` · ${cleanText(col.subtitle)}` : ""}
+            {selected === start + i ? "› " : "  "}{formatCollection(col)}
           </Text>
         </MouseRow>
       )) : <Text color={C.muted}>No items found on this view.</Text>)
+      : mode === "artist-albums" ? (artistAlbums.length ? artistAlbums.slice(start, start + rows).map((alb, i) => (
+        <MouseRow key={alb.id} active={focused} width={contentWidth} onClick={() => { setCursor(start + i); void openCollection(alb, "artist-albums"); }}>
+          <Text wrap="truncate-end" color={selected === start + i ? C.selectedText : C.text} backgroundColor={selected === start + i ? C.selection : undefined}>
+            {selected === start + i ? "› " : "  "}{cleanText(alb.title)}{alb.subtitle ? ` · ${cleanText(alb.subtitle)}` : ""}
+          </Text>
+        </MouseRow>
+      )) : <Text color={C.muted}>No albums found for this artist.</Text>)
       : (tracks.length ? tracks.slice(start, start + rows).map((t, i) => (
         <MouseRow key={t.id} active={focused} width={contentWidth} onClick={() => { setCursor(start + i); void playback.selectTrack(t, tracks); }}>
           <Text wrap="truncate-end" color={selected === start + i ? C.selectedText : C.text} backgroundColor={selected === start + i ? C.selection : undefined}>
@@ -184,6 +262,6 @@ export function Servers() {
           </Text>
         </MouseRow>
       )) : <Text color={C.muted}>No tracks returned.</Text>)}
-    <Text color={notice ? C.alt : C.muted} wrap="truncate-end">{notice || "Read-only remote browsing and streaming into your shared queue."}</Text>
+    <Text color={notice ? C.alt : C.muted} wrap="truncate-end">{posTag}{notice || "Read-only remote browsing and streaming into your shared queue."}</Text>
   </Box>;
 }

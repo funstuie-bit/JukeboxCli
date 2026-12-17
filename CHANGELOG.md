@@ -3,6 +3,15 @@
 Release notes describe what changed in each build. For what works now and the
 remaining limits, see [feature status](FEATURES.md).
 
+## Unreleased (post-2.0.1)
+
+- **Music Servers (`J`) artist sorting & drill-down:** add an **`albums by artist`**
+  browse view (`getAlbumList2?type=alphabeticalByArtist` on Navidrome/Subsonic,
+  `SortBy=AlbumArtist,SortName` on Jellyfin), remember the last chosen server view
+  (`recent` / `albums by artist` / `artists` / `playlists`) in `config.json`
+  (`serverBrowseTab`), lift the 200-artist cap, and add **Artist → Albums → Tracks**
+  drill-down with cursor preservation when stepping back with `Esc`.
+
 ## 2.0.1 — Neon Wurlitzer animated Home mark & YouTube 403 HLS video fallback
 
 - **Neon Wurlitzer jukebox mark:** redesign the Home cabinet (`JukeboxMark`) with

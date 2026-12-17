@@ -104,4 +104,75 @@ describe("Stage 5: Podcasts & Navidrome/Jellyfin remote libraries", () => {
     await store.flush();
     expect((await MediaServerStore.load(path.join(dir, "media-servers.json"))).all()).toHaveLength(2);
   });
+
+  it("supports Navidrome/Jellyfin albums-by-artist sorting, >200 artists, and Artist -> Albums drill-down", async () => {
+    const subsonicUrls: string[] = [];
+    const subsonicFetch = vi.fn(async (url: string) => {
+      subsonicUrls.push(url);
+      if (url.includes("/rest/getAlbumList2.view")) {
+        return new Response(JSON.stringify({
+          "subsonic-response": {
+            albumList2: {
+              album: [
+                { id: "a1", name: "Selected Ambient Works", artist: "Aphex Twin", year: 1992 },
+                { id: "a2", name: "Music Has the Right to Children", artist: "Boards of Canada", year: 1998 },
+              ],
+            },
+          },
+        }), { status: 200 });
+      }
+      if (url.includes("/rest/getArtists.view")) {
+        const artists = Array.from({ length: 260 }, (_, i) => ({ id: `art${i}`, name: `Artist ${String(i).padStart(3, "0")}`, albumCount: 2 }));
+        return new Response(JSON.stringify({ "subsonic-response": { artists: { index: [{ name: "A", artist: artists }] } } }), { status: 200 });
+      }
+      if (url.includes("/rest/getArtist.view")) {
+        return new Response(JSON.stringify({
+          "subsonic-response": {
+            artist: {
+              id: "art1",
+              name: "Boards of Canada",
+              album: [
+                { id: "alb1", name: "Music Has the Right to Children", year: 1998, songCount: 18 },
+                { id: "alb2", name: "Geogaddi", year: 2002, songCount: 23 },
+              ],
+            },
+          },
+        }), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    const srv = { id: "srv_navi", name: "Navidrome", kind: "subsonic" as const, url: "http://192.168.1.50:4533", username: "stu", token: "tok", salt: "salt" };
+    const client = new MediaServerClient(srv, subsonicFetch as unknown as typeof fetch);
+
+    const byArtist = await client.listAlbums("byArtist");
+    expect(subsonicUrls[0]).toContain("type=alphabeticalByArtist");
+    expect(subsonicUrls[0]).toContain("size=500");
+    expect(byArtist[0]).toMatchObject({ id: "a1", title: "Selected Ambient Works", artist: "Aphex Twin", year: 1992 });
+
+    const artists = await client.listArtists();
+    expect(artists).toHaveLength(260);
+
+    const artistAlbums = await client.listArtistAlbums("art1");
+    expect(artistAlbums).toHaveLength(2);
+    expect(artistAlbums[0]).toMatchObject({ id: "alb1", kind: "album", title: "Music Has the Right to Children", artist: "Boards of Canada", subtitle: "1998 · 18 tracks" });
+
+    // Jellyfin sort-by-artist and artist-album fallback
+    const jfUrls: string[] = [];
+    const jfFetch = vi.fn(async (url: string) => {
+      jfUrls.push(url);
+      if (url.includes("SortBy=AlbumArtist")) {
+        return new Response(JSON.stringify({ Items: [{ Id: "j1", Name: "Mezzanine", AlbumArtist: "Massive Attack", ProductionYear: 1998 }] }), { status: 200 });
+      }
+      if (url.includes("AlbumArtistIds=jfArt1")) return new Response(JSON.stringify({ Items: [] }), { status: 200 });
+      if (url.includes("ArtistIds=jfArt1")) return new Response(JSON.stringify({ Items: [{ Id: "j2", Name: "Blue Lines", AlbumArtist: "Massive Attack", ProductionYear: 1991 }] }), { status: 200 });
+      return new Response("{}", { status: 404 });
+    });
+    const jfClient = new MediaServerClient({ id: "srv_jf", name: "Jellyfin", kind: "jellyfin", url: "https://jf.example", username: "stu", token: "t", userId: "u1" }, jfFetch as unknown as typeof fetch);
+    const jfByArtist = await jfClient.listAlbums("byArtist");
+    expect(jfByArtist[0]).toMatchObject({ title: "Mezzanine", artist: "Massive Attack", year: 1998 });
+    const jfArtistAlbums = await jfClient.listArtistAlbums("jfArt1");
+    expect(jfArtistAlbums).toHaveLength(1);
+    expect(jfArtistAlbums[0]?.title).toBe("Blue Lines");
+  });
 });
