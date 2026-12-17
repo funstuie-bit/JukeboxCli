@@ -25,10 +25,14 @@ export interface MediaServerConfig {
   userId?: string;
 }
 
+export type ServerAlbumSort = "newest" | "byArtist" | "byName";
+
 export interface RemoteCollection {
   id: string;
   kind: "artist" | "album" | "playlist";
   title: string;
+  artist?: string;
+  year?: number;
   subtitle?: string;
 }
 
@@ -230,22 +234,49 @@ export class MediaServerClient {
     return `${this.server.url}/rest/${endpoint}.view?${params.toString()}`;
   }
 
-  async listRecentAlbums(signal?: AbortSignal): Promise<RemoteCollection[]> {
+  async listAlbums(sort: ServerAlbumSort = "newest", signal?: AbortSignal): Promise<RemoteCollection[]> {
     if (this.server.kind === "subsonic") {
-      const data = await this.getJson(this.subsonicUrl("getAlbumList2", { type: "newest", size: "40" }), signal);
+      const type = sort === "byArtist" ? "alphabeticalByArtist" : sort === "byName" ? "alphabeticalByName" : "newest";
+      const size = sort === "newest" ? "100" : "500";
+      const data = await this.getJson(this.subsonicUrl("getAlbumList2", { type, size }), signal);
       const list = data?.["subsonic-response"]?.albumList2?.album ?? [];
-      return (Array.isArray(list) ? list : []).map((a: any) => ({
-        id: String(a.id), kind: "album" as const, title: cleanText(String(a.name ?? a.title ?? "Album")),
-        subtitle: [a.artist, a.year].filter(Boolean).join(" · "),
-      }));
+      return (Array.isArray(list) ? list : []).map((a: any) => {
+        const artist = a.artist ? cleanText(String(a.artist)) : undefined;
+        const year = Number(a.year) > 0 ? Number(a.year) : undefined;
+        return {
+          id: String(a.id),
+          kind: "album" as const,
+          title: cleanText(String(a.name ?? a.title ?? "Album")),
+          ...(artist ? { artist } : {}),
+          ...(year ? { year } : {}),
+          subtitle: [artist, year].filter(Boolean).join(" · "),
+        };
+      });
     }
     const uid = this.server.userId ? `/Users/${encodeURIComponent(this.server.userId)}` : "";
-    const data = await this.getJson(`${this.server.url}${uid}/Items?IncludeItemTypes=MusicAlbum&Recursive=true&SortBy=DateCreated&SortOrder=Descending&Limit=40`, signal, jellyfinHeaders(this.server));
+    const qs = sort === "byArtist"
+      ? "IncludeItemTypes=MusicAlbum&Recursive=true&SortBy=AlbumArtist,SortName&SortOrder=Ascending&Limit=500"
+      : sort === "byName"
+        ? "IncludeItemTypes=MusicAlbum&Recursive=true&SortBy=SortName&SortOrder=Ascending&Limit=500"
+        : "IncludeItemTypes=MusicAlbum&Recursive=true&SortBy=DateCreated&SortOrder=Descending&Limit=100";
+    const data = await this.getJson(`${this.server.url}${uid}/Items?${qs}`, signal, jellyfinHeaders(this.server));
     const items = Array.isArray(data?.Items) ? data.Items : [];
-    return items.map((a: any) => ({
-      id: String(a.Id), kind: "album" as const, title: cleanText(String(a.Name ?? "Album")),
-      subtitle: [a.AlbumArtist, a.ProductionYear].filter(Boolean).join(" · "),
-    }));
+    return items.map((a: any) => {
+      const artist = a.AlbumArtist ? cleanText(String(a.AlbumArtist)) : undefined;
+      const year = Number(a.ProductionYear) > 0 ? Number(a.ProductionYear) : undefined;
+      return {
+        id: String(a.Id),
+        kind: "album" as const,
+        title: cleanText(String(a.Name ?? "Album")),
+        ...(artist ? { artist } : {}),
+        ...(year ? { year } : {}),
+        subtitle: [artist, year].filter(Boolean).join(" · "),
+      };
+    });
+  }
+
+  async listRecentAlbums(signal?: AbortSignal): Promise<RemoteCollection[]> {
+    return this.listAlbums("newest", signal);
   }
 
   async listArtists(signal?: AbortSignal): Promise<RemoteCollection[]> {
@@ -258,11 +289,50 @@ export class MediaServerClient {
           out.push({ id: String(a.id), kind: "artist", title: cleanText(String(a.name ?? "Artist")), subtitle: a.albumCount ? `${a.albumCount} albums` : undefined });
         }
       }
-      return out.slice(0, 200);
+      return out.slice(0, 10_000);
     }
-    const data = await this.getJson(`${this.server.url}/Artists/AlbumArtists?Limit=200&SortBy=SortName`, signal, jellyfinHeaders(this.server));
+    const data = await this.getJson(`${this.server.url}/Artists/AlbumArtists?Limit=2000&SortBy=SortName`, signal, jellyfinHeaders(this.server));
     const items = Array.isArray(data?.Items) ? data.Items : [];
     return items.map((a: any) => ({ id: String(a.Id), kind: "artist" as const, title: cleanText(String(a.Name ?? "Artist")) }));
+  }
+
+  async listArtistAlbums(artistId: string, signal?: AbortSignal): Promise<RemoteCollection[]> {
+    if (this.server.kind === "subsonic") {
+      const data = await this.getJson(this.subsonicUrl("getArtist", { id: artistId }), signal);
+      const artistName = data?.["subsonic-response"]?.artist?.name ? cleanText(String(data["subsonic-response"].artist.name)) : undefined;
+      const albums = data?.["subsonic-response"]?.artist?.album ?? [];
+      return (Array.isArray(albums) ? albums : []).map((a: any) => {
+        const year = Number(a.year) > 0 ? Number(a.year) : undefined;
+        const songs = Number(a.songCount) > 0 ? `${Number(a.songCount)} tracks` : undefined;
+        return {
+          id: String(a.id),
+          kind: "album" as const,
+          title: cleanText(String(a.name ?? a.title ?? "Album")),
+          ...(artistName ? { artist: artistName } : {}),
+          ...(year ? { year } : {}),
+          subtitle: [year, songs].filter(Boolean).join(" · ") || undefined,
+        };
+      });
+    }
+    const uid = this.server.userId ? `/Users/${encodeURIComponent(this.server.userId)}` : "";
+    const fetchBy = async (param: "AlbumArtistIds" | "ArtistIds") => {
+      const data = await this.getJson(`${this.server.url}${uid}/Items?${param}=${encodeURIComponent(artistId)}&IncludeItemTypes=MusicAlbum&Recursive=true&SortBy=ProductionYear,SortName&SortOrder=Ascending&Limit=200`, signal, jellyfinHeaders(this.server));
+      return Array.isArray(data?.Items) ? data.Items : [];
+    };
+    let items = await fetchBy("AlbumArtistIds");
+    if (!items.length) items = await fetchBy("ArtistIds");
+    return items.map((a: any) => {
+      const artist = a.AlbumArtist ? cleanText(String(a.AlbumArtist)) : undefined;
+      const year = Number(a.ProductionYear) > 0 ? Number(a.ProductionYear) : undefined;
+      return {
+        id: String(a.Id),
+        kind: "album" as const,
+        title: cleanText(String(a.Name ?? "Album")),
+        ...(artist ? { artist } : {}),
+        ...(year ? { year } : {}),
+        subtitle: [year, artist].filter(Boolean).join(" · ") || undefined,
+      };
+    });
   }
 
   async listPlaylists(signal?: AbortSignal): Promise<RemoteCollection[]> {
