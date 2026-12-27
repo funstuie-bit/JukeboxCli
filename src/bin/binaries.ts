@@ -20,15 +20,7 @@ export interface Binaries {
   mpv: string | null;
 }
 
-/** Where ffmpeg lives: the bundled binary, or a detected system one. */
-export function ffmpegPath(): string {
-  return resolvedFfmpegPath();
-}
-
-/** Where ffprobe lives: the bundled binary, or a detected system one. */
-export function ffprobePath(): string {
-  return resolvedFfprobePath();
-}
+export { resolvedFfmpegPath as ffmpegPath, resolvedFfprobePath as ffprobePath };
 
 /**
  * Environment for spawning yt-dlp so it can find ffmpeg + ffprobe (both are
