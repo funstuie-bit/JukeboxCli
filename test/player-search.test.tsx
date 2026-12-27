@@ -61,7 +61,7 @@ describe("player search", () => {
     await press(view, "L"); expect(more).toHaveBeenCalledTimes(1);
     expect(fill).toHaveBeenCalledOnce(); expect(beyondCap).not.toHaveBeenCalled();
     const rows = view.lastFrame()!.split("\n"); expect(rows.length).toBeLessThanOrEqual(8);
-    expect(Math.max(...rows.map(stringWidth))).toBeLessThanOrEqual(35);
+    expect(Math.max(...rows.map(line => stringWidth(line)))).toBeLessThanOrEqual(35);
     vi.mocked(searchMusic).mockRejectedValue(Error("offline"));
     await press(view, "/"); await press(view, "\r"); expect(view.lastFrame()).toContain("Search failed");
   });

@@ -87,7 +87,7 @@ describe("large listening session checkpoints", () => {
   it("bounds fallback drift in both directions and replaces a damaged base", async () => {
     const { file, player, saver } = await queue("fallback");
     const legacyPosition = () => JSON.parse(readFileSync(file, "utf8")).position;
-    for (const [position, expected] of [[64, 5], [65, 65], [130, 130], [71, 130], [70, 70]]) {
+    for (const [position, expected] of [[64, 5], [65, 65], [130, 130], [71, 130], [70, 70]] as const) {
       player.getState().position = position;
       saver.flush();
       expect(legacyPosition()).toBe(expected);

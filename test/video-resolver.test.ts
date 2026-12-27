@@ -12,8 +12,8 @@ it("keeps audio and video caches separate and requests separate streams with a c
   const signal = new AbortController().signal;
   await resolve(t, signal); await resolve(t, signal, false, "video");
   expect(run).toHaveBeenCalledTimes(2);
-  expect(run.mock.calls[0][1]).toContain("bestaudio[format_note*=original]/bestaudio/best");
-  expect(run.mock.calls[1][1]).toContain("bestvideo+bestaudio[format_note*=original]/bestvideo+bestaudio/best/bestvideo");
+  expect(run.mock.calls[0]?.[1]).toContain("bestaudio[format_note*=original]/bestaudio/best");
+  expect(run.mock.calls[1]?.[1]).toContain("bestvideo+bestaudio[format_note*=original]/bestvideo+bestaudio/best/bestvideo");
   await resolve(t, signal); await resolve(t, signal, false, "video");
   expect(run).toHaveBeenCalledTimes(2);
 });
