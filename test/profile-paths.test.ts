@@ -5,7 +5,7 @@ import path from "node:path";
 const fixture = vi.hoisted(() => ({ home: "" }));
 vi.mock("node:os", async original => {
   const actual = await original<typeof import("node:os")>();
-  return { ...actual, default: { ...actual.default, homedir: () => fixture.home } };
+  return { ...actual, default: { ...actual, homedir: () => fixture.home } };
 });
 vi.mock("env-paths", () => ({ default: (name: string) => Object.fromEntries(
   ["config", "data", "cache", "log", "temp"].map(key => [key, path.join(fixture.home, name, key)])) }));

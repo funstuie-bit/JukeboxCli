@@ -14,8 +14,8 @@ function player() {
   const events = new EventEmitter();
   const track = trackFromUrl("https://example.invalid/sample.mp3");
   const playback = makeFakePlayback({ track, list: [track] });
-  playback.on = events.on.bind(events);
-  playback.off = events.off.bind(events);
+  playback.on = (name, listener) => { events.on(name, listener); return playback; };
+  playback.off = (name, listener) => { events.off(name, listener); return playback; };
   const queueReads = vi.spyOn(playback, "queueEntries");
   const store = makeStore({ playback, cols: 130, listRows: 34, region: "content" });
   const screen = (overrides: Partial<Store> = {}) => (

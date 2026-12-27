@@ -28,7 +28,7 @@ describe("native media-key bridge", () => {
     await dispatchMediaAction(player, "next"); await dispatchMediaAction(player, "previous");
     expect(player.next).toHaveBeenCalledOnce(); expect(player.prev).toHaveBeenCalledOnce();
     await dispatchMediaAction(player, "forward"); expect(player.seek).toHaveBeenCalledWith(15);
-    player.getState = () => ({ paused, loading: true, track: {} });
+    player.getState = () => ({ paused, loading: true, track });
     await dispatchMediaAction(player, "next"); expect(player.next).toHaveBeenCalledOnce();
   });
 });

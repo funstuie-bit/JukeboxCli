@@ -18,7 +18,7 @@ function fixture(live = false) {
   const append = vi.spyOn(proto, "preloadNext").mockResolvedValue();
   vi.spyOn(proto, "getVolume").mockResolvedValue(70);
   const player = new Playback("fixture", undefined, async t => ({
-    url: t.streamUrl, expiresAt: Infinity, metadata: { isLive: live },
+    url: t.streamUrl, expiresAt: Infinity, metadata: { title: t.title, isLive: live },
   }));
   const engine = () => stop.mock.contexts[0] as MpvPlayer;
   return { player, engine, speed, load, seek, command, clear, append };
