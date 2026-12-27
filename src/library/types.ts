@@ -25,6 +25,14 @@ export function libId(
   return owner ? `${source}:${owner}:${trackId}` : `${source}:${trackId}`;
 }
 
+/** Reusing a moved local file's old path must not replace its stable ID. */
+export function localTrackId(relativePath: string, occupied: (id: string) => boolean): string {
+  const base = libId("local", relativePath);
+  let id = base;
+  for (let n = 1; occupied(id); n++) id = `${base}#${n}`;
+  return id;
+}
+
 export interface Track {
   /** Stable id, e.g. "youtube:dQw4w9WgXcQ". */
   id: string;
@@ -55,8 +63,8 @@ export interface Track {
   owner?: string;
   /** ISO timestamp of when it entered the library. */
   addedAt: string;
-  /** For Spotify-sourced tracks: the original Spotify id we matched from. */
-  spotifyId?: string;
+  /** Legacy layout migration awaiting an available destination. */
+  pendingOwnerMove?: boolean;
 }
 
 export interface LibraryIndex {

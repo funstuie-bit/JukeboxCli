@@ -25,7 +25,7 @@ try {
   const source = (name: string) => pathToFileURL(path.resolve("src/library", name)).href;
   const { Library }: typeof import("../src/library/library") = await import(source("library.ts"));
   const { reconcileLibrary }: typeof import("../src/library/reconcile") = await import(source("reconcile.ts"));
-  const library = Library.empty();
+  const library = await Library.load();
   await library.upsertMany(Array.from({ length: n }, (_, i) => {
     const artist = `Artist ${Math.floor(i / 240)}`;
     const album = `Album ${Math.floor(i / 20)}`;

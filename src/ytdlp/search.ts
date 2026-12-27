@@ -17,15 +17,7 @@ export interface YouTubeCandidate {
   url: string;
 }
 
-/**
- * Search YouTube for up to `n` candidates for a free-text query, reusing the
- * existing flat `enumerate()` (ytsearchN: target). Mirrors spotDL asking the
- * provider for a handful of results before matching.
- *
- * @param query - Free text, e.g. "Circuit Fauna Velvet Signal".
- * @param n - How many candidates to request (spotDL-style small N, e.g. 5).
- * @returns Candidates with id, title, uploader, duration, and a video URL.
- */
+/** Flat search for up to n candidates. */
 export async function searchYouTube(
   query: string,
   n = 5,

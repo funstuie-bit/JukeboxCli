@@ -2,15 +2,15 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { execa } from "execa";
 import { ffmpegPath, toolEnv } from "../bin/binaries";
-import { downloadLogFile } from "../config/paths";
-import { logEvent, redactLog } from "../diagnostics/log";
+import { randomUUID } from "node:crypto";
+import { publishExclusive } from "./file-safety";
+import { logDownloadFailure } from "../diagnostics/log";
 import type { Track } from "./types";
 
 /**
  * In-place library conversion: re-encode every song into one container,
- * replacing each file where it lives. Each song is atomic — a stop or a crash
- * leaves it as its old file or its new one, never a half-written song — and
- * re-runs skip whatever is already in the target format.
+ * replacing each file where it lives. Keep originals until the output is
+ * complete. Re-runs skip whatever is already in the target format.
  */
 
 /** Formats the converter can produce (the lossy + lossless download choices). */
@@ -41,20 +41,6 @@ const ART: Record<ConvertFormat, string[]> = {
   opus: ["-vn"],
   flac: ["-vn"],
   wav: ["-vn"],
-};
-
-/**
- * The muxer, named rather than inferred: the temp file deliberately ends in
- * `.tmp` (so a leftover from a crash is invisible to the library walk, which
- * only sees known audio extensions), and ffmpeg cannot read the container
- * off that extension.
- */
-const MUXER: Record<ConvertFormat, string> = {
-  m4a: "ipod",
-  mp3: "mp3",
-  opus: "opus",
-  flac: "flac",
-  wav: "wav",
 };
 
 /** Same folder, same name, new extension: the library's layout never moves. */
@@ -123,22 +109,6 @@ async function defaultExec(
   }
 }
 
-/** One line per failure so "2 failed" has somewhere to lead. */
-async function logFailure(filePath: string, detail: string): Promise<void> {
-  void logEvent("download", `Conversion failed: ${detail}`);
-  if (process.env.VITEST) return;
-  try {
-    await fs.mkdir(path.dirname(downloadLogFile), { recursive: true });
-    await fs.appendFile(
-      downloadLogFile,
-      `${new Date().toISOString()} [convert] ${redactLog(detail)}\n`,
-      { mode: 0o600 },
-    );
-  } catch {
-    // Never let logging affect the conversion.
-  }
-}
-
 /**
  * Re-encode a library into one format, in place.
  *
@@ -166,58 +136,44 @@ export async function convertTracks(
   };
   const failed: string[] = [];
   const report = () => onProgress?.({ ...progress });
+  const result = (stopped = false, missingEncoder = false): ConvertResult => ({
+    converted: progress.converted, failed, stopped, missingEncoder,
+  });
   report();
 
   for (const t of pending) {
     if (shouldStop?.()) {
       report();
-      return {
-        converted: progress.converted,
-        failed,
-        stopped: true,
-        missingEncoder: false,
-      };
+      return result(true);
     }
     const target = targetPath(t.filePath, format);
-    const tmp = `${target}.tmp`;
-    const res = await exec(ffmpegPath(), [
-      "-y",
-      "-i",
-      t.filePath,
-      ...ENCODER[format],
-      ...ART[format],
-      "-f",
-      MUXER[format],
-      tmp,
-    ]);
-    if (!res.ok) {
+    const tmp = `${target}.${randomUUID()}.tmp`;
+    try {
+      const res = await exec(ffmpegPath(), [
+        "-n", "-i", t.filePath,
+        ...ENCODER[format],
+        ...ART[format],
+        // The temporary file has no audio extension to infer a muxer from.
+        "-f", format === "m4a" ? "ipod" : format,
+        tmp,
+      ]);
+      if (!res.ok) throw new Error(res.errText.trim() || "ffmpeg failed");
+      await publishExclusive(tmp, target);
+      await fs.rm(t.filePath, { force: true });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
       progress.failed++;
       failed.push(t.filePath);
-      await logFailure(t.filePath, res.errText.trim() || "ffmpeg failed");
-      if (isMissingEncoder(res.errText)) {
-        report();
-        return {
-          converted: progress.converted,
-          failed,
-          stopped: false,
-          missingEncoder: true,
-        };
-      }
+      await logDownloadFailure("convert", detail);
       report();
+      if (isMissingEncoder(detail)) return result(false, true);
       continue;
+    } finally {
+      await fs.rm(tmp, { force: true }).catch(() => {});
     }
-    // Swap atomically: the rename is instant on the same volume, so a crash
-    // leaves either the old file or the new one — never a half-written song.
-    await fs.rename(tmp, target);
-    await fs.rm(t.filePath, { force: true });
     progress.converted++;
     await onConverted?.(t, target);
     report();
   }
-  return {
-    converted: progress.converted,
-    failed,
-    stopped: false,
-    missingEncoder: false,
-  };
+  return result();
 }

@@ -1,5 +1,5 @@
-import { promises as fs, mkdirSync, renameSync, writeFileSync } from "node:fs";
-import path from "node:path";
+import { promises as fs } from "node:fs";
+import { SnapshotWriter } from "../util/snapshot";
 import { libraryIndexFile } from "../config/paths";
 import { fuzzyFilter } from "../util/fuzzy";
 import type { LibraryIndex, Track } from "./types";
@@ -10,7 +10,6 @@ import type { LibraryIndex, Track } from "./types";
  */
 export class Library {
   private index: LibraryIndex;
-  private chain: Promise<void> = Promise.resolve();
   private version = 0;
   private listeners = new Set<() => void>();
   /** Cached newest-first array; invalidated on every mutation. Callers treat
@@ -19,7 +18,7 @@ export class Library {
   private dirty = false;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
 
-  private constructor(index: LibraryIndex) {
+  private constructor(index: LibraryIndex, private readonly writer?: SnapshotWriter) {
     this.index = index;
   }
 
@@ -48,16 +47,17 @@ export class Library {
   }
 
   static async load(): Promise<Library> {
+    const writer = new SnapshotWriter(libraryIndexFile);
     try {
       const raw = await fs.readFile(libraryIndexFile, "utf8");
       const parsed = JSON.parse(raw) as LibraryIndex;
       if (parsed && parsed.version === 1 && parsed.tracks) {
-        return new Library(parsed);
+        return new Library(parsed, writer);
       }
     } catch {
       // missing or invalid: start fresh
     }
-    return new Library({ version: 1, tracks: {} });
+    return new Library({ version: 1, tracks: {} }, writer);
   }
 
   all(): Track[] {
@@ -128,13 +128,19 @@ export class Library {
    * loses only index entries, and reconcile re-links them from disk next boot.
    */
   private schedulePersist(): void {
+    const writer = this.writer;
+    if (!writer) return;
     this.dirty = true;
     if (this.saveTimer) return;
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
       if (!this.dirty) return;
-      this.dirty = false;
-      void this.persist();
+      const version = this.version;
+      void writer.save(JSON.stringify(this.index)).then(() => {
+        if (this.version === version) this.dirty = false;
+      }).catch(() => {
+        // Keep changes dirty for the next mutation or the exit flush.
+      });
     }, 500);
     this.saveTimer.unref?.();
   }
@@ -145,25 +151,12 @@ export class Library {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
-    if (!this.dirty) return;
-    this.dirty = false;
+    if (!this.dirty || !this.writer) return;
     try {
-      mkdirSync(path.dirname(libraryIndexFile), { recursive: true });
-      const tmp = `${libraryIndexFile}.tmp`;
-      writeFileSync(tmp, JSON.stringify(this.index), "utf8");
-      renameSync(tmp, libraryIndexFile);
+      this.writer.saveSync(JSON.stringify(this.index));
+      this.dirty = false;
     } catch {
-      // best effort on exit
+      // Keep changes dirty if this was an explicit flush before exit.
     }
-  }
-
-  private persist(): Promise<void> {
-    this.chain = this.chain.then(async () => {
-      await fs.mkdir(path.dirname(libraryIndexFile), { recursive: true });
-      const tmp = `${libraryIndexFile}.tmp`;
-      await fs.writeFile(tmp, JSON.stringify(this.index), "utf8");
-      await fs.rename(tmp, libraryIndexFile);
-    });
-    return this.chain;
   }
 }

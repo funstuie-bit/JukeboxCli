@@ -26,7 +26,6 @@ const META_FIELDS = [
   "uploader",
   "webpage_url",
   "playlist_title",
-  "ext",
   "filepath",
   "genre",
 ] as const;
@@ -42,20 +41,21 @@ export interface TrackMeta {
   uploader?: string;
   webpage_url?: string;
   playlist_title?: string;
-  ext?: string;
   filepath: string;
 }
 
-function val(s: string | undefined): string | undefined {
-  return !s || s === "NA" ? undefined : s;
-}
-
 function parseMeta(line: string): TrackMeta | undefined {
-  const parts = line.split("\t");
+  let fields: Record<string, unknown>;
+  try {
+    fields = JSON.parse(line.slice("SCMETA\t".length));
+  } catch {
+    return undefined;
+  }
   const map: Partial<Record<(typeof META_FIELDS)[number], string>> = {};
-  META_FIELDS.forEach((f, i) => {
-    map[f] = val(parts[i + 1]);
-  });
+  for (const field of META_FIELDS) {
+    const value = fields?.[field];
+    if (typeof value === "string" || typeof value === "number") map[field] = String(value);
+  }
   if (!map.filepath || !map.id) return undefined;
   return {
     id: map.id,
@@ -68,7 +68,6 @@ function parseMeta(line: string): TrackMeta | undefined {
     uploader: map.uploader,
     webpage_url: map.webpage_url,
     playlist_title: map.playlist_title,
-    ext: map.ext,
     filepath: map.filepath,
   };
 }
@@ -106,6 +105,7 @@ function toEntry(e: Record<string, unknown>): YtEntry {
 export interface EnumerateOptions {
   /** Flat listing (don't resolve each entry fully), fast. Default true. */
   flat?: boolean;
+  signal?: AbortSignal;
 }
 
 /** List a collection (playlist / channel / likes feed) or a single item. */
@@ -119,7 +119,7 @@ export async function enumerate(
 
   let stdout: string;
   try {
-    ({ stdout } = await execa(resolvedYtDlpPath(), args, { env: toolEnv() }));
+    ({ stdout } = await execa(resolvedYtDlpPath(), args, { env: toolEnv(), cancelSignal: opts.signal }));
   } catch (e) {
     // Enumeration is deliberately anonymous; never present yt-dlp's generic
     // cookies advice as a missing JukeboxCli configuration requirement.
@@ -132,10 +132,11 @@ export async function enumerate(
   }
   const data = JSON.parse(stdout) as Record<string, unknown>;
   const entries = data.entries;
+  const id = data.id as string | undefined;
+  const title = data.title as string | undefined;
   if (Array.isArray(entries)) {
     return {
-      id: data.id as string | undefined,
-      title: data.title as string | undefined,
+      id, title,
       uploader: (data.uploader as string) ?? (data.uploader_id as string),
       entries: entries
         .filter((e): e is Record<string, unknown> => Boolean(e))
@@ -143,8 +144,7 @@ export async function enumerate(
     };
   }
   return {
-    id: data.id as string | undefined,
-    title: data.title as string | undefined,
+    id, title,
     entries: [toEntry(data)],
   };
 }
@@ -212,8 +212,8 @@ export async function downloadTrack(
   // seconds in total silence. This template makes each step report, so rows
   // show live "converting / tagging" instead of freezing at "starting…".
   const postTpl = "postprocess:SCPOST\t%(progress.status)s\t%(progress.postprocessor)s";
-  const metaTpl =
-    "after_move:SCMETA\t" + META_FIELDS.map((f) => `%(${f})s`).join("\t");
+  // A single JSON object escapes tabs and line breaks inside all fields.
+  const metaTpl = `after_move:SCMETA\t%(.{${META_FIELDS.join(",")}})j`;
 
   const args: string[] = [
     ...jsRuntimeArgs(),
@@ -260,19 +260,18 @@ export async function downloadTrack(
 
   let meta: TrackMeta | undefined;
   let rejectedLive = false;
+  let metadataReceived = false;
   // Non-progress output, kept only for the failure message tail: a rolling
   // window suffices (the last lines name the error), and a warning-spewing
   // download must not grow the buffer for its whole runtime.
   const errLines: string[] = [];
   const handle = (line: string): void => {
     if (line.includes("does not pass filter (!is_live)")) rejectedLive = true;
-    if (line.startsWith("SCPROG\t")) {
-      const p = parseProgress(line);
-      if (p && onProgress) onProgress(p);
-    } else if (line.startsWith("SCPOST\t")) {
+    if (line.startsWith("SCPROG\t") || line.startsWith("SCPOST\t")) {
       const p = parseProgress(line);
       if (p && onProgress) onProgress(p);
     } else if (line.startsWith("SCMETA\t")) {
+      metadataReceived = true;
       meta = parseMeta(line);
     } else if (line.trim()) {
       errLines.push(line);
@@ -280,28 +279,18 @@ export async function downloadTrack(
     }
   };
 
-  const rlOut = readline.createInterface({
-    input: subprocess.stdout!,
-    crlfDelay: Infinity,
-  });
-  const rlErr = readline.createInterface({
-    input: subprocess.stderr!,
-    crlfDelay: Infinity,
-  });
-  rlOut.on("line", handle);
-  rlErr.on("line", handle);
-
+  const readers = [subprocess.stdout!, subprocess.stderr!].map(input =>
+    readline.createInterface({ input, crlfDelay: Infinity }).on("line", handle),
+  );
   let result;
   try {
     result = await subprocess;
   } catch (e) {
-    rlOut.close();
-    rlErr.close();
     if (params.signal?.aborted) return { status: "canceled" };
     throw e;
+  } finally {
+    for (const reader of readers) reader.close();
   }
-  rlOut.close();
-  rlErr.close();
 
   if (params.signal?.aborted) {
     return { status: "canceled" };
@@ -317,5 +306,6 @@ export async function downloadTrack(
     onProgress?.({ status: "done", percent: 100 });
     return { status: "downloaded", meta };
   }
+  if (metadataReceived) throw new Error("Invalid yt-dlp download metadata");
   return { status: "already" };
 }
