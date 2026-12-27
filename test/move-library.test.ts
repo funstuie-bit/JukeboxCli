@@ -136,7 +136,7 @@ describe("retargetTracks", () => {
     addedAt: "2026-01-01T00:00:00.000Z",
   });
 
-  it("retargets moved files, keeps unmoved and outside-root tracks", async () => {
+  it.each(["", path.sep])("retargets only moved tracks with root suffix %j", async suffix => {
     await fs.mkdir(path.join(newRoot, "SetA"), { recursive: true });
     await fs.writeFile(path.join(newRoot, "SetA", "Song One.mp3"), "x");
     const moved = track("900000001", path.join(oldRoot, "SetA", "Song One.mp3"));
@@ -144,22 +144,11 @@ describe("retargetTracks", () => {
     const outside = track("900000003", path.join(base, "elsewhere", "Song.mp3"));
     const changed = await retargetTracks(
       [moved, unmoved, outside],
-      oldRoot,
+      oldRoot + suffix,
       newRoot,
     );
     expect(changed).toHaveLength(1);
     expect(changed[0]!.id).toBe("local:900000001");
-    expect(changed[0]!.filePath).toBe(
-      path.join(newRoot, "SetA", "Song One.mp3"),
-    );
-  });
-
-  it("retargets when the old root carries a trailing separator", async () => {
-    await fs.mkdir(path.join(newRoot, "SetA"), { recursive: true });
-    await fs.writeFile(path.join(newRoot, "SetA", "Song One.mp3"), "x");
-    const t = track("900000004", path.join(oldRoot, "SetA", "Song One.mp3"));
-    const changed = await retargetTracks([t], oldRoot + path.sep, newRoot);
-    expect(changed).toHaveLength(1);
     expect(changed[0]!.filePath).toBe(
       path.join(newRoot, "SetA", "Song One.mp3"),
     );

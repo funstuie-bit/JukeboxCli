@@ -8,6 +8,14 @@ import { trackFromUrl } from "../src/player/url";
 import { NowPlayingBar } from "../src/ui/components/NowPlayingBar";
 vi.mock("../src/player/art", () => ({ loadCoverArt: async () => null, loadWaveform: async () => null }));
 
+async function click(app: Awaited<ReturnType<typeof renderReady>>, label: string, offset = 1, button?: "right") {
+  const rows = app.lastFrame()!.split("\n");
+  const y = rows.findIndex(row => row.includes(label));
+  expect(y, 'Missing mouse target ' + label).toBeGreaterThanOrEqual(0);
+  const x = rows[y]!.indexOf(label) + offset;
+  await act(async () => { mouseEvents.emit("press", { x, y, button }); });
+}
+
 it("clicks transport, volume and timeline; text capture blocks clicks and unmount removes listeners", async () => {
   const store = makeStore({ cols: 140, contentWidth: 138, listRows: 32, region: "content" });
   store.config.mouseMode = "click";
@@ -16,24 +24,25 @@ it("clicks transport, volume and timeline; text capture blocks clicks and unmoun
   const before = mouseEvents.listenerCount("press");
   const node = () => <StoreContext.Provider value={store}><NowPlaying embedded /></StoreContext.Provider>;
   const app = await renderReady(node());
-  const click = async (text: string, offset = 1) => {
-    const rows = app.lastFrame()!.split("\n"), y = rows.findIndex(row => row.includes(text));
-    expect(y).toBeGreaterThanOrEqual(0);
-    await act(async () => { mouseEvents.emit("press", { x: rows[y]!.indexOf(text) + offset, y }); });
-  };
-  await click("[Prev]"); await click("[Pause]"); await click("[Next]"); await click(" + "); await click(" − ");
+  await click(app, "[Prev]"); await click(app, "[Pause]"); await click(app, "[Next]"); await click(app, " + "); await click(app, " − ");
   expect(playback.prev).toHaveBeenCalledOnce(); expect(playback.togglePause).toHaveBeenCalledOnce(); expect(playback.next).toHaveBeenCalledOnce();
   expect(playback.changeVolume).toHaveBeenNthCalledWith(1, 5); expect(playback.changeVolume).toHaveBeenNthCalledWith(2, -5);
-  await click("─●", 3); expect(playback.seekTo).toHaveBeenCalledOnce();
+  await click(app, "─●", 3); expect(playback.seekTo).toHaveBeenCalledOnce();
   store.captureMode = "text"; await act(async () => { app.rerender(node()); });
-  await click("[Next]"); expect(playback.next).toHaveBeenCalledOnce();
+  await click(app, "[Next]"); expect(playback.next).toHaveBeenCalledOnce();
   await act(async () => { app.unmount(); }); expect(mouseEvents.listenerCount("press")).toBe(before);
 });
 it("does not expose a seek target for live radio", async () => {
-  const store = makeStore({ cols: 140, contentWidth: 138, listRows: 32, playback: makeFakePlayback({ track: trackFromUrl("https://example.com/radio", true) }) });
+  const store = makeStore({ cols: 140, contentWidth: 138, listRows: 32, region: "content", playback: makeFakePlayback({ track: trackFromUrl("https://example.com/radio", true) }) });
   store.config.mouseMode = "click";
-  const app = await renderReady(<StoreContext.Provider value={store}><NowPlaying /></StoreContext.Provider>);
+  store.playback.seekTo = vi.fn();
+  store.playback.togglePause = vi.fn();
+  const app = await renderReady(<StoreContext.Provider value={store}><NowPlaying embedded /></StoreContext.Provider>);
   expect(app.lastFrame()).toContain("LIVE · no seeking");
+  await click(app, "[Pause]");
+  expect(store.playback.togglePause).toHaveBeenCalledOnce();
+  await click(app, "LIVE · no seeking");
+  expect(store.playback.seekTo).not.toHaveBeenCalled();
 });
 
 it("opens player actions by right click, switches video by click and restores capture on close", async () => {
@@ -43,18 +52,13 @@ it("opens player actions by right click, switches video by click and restores ca
   store.playback.setPlaybackMode = vi.fn(async () => {});
   store.playback.togglePause = vi.fn(async () => {});
   const app = await renderReady(<StoreContext.Provider value={store}><NowPlaying embedded /></StoreContext.Provider>);
-  const target = (label: string) => {
-    const rows = app.lastFrame()!.split("\n"), y = rows.findIndex(row => row.includes(label));
-    expect(y).toBeGreaterThanOrEqual(0);
-    return { x: rows[y]!.indexOf(label) + 1, y };
-  };
-  await act(async () => { mouseEvents.emit("press", { ...target("[Pause]"), button: "right" }); });
+  await click(app, "[Pause]", 1, "right");
   expect(app.lastFrame()).toContain("Now Playing actions");
   expect(app.lastFrame()).toContain("NOW PLAYING");
   expect(app.lastFrame()).toContain("Playback queue");
   expect(store.setCaptureMode).toHaveBeenLastCalledWith("menu");
   expect(store.playback.togglePause).not.toHaveBeenCalled();
-  await act(async () => { mouseEvents.emit("press", target("Open video window")); });
+  await click(app, "Open video window");
   expect(store.playback.setPlaybackMode).toHaveBeenCalledWith("video");
   expect(store.setCaptureMode).toHaveBeenLastCalledWith("none");
   expect(app.lastFrame()).not.toContain("Now Playing actions");
@@ -66,9 +70,7 @@ it("dismisses the popup without activating the visible transport underneath", as
   store.playback.next = vi.fn();
   const app = await renderReady(<StoreContext.Provider value={store}><NowPlaying embedded /></StoreContext.Provider>);
   await press(app, "c");
-  const lines = app.lastFrame()!.split("\n"), y = lines.findIndex(row => row.includes("[Next]"));
-  expect(y).toBeGreaterThanOrEqual(0);
-  await act(async () => { mouseEvents.emit("press", { x: lines[y]!.indexOf("[Next]") + 1, y }); });
+  await click(app, "[Next]");
   expect(app.lastFrame()).not.toContain("Now Playing actions");
   expect(store.playback.next).not.toHaveBeenCalled();
   expect(app.lastFrame()).toContain("Playback queue");
@@ -93,7 +95,6 @@ it("exposes explicit cookie recovery by player-menu keyboard and clickable error
   expect(store.playback.retryWithoutCookies).toHaveBeenCalledOnce();
   await act(async()=>app.unmount());
   const bar=await renderReady(<StoreContext.Provider value={store}><NowPlayingBar /></StoreContext.Provider>,140);
-  const rows=bar.lastFrame()!.split("\n"),y=rows.findIndex(line=>line.includes("[Retry without cookies]"));
-  await act(async()=>{mouseEvents.emit("press",{x:rows[y]!.indexOf("[Retry without cookies]")+1,y});});
+  await click(bar, "[Retry without cookies]");
   expect(store.playback.retryWithoutCookies).toHaveBeenCalledTimes(2); expect(store.setConfig).not.toHaveBeenCalled();
 });

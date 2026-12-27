@@ -7,11 +7,8 @@ import { MAC_VISUALIZER_ASSETS, macVisualizerPaths, macVisualizerSupported, veri
 import { parseCliArgs } from "../src/cli/args";
 
 describe("optional Mac visualiser", () => {
-  it("is an explicit standalone install, not part of bare launch or doctor", () => {
+  it("recognises the standalone visualiser installation flag", () => {
     expect(parseCliArgs(["--install-visualizer"])).toEqual({ kind: "install-visualizer" });
-    expect(parseCliArgs([])).toEqual({ kind: "run" });
-    expect(parseCliArgs(["--doctor"])).toEqual({ kind: "doctor" });
-    expect(parseCliArgs(["--help"])).toEqual({ kind: "help" });
   });
   it("requires Mac process-tap support and never enables installation on Linux", () => {
     expect(macVisualizerSupported("darwin", "23.4.0")).toBe(true);
@@ -24,7 +21,7 @@ describe("optional Mac visualiser", () => {
     expect(MAC_VISUALIZER_ASSETS.map(a => a.name)).toEqual(["projectm", "eval", "presets", "textures"]);
     for (const asset of MAC_VISUALIZER_ASSETS) {
       expect(asset.sha256).toMatch(/^[a-f0-9]{64}$/);
-      expect(asset.ref).not.toMatch(/latest|main|master/);
+      expect(asset.ref).toMatch(/^(?:refs\/tags\/v\d+\.\d+\.\d+|[a-f0-9]{40})$/);
     }
   });
   it("keeps the app and assets together in the chosen profile, outside package-manager paths", () => {

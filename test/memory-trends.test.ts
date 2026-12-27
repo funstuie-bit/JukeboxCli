@@ -3,9 +3,7 @@ import { memorySample, startMemoryLogging } from "../src/diagnostics/memory";
 afterEach(() => vi.useRealTimers());
 it("records only numeric process counters, with no user metadata", () => {
   const sample = memorySample();
-  expect(sample).toMatch(/^Memory pid=\d+ uptimeSec=\d+ rssMiB=[\d.]+ heapUsedMiB=/);
-  expect(sample).toContain("heapLimitMiB=");
-  expect(sample).not.toContain(process.env.HOME);
+  expect(sample).toMatch(/^Memory pid=\d+ uptimeSec=\d+ rssMiB=\d+(?:\.\d)? heapUsedMiB=\d+(?:\.\d)? heapTotalMiB=\d+(?:\.\d)? heapLimitMiB=\d+(?:\.\d)? externalMiB=\d+(?:\.\d)? arrayBuffersMiB=\d+(?:\.\d)?$/);
 });
 it("skips samples during slow writes and clears its timer on stop", async () => {
   vi.useFakeTimers();

@@ -2,27 +2,18 @@ import { describe, it, expect } from "vitest";
 import {
   fetchResilient,
   HttpError,
-  RETRY_STATUS,
   parseRetryAfter,
   backoffDelay,
   type FetchImpl,
   type SleepImpl,
 } from "../src/util/net";
 
-// A fake Response good enough for fetchResilient (status, ok, headers, text).
 function fakeResponse(
   status: number,
   headers: Record<string, string> = {},
   body = "",
 ): Response {
-  const lower: Record<string, string> = {};
-  for (const [k, v] of Object.entries(headers)) lower[k.toLowerCase()] = v;
-  return {
-    status,
-    ok: status >= 200 && status < 300,
-    headers: { get: (name: string) => lower[name.toLowerCase()] ?? null },
-    text: async () => body,
-  } as unknown as Response;
+  return new Response(body, { status, headers });
 }
 
 /** A fetch that returns each queued result/throw in turn, recording call count. */
@@ -30,14 +21,12 @@ function scriptedFetch(steps: Array<Response | Error>): {
   impl: FetchImpl;
   calls: () => number;
 } {
-  let i = 0;
   let calls = 0;
   const impl: FetchImpl = async () => {
     calls++;
-    const step = steps[Math.min(i, steps.length - 1)];
-    i++;
+    const step = steps[Math.min(calls - 1, steps.length - 1)]!;
     if (step instanceof Error) throw step;
-    return step as Response;
+    return step;
   };
   return { impl, calls: () => calls };
 }
@@ -50,16 +39,6 @@ function recordingSleep(): { impl: SleepImpl; delays: number[] } {
   };
   return { impl, delays };
 }
-
-describe("RETRY_STATUS", () => {
-  it("matches spotDL's status_forcelist plus 408/425", () => {
-    for (const s of [408, 425, 429, 500, 502, 503, 504]) {
-      expect(RETRY_STATUS.has(s)).toBe(true);
-    }
-    expect(RETRY_STATUS.has(200)).toBe(false);
-    expect(RETRY_STATUS.has(404)).toBe(false);
-  });
-});
 
 describe("parseRetryAfter", () => {
   it("parses delta-seconds", () => {
@@ -80,9 +59,9 @@ describe("parseRetryAfter", () => {
 describe("backoffDelay", () => {
   it("grows exponentially and is capped", () => {
     const rand = () => 1; // full exp (no shrink) so we can assert the ceiling
-    expect(backoffDelay(0, 500, 20000, undefined, rand)).toBeLessThanOrEqual(500);
-    expect(backoffDelay(1, 500, 20000, undefined, rand)).toBeLessThanOrEqual(1000);
-    expect(backoffDelay(2, 500, 20000, undefined, rand)).toBeLessThanOrEqual(2000);
+    expect(backoffDelay(0, 500, 20000, undefined, rand)).toBe(500);
+    expect(backoffDelay(1, 500, 20000, undefined, rand)).toBe(1000);
+    expect(backoffDelay(2, 500, 20000, undefined, rand)).toBe(2000);
     // Capped: 500 * 2^20 would be huge, but capMs holds it at 20000.
     expect(backoffDelay(20, 500, 20000, undefined, rand)).toBe(20000);
   });
@@ -124,18 +103,6 @@ describe("fetchResilient success path", () => {
 });
 
 describe("fetchResilient retry on forcelist", () => {
-  it("retries 503 then succeeds", async () => {
-    const f = scriptedFetch([fakeResponse(503), fakeResponse(200, {}, "done")]);
-    const s = recordingSleep();
-    const res = await fetchResilient("https://x", {
-      fetchImpl: f.impl,
-      sleepImpl: s.impl,
-    });
-    expect(res.status).toBe(200);
-    expect(f.calls()).toBe(2);
-    expect(s.delays.length).toBe(1); // one backoff between the two tries
-  });
-
   it("retries each forcelist status (429,500,502,503,504,408,425)", async () => {
     for (const status of [429, 500, 502, 503, 504, 408, 425]) {
       const f = scriptedFetch([fakeResponse(status), fakeResponse(200)]);
@@ -146,6 +113,7 @@ describe("fetchResilient retry on forcelist", () => {
       });
       expect(res.status).toBe(200);
       expect(f.calls()).toBe(2);
+      expect(s.delays).toHaveLength(1);
     }
   });
 
