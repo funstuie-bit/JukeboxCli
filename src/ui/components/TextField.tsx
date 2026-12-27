@@ -3,6 +3,7 @@ import { Text, useInput, usePaste } from "ink";
 
 export interface TextFieldProps {
   isDisabled?: boolean;
+  mask?: boolean;
   defaultValue?: string;
   placeholder?: string;
   /** Viewport width in cells: the value scrolls horizontally to keep the
@@ -93,6 +94,7 @@ const CURSOR = " ";
  */
 export function TextField({
   isDisabled = false,
+  mask = false,
   defaultValue = "",
   placeholder = "",
   width,
@@ -219,9 +221,10 @@ export function TextField({
     { isActive: !isDisabled },
   );
 
+  const displayed = mask ? "•".repeat(value.length) : value;
   if (isDisabled) {
     return value ? (
-      <Text>{value}</Text>
+      <Text>{displayed}</Text>
     ) : (
       <Text dimColor>{placeholder}</Text>
     );
@@ -252,11 +255,11 @@ export function TextField({
   }
   const viewEnd = viewStart + viewW;
 
-  const before = value.slice(Math.max(viewStart, 0), cursor);
-  const atChar = value[cursor] ?? CURSOR;
+  const before = displayed.slice(Math.max(viewStart, 0), cursor);
+  const atChar = displayed[cursor] ?? CURSOR;
   const after =
     cursor < value.length
-      ? value.slice(cursor + 1, Math.min(value.length, viewEnd))
+      ? displayed.slice(cursor + 1, Math.min(value.length, viewEnd))
       : "";
   return (
     <Text>
