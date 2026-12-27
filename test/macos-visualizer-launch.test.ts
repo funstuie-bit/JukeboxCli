@@ -23,6 +23,15 @@ describe("Mac fullscreen lifecycle", () => {
     mocks.spawn.mockReset();
   });
   afterEach(() => { closeFullscreenVisualizer(); vi.restoreAllMocks(); vi.useRealTimers(); });
+  it("honours close during the installation check", async () => {
+    const check = Promise.withResolvers<boolean>();
+    mocks.installed.mockReturnValue(check.promise);
+    const opening = launchFullscreenVisualizer(123);
+    closeFullscreenVisualizer();
+    check.resolve(true);
+    expect(await opening).toMatchObject({ ok: false, message: expect.stringContaining("cancelled") });
+    expect(mocks.spawn).not.toHaveBeenCalled();
+  });
   it("does not download or spawn anything when the pack is missing", async () => {
     mocks.installed.mockResolvedValue(false);
     expect(await launchFullscreenVisualizer(123)).toMatchObject({ ok: false, message: expect.stringContaining("--install-visualizer") });

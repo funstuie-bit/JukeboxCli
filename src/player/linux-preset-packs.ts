@@ -1,3 +1,4 @@
+import { replaceDirectory } from "./replace-directory";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -154,12 +155,7 @@ async function install(progress: (message: string) => void, pack: DownloadablePa
     // No changes to the selected pack or a healthy installation before success.
     const target = packDir(root, pack);
     if (await downloadedPackInstalled(pack)) return; // Another process finished first.
-    const backup = `${target}.old-${process.pid}`;
-    const exists = await fs.stat(target).catch(() => null);
-    if (exists) await fs.rename(target, backup);
-    try { await fs.rename(ready, target); }
-    catch (error) { if (exists) await fs.rename(backup, target); throw error; }
-    await fs.rm(backup, { recursive: true, force: true });
+    await replaceDirectory(ready, target);
     progress(`Installed ${counts.presets.toLocaleString()} presets and ${counts.textures} textures.`);
   } finally { await fs.rm(stage, { recursive: true, force: true }); }
 }

@@ -1,3 +1,4 @@
+import { replaceDirectory } from "./replace-directory";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -153,12 +154,7 @@ RESOURCES += src/projectM-qt/application.qrc
     await fs.writeFile(path.join(stage, "manifest.json"), JSON.stringify({ signature: system.signature, source: SOURCE_URL, sha256: SOURCE_SHA, buildRevision: BUILD_REVISION, version: system.version, patch: "Real first preset; per-mpv PulseAudio monitor; parent-lifetime cleanup; retained source/notices." }, null, 2));
     const target = path.join(root, system.signature);
     // Keep a previous working build unless the new one has passed its check.
-    const backup = `${target}.old-${process.pid}`;
-    const exists = await fs.stat(target).catch(() => null);
-    if (exists) await fs.rename(target, backup);
-    try { await fs.rename(stage, target); }
-    catch (error) { if (exists) await fs.rename(backup, target); throw error; }
-    await fs.rm(backup, { recursive: true, force: true });
+    await replaceDirectory(stage, target);
     progress("Linux fullscreen companion installed. The logo is never rendered at startup.");
   } finally { await fs.rm(stage, { recursive: true, force: true }); }
 }
