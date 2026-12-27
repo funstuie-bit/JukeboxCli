@@ -556,6 +556,9 @@ cd JukeboxCli
 
 <br>
 
+In the playlist picker, **Download all** now matches large selections in one
+pass through the account’s playlists before fetching tracks.
+
 Choose the audio format, quality, output folder, delays and retry count. You can
 use cookies from your browser or a Netscape-format `cookies.txt` file.
 

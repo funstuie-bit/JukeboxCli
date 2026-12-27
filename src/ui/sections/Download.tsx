@@ -39,6 +39,7 @@ import {
   WAITING_FOR_TOOLS,
   type QueueItem,
 } from "../../download/queue";
+import { selectedPlaylists } from "../../download/selected-playlists";
 import { sanitizeName } from "../../ytdlp/args";
 import type { SourceAdapter, SourcePlaylist } from "../../sources/types";
 import { SOURCE_LABELS, type SourceId } from "../../library/types";
@@ -1132,9 +1133,7 @@ export function Download() {
     lists: SourcePlaylist[],
     selectedIds: string[],
   ): Promise<void> {
-    const sel = selectedIds
-      .map((id) => lists.find((l) => l.id === id))
-      .filter((l): l is SourcePlaylist => Boolean(l));
+    const sel = selectedPlaylists(lists, selectedIds);
     if (sel.length === 0) {
       setStep({ name: "pick-source" });
       return;
