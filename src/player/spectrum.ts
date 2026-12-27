@@ -84,7 +84,6 @@ export class BandMeter {
   private text = "";
   private time: number | null = null;
   readonly samples: Sample[] = [];
-  count = 0;
 
   push(chunk: string) {
     this.text = (this.text + chunk).slice(-8192);
@@ -99,7 +98,6 @@ export class BandMeter {
         if (!Number.isFinite(db)) continue;
         this.samples.push({ time: this.time, db: Math.max(-120, Math.min(0, db)) });
         if (this.samples.length > 128) this.samples.shift();
-        this.count++;
       }
     }
   }
@@ -113,7 +111,7 @@ export class BandMeter {
 
 function resample(values: number[], count: number): number[] {
   if (!values.length || count < 1) return [];
-  if (values.length === 1 || count === 1) return [values[Math.floor((values.length - 1) / 2)] ?? 0];
+  if (count === 1) return [values[Math.floor((values.length - 1) / 2)] ?? 0];
   return Array.from({ length: count }, (_, i) => {
     const position = i * (values.length - 1) / (count - 1);
     const left = Math.floor(position), fraction = position - left;
@@ -192,7 +190,7 @@ function mosaicRows(levels: number[], width: number, height: number): string[] {
       const glyph = shades[Math.min(4, Math.ceil(intensity * 4))]!;
       return glyph.repeat(2);
     }).join(" ");
-    return " ".repeat(left) + body + " ".repeat(Math.max(0, width - left - renderWidth));
+    return " ".repeat(left) + body.slice(0, width) + " ".repeat(Math.max(0, width - left - renderWidth));
   });
 }
 
