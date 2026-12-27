@@ -1,3 +1,4 @@
+import { tempDir } from "./temp-dir";
 import { describe, it, expect, vi } from "vitest";
 import { render } from "ink-testing-library";
 import { promises as fs } from "node:fs";
@@ -540,7 +541,8 @@ describe("settings sub-page hook safety", () => {
   });
 
   it("enters conversion and returns to the menu with an empty fixture library", async () => {
-    const view = render(wrap(<Settings />, makeStore()));
+    const config = { ...defaultConfig, libraryDir: path.join(await tempDir(), "not-created") };
+    const view = render(wrap(<Settings />, makeStore({ config })));
     try {
       await openEntry(view.stdin, 8);
       await vi.waitFor(() => expect(view.lastFrame()).toContain("Re-encode every download"));
@@ -683,7 +685,7 @@ describe("settings move music folder", () => {
       library: fakeLib,
       queue: asQueue(new FakeQueue()),
       setConfig: (c) => {
-        savedDir = c.libraryDir;
+        savedDir = (typeof c === "function" ? c({ ...defaultConfig, libraryDir: oldRoot }) : c).libraryDir;
       },
     });
     const { stdin, lastFrame } = render(wrap(<Settings />, store));
