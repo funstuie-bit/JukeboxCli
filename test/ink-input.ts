@@ -1,4 +1,4 @@
-import { act, createElement, Fragment, type ReactNode } from "react";
+import { act, createElement, Fragment, type ReactElement } from "react";
 import { afterEach, beforeEach } from "vitest";
 import { cleanup, render } from "ink-testing-library";
 
@@ -16,7 +16,7 @@ afterEach(async () => {
 
 /** A painted frame can precede useInput's passive effect on a new menu.
  * Flush React's work, not a guessed sleep, before sending the next key. */
-export async function renderReady(node: ReactNode, columns?: number) {
+export async function renderReady(node: ReactElement, columns?: number) {
   let view!: ReturnType<typeof render>;
   await act(async () => {
     if (columns === undefined) view = render(node);
