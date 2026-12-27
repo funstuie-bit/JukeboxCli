@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { Track } from "./types";
-import { fileExists } from "./drift";
+import { entryAt } from "./file-safety";
 import { sanitizeName } from "../ytdlp/args";
 
 export type RenameResult = "renamed" | "collision" | "failed" | "noop";
@@ -12,10 +12,13 @@ export interface UpsertsTracks {
   upsertMany(tracks: Track[]): Promise<void>;
 }
 
-/** Same path modulo case, so a case-only rename isn't mistaken for a collision
- *  with itself on case-insensitive filesystems (Windows, default macOS). */
-function samePathish(a: string, b: string): boolean {
-  return a.toLowerCase() === b.toLowerCase();
+/** Allow case-only renames only when both names identify the same entry. */
+async function collision(from: string, to: string): Promise<boolean> {
+  const dest = await entryAt(to);
+  if (!dest) return false;
+  if (from.toLowerCase() !== to.toLowerCase()) return true;
+  const src = await fs.lstat(from);
+  return !src.ino || src.ino !== dest.ino || src.dev !== dest.dev;
 }
 
 /**
@@ -28,6 +31,7 @@ export async function renameTrack(
   library: UpsertsTracks,
   track: Track,
   newTitle: string,
+  signal?: AbortSignal,
 ): Promise<RenameResult> {
   const title = newTitle.trim();
   if (!title || title === track.title) return "noop";
@@ -48,15 +52,14 @@ export async function renameTrack(
 
   // Never move onto an existing file: fs.rename silently overwrites on POSIX,
   // which would destroy the other track's audio.
-  if (!samePathish(newPath, track.filePath) && (await fileExists(newPath))) {
-    return "collision";
-  }
-
   try {
+    if (await collision(track.filePath, newPath)) return "collision";
+    signal?.throwIfAborted();
     await fs.rename(track.filePath, newPath);
   } catch {
     return "failed";
   }
+  if (signal?.aborted) return "failed";
   await library.upsert({ ...track, title, filePath: newPath });
   return "renamed";
 }
@@ -83,7 +86,11 @@ export async function renamePlaylist(
   for (const dir of dirs) {
     const to = path.join(path.dirname(dir), folder);
     if (to === dir) continue;
-    if (!samePathish(to, dir) && (await fileExists(to))) return "collision";
+    try {
+      if (await collision(dir, to)) return "collision";
+    } catch {
+      return "failed";
+    }
     moves.push({ from: dir, to });
   }
 
