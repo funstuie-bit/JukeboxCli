@@ -897,8 +897,21 @@ export class DownloadQueue extends EventEmitter {
    * starts downloads while a canceled batch's stragglers can't revive the queue.
    */
   beginGather(): AbortSignal {
-    this.gatherController = new AbortController();
-    return this.gatherController.signal;
+    this.gatherController?.abort();
+    const controller = new AbortController();
+    this.gatherController = controller;
+    this.emit("update");
+    return controller.signal;
+  }
+
+  get gathering(): boolean {
+    return this.gatherController !== null && !this.gatherController.signal.aborted;
+  }
+
+  endGather(signal: AbortSignal): void {
+    if (this.gatherController?.signal !== signal) return;
+    this.gatherController = null;
+    this.emit("update");
   }
 
   /**

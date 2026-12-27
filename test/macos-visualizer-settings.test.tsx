@@ -39,6 +39,8 @@ it("requires confirmation and keeps hooks stable across the Mac installer page",
   await waitForFrame(view, "❯ Back");
   await press(view, "\u001b");
   await waitForFrame(view, "Player appearance");
+  expect(view.lastFrame()).toContain("Fullscreen effects: open projectM");
+  expect(view.lastFrame()).not.toContain("Pack installed.");
 });
 
 it("consumes the Home extras link and shows failure plus an explicit retry without auto-reinstall", async () => {

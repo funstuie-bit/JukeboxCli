@@ -5,12 +5,12 @@ import { useActionInput as useInput } from "../hooks/useActionInput";
 import { Select } from "../components/Select";
 import {
   useStore,
-  useQueueDoneCount,
   useLibrary,
   usePlaybackSelector,
 } from "../store";
 import { Header } from "../components/Header";
 import { SourceTabs, type SourceFilter } from "../components/SourceTabs";
+import { SearchRow } from "../components/SearchRow";
 import { TextField } from "../components/TextField";
 import { SongList, type SongGroup } from "../components/SongList";
 import { BrowsePreview } from "../components/BrowsePreview";
@@ -42,18 +42,12 @@ interface SetInfo {
 
 type View = { kind: "sets" } | { kind: "songs"; setKey: string };
 
-/** Pending delete: one song, or a whole set with everything in it. */
-type Confirm =
-  | { kind: "song"; id: string; label: string }
-  | { kind: "set"; key: string; label: string; count: number };
-
-// Module scope: pure row helpers, so the memoized groups and callbacks below
-// never need them as deps.
-const setLabel = (s: SetInfo): string => s.name;
+// Snapshot the displayed tracks. Later additions to the same set are never confirmed.
+type Confirm = { kind: "song" | "set"; label: string; tracks: Track[] };
 
 const toSetItem = (s: SetInfo) => ({
   value: s.key,
-  title: setLabel(s),
+  title: s.name,
   meta: `${s.tracks.length} song${s.tracks.length === 1 ? "" : "s"}`,
 });
 
@@ -74,14 +68,12 @@ export function Playlists() {
     setSection,
     setCaptureMode,
     setPlaylistsDepth,
-    queue,
     playback,
     compact,
     contentWidth,
     listRows,
   } = useStore();
-  const doneCount = useQueueDoneCount(queue);
-  const libVersion = useLibrary(library);
+  useLibrary(library);
   const playingId = usePlaybackSelector(playback, (s) => s.track?.id);
   const [transfer, setTransfer] = useState<"import" | "export" | null>(null);
   const focused = region === "content" && !transfer;
@@ -98,13 +90,7 @@ export function Playlists() {
   const [songQ, setSongQ] = useState("");
   const [songFiltering, setSongFiltering] = useState(false);
 
-  const songs = useMemo(
-    // library.all() is already newest-first; recompute on new downloads and
-    // on drift cleanup (prune/merge).
-    () => library.all(),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [library, doneCount, libVersion],
-  );
+  const songs = library.all();
 
   // Bucket tracks into sets, preserving first-appearance (newest-first) order.
   // A set is the folder its files sit in (like the Library tabs), so
@@ -173,10 +159,10 @@ export function Playlists() {
     if (filter !== "all" && !presentSources.includes(filter)) setFilter("all");
   }, [filter, presentSources]);
 
-  const visibleSets = useMemo(() => {
-    const base = searching ? filteredSets : sets;
-    return filter === "all" ? base : base.filter((s) => s.source === filter);
-  }, [sets, filteredSets, searching, filter]);
+  const visibleSets = useMemo(
+    () => filter === "all" ? filteredSets : filteredSets.filter(s => s.source === filter),
+    [filteredSets, filter],
+  );
 
   const active =
     view.kind === "songs" ? sets.find((s) => s.key === view.setKey) : undefined;
@@ -194,7 +180,7 @@ export function Playlists() {
   }, [activeKey]);
 
   useEffect(() => {
-    setPlaylistsDepth(view.kind === "songs" ? "songs" : "sets");
+    setPlaylistsDepth(view.kind);
     return () => setPlaylistsDepth("sets");
   }, [view.kind, setPlaylistsDepth]);
 
@@ -213,15 +199,9 @@ export function Playlists() {
     setCaptureMode(
       transfer && region === "content" ? "text" : confirming
         ? "esc"
-        : filteringSets || filteringSongs
+        : filteringSets || filteringSongs || renamingSet || renamingTrack
           ? "text"
-          : renamingSet
-            ? "text"
-            : renamingTrack
-              ? "text"
-              : inSongs
-                ? "esc"
-                : "none",
+          : inSongs ? "esc" : "none",
     );
     return () => setCaptureMode("none");
   }, [transfer, region, confirming, filteringSets, filteringSongs, inSongs, renamingSet, renamingTrack, setCaptureMode]);
@@ -241,15 +221,7 @@ export function Playlists() {
       if (key.escape) setView({ kind: "sets" });
       else if (input === "/") setSongFiltering(true);
     },
-    { isActive: inSongs && !confirm && !songFiltering },
-  );
-
-  // esc closes the in-set search box (back to browsing), keeping the query.
-  useInput(
-    (_input, key) => {
-      if (key.escape) setSongFiltering(false);
-    },
-    { isActive: inSongs && songFiltering },
+    { isActive: inSongs && !confirm && !songFiltering && !renamingTrack },
   );
 
   useInput(
@@ -287,13 +259,6 @@ export function Playlists() {
 
   useInput(
     (_input, key) => {
-      if (key.escape) setFiltering(false);
-    },
-    { isActive: inSets && filtering },
-  );
-
-  useInput(
-    (_input, key) => {
       if (key.escape) {
         setRenamingSetKey(null);
         setNewPlaylistName("");
@@ -326,15 +291,11 @@ export function Playlists() {
     (input, key) => {
       if (key.escape) setConfirm(null);
       else if (input === "y" && confirm) {
-        const victims =
-          confirm.kind === "set"
-            ? (sets.find((s) => s.key === confirm.key)?.tracks ?? [])
-            : [library.get(confirm.id)].filter((t): t is Track => Boolean(t));
         setConfirm(null);
-        if (victims.length === 0) return;
         void (async () => {
-          if (victims.some((t) => t.id === playingId)) await playback.stop();
-          await deleteTracks(library, victims, config.libraryDir);
+          if (confirm.tracks.some(t => t.id === playingId)) await playback.stop();
+          const victims = confirm.tracks.filter(t => library.get(t.id) === t);
+          if (victims.length) await deleteTracks(library, victims, config.libraryDir);
         })();
       }
     },
@@ -344,8 +305,8 @@ export function Playlists() {
   function confirmText(): string {
     if (!confirm) return "";
     return confirm.kind === "set"
-      ? `Delete '${cleanText(confirm.label)}'  ${ICON.dot}  ${confirm.count} song${
-          confirm.count === 1 ? "" : "s"
+      ? `Delete '${cleanText(confirm.label)}'  ${ICON.dot}  ${confirm.tracks.length} song${
+          confirm.tracks.length === 1 ? "" : "s"
         }?  y Delete  ${ICON.dot}  esc Keep`
       : `Delete '${cleanText(confirm.label)}'?  y Delete  ${ICON.dot}  esc Keep`;
   }
@@ -393,7 +354,7 @@ export function Playlists() {
   const handleSongDelete = useCallback(
     (value: string) => {
       const t = library.get(value);
-      if (t) setConfirm({ kind: "song", id: t.id, label: t.title });
+      if (t) setConfirm({ kind: "song", tracks: [t], label: t.title });
     },
     [library],
   );
@@ -434,20 +395,13 @@ export function Playlists() {
           title: `${SOURCE_LABELS[src]}  ${ICON.dot}  ${inSrc.length}`,
           items: inSrc.map(toSetItem),
         };
-      })
-      .filter((g) => g.items.length > 0);
+      });
   }, [searching, filter, presentSources, visibleSets]);
 
   const handleSetDelete = useCallback(
     (value: string) => {
       const s = sets.find((x) => x.key === value);
-      if (s)
-        setConfirm({
-          kind: "set",
-          key: s.key,
-          label: setLabel(s),
-          count: s.tracks.length,
-        });
+      if (s) setConfirm({ kind: "set", label: s.name, tracks: s.tracks });
     },
     [sets],
   );
@@ -507,7 +461,7 @@ export function Playlists() {
     const showSongSearchRow = !compact || songFiltering || sq.length > 0;
     return (
       <Box flexDirection="column">
-        <Header title={setLabel(active)} subtitle={subtitle} focused={focused} />
+        <Header title={active.name} subtitle={subtitle} focused={focused} />
         {confirm ? (
           <Box marginBottom={compact ? 0 : 1} flexShrink={0}>
             <Text color={COLOR.warn} wrap="truncate-end">
@@ -525,21 +479,9 @@ export function Playlists() {
           </Box>
         ) : showSongSearchRow ? (
           <Box marginBottom={compact ? 0 : 1} flexShrink={0}>
-            <Text dimColor>{`${ICON.pointer} `}</Text>
-            {focused && songFiltering ? (
-              <TextField
-                defaultValue={songQ}
-                placeholder="Search this playlist…"
-                onChange={setSongQ}
-                onSubmit={() => setSongFiltering(false)}
-              />
-            ) : (
-              <Box flexGrow={1} minWidth={0}>
-                <Text dimColor wrap="truncate-end">
-                    {songQ || "Press / to search… · I Import · E Export this playlist"}
-                </Text>
-              </Box>
-            )}
+            <SearchRow editing={filteringSongs} query={songQ} placeholder="Search this playlist…"
+              hint="Press / to search… · I Import · E Export this playlist"
+              onChange={setSongQ} onClose={() => setSongFiltering(false)} />
           </Box>
         ) : null}
         {sq && sn === 0 ? (
@@ -606,23 +548,9 @@ export function Playlists() {
               />
             </>
           ) : (
-            <>
-              <Text dimColor>{`${ICON.pointer} `}</Text>
-              {focused && filtering ? (
-                <TextField
-                  defaultValue={q}
-                  placeholder="Search playlists…"
-                  onChange={setQ}
-                  onSubmit={() => setFiltering(false)}
-                />
-              ) : (
-                <Box flexGrow={1} minWidth={0}>
-                  <Text dimColor wrap="truncate-end">
-                    {q || "Press / to search… · I Import · E Export queue"}
-                  </Text>
-                </Box>
-              )}
-            </>
+            <SearchRow editing={filteringSets} query={q} placeholder="Search playlists…"
+              hint="Press / to search… · I Import · E Export queue"
+              onChange={setQ} onClose={() => setFiltering(false)} />
           )}
         </Box>
       ) : null}

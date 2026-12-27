@@ -1,11 +1,12 @@
 import { isLiveDownloadError } from "../../ytdlp/live";
 import { useEffect, useMemo, useState } from "react";
-import { Box, Text } from "ink";
+import { Box, Text, usePaste } from "ink";
 import { useActionInput as useInput } from "../hooks/useActionInput";
 import { Spinner, StatusMessage } from "@inkjs/ui";
 import { Select } from "../components/Select";
-import { useStore, useQueueItems, type CaptureMode } from "../store";
+import { useStore, useLibrary, useQueueItems, type CaptureMode } from "../store";
 import { wrapStep } from "../move";
+import { SearchRow } from "../components/SearchRow";
 import { TextField } from "../components/TextField";
 import { Header } from "../components/Header";
 import { GradientBar } from "../components/GradientBar";
@@ -34,7 +35,6 @@ import { fuzzyFilter } from "../../util/fuzzy";
 import {
   RATE_LIMITED,
   SOURCE_BLOCKING,
-  TOO_MANY_FAILURES,
   TRACKS_MISSING,
   WAITING_FOR_TOOLS,
   type QueueItem,
@@ -45,9 +45,8 @@ import type { SourceAdapter, SourcePlaylist } from "../../sources/types";
 import { SOURCE_LABELS, type SourceId } from "../../library/types";
 
 type Step =
-  /** The landing view: pick a source to browse. */
   | { name: "pick-source" }
-  | { name: "need-handle"; source: SourceId }
+  | { name: "need-handle"; source: HandleSource }
   | { name: "loading"; message: string; source?: SourceId }
   | { name: "pick-lists"; adapter: SourceAdapter; lists: SourcePlaylist[] }
   | {
@@ -61,7 +60,7 @@ type Step =
   | { name: "error"; message: string; source?: SourceId };
 
 const SOURCES: {
-  id: SourceId;
+  id: HandleSource;
   name: string;
   desc: string;
 }[] = [
@@ -69,6 +68,11 @@ const SOURCES: {
   { id: "soundcloud", name: "SoundCloud", desc: "Your likes & playlists" },
   { id: "spotify", name: "Spotify", desc: "Your public playlists" },
 ];
+const MENU_NAME_WIDTH = Math.max(...SOURCES.map(s => s.name.length));
+
+function hasHandle(source?: SourceId): source is HandleSource {
+  return SOURCES.some(item => item.id === source);
+}
 
 /** Sources whose handle prompt exists (not link-pasted or local files). */
 type HandleSource = Exclude<SourceId, "link" | "local">;
@@ -119,7 +123,6 @@ function PageIntro({
   );
 }
 
-/** Key hints pinned under the main content — same spacing everywhere. */
 function FooterHint({ children }: { children: string }) {
   const COLOR = usePalette();
   return (
@@ -131,19 +134,16 @@ function FooterHint({ children }: { children: string }) {
   );
 }
 
-/** Pointer row with an aligned label column and inline description. */
 function MenuRow({
   label,
   desc,
   here,
   focused,
-  nameWidth,
 }: {
   label: string;
   desc: string;
   here: boolean;
   focused: boolean;
-  nameWidth: number;
 }) {
   const COLOR = usePalette();
   const active = here && focused;
@@ -155,15 +155,11 @@ function MenuRow({
         dimColor={!active}
         bold={active}
       >
-        {label.padEnd(nameWidth)}
+        {label.padEnd(MENU_NAME_WIDTH)}
       </Text>
       <Text dimColor>{`   ${desc}`}</Text>
     </Box>
   );
-}
-
-function menuNameWidth(): number {
-  return Math.max(...SOURCES.map((s) => s.name.length));
 }
 
 // ── Queue item rendering ────────────────────────────────────────────────
@@ -200,7 +196,7 @@ function shortError(e?: string): string {
     m.includes("404")
   )
     return "track unavailable";
-  if (m.includes("sign in") || m.includes("login") || m.includes("age"))
+  if (m.includes("sign in") || m.includes("login") || /\bage\b/.test(m))
     return "needs sign-in";
   if (m.includes("403") || m.includes("forbidden")) return "blocked, retry later";
   if (
@@ -326,6 +322,7 @@ function QueueView() {
   const { queue, region, listRows } = useStore();
   const items = useQueueItems(queue);
   const s = queue.stats();
+  const settled = !queue.gathering && s.downloading + s.pending + s.paused === 0;
   const focused = region === "content";
   const [offset, setOffset] = useState(0);
 
@@ -371,11 +368,11 @@ function QueueView() {
       } else if (input === "]") {
         if (s.paused > 0) queue.resumeAll();
       } else if (input === "c") {
-        if (s.downloading + s.pending + s.paused > 0) queue.cancelAll();
+        if (!settled) queue.cancelAll();
       } else if (key.return) {
         // A settled batch's summary is dismissed with ↵: clearing it empties
         // the queue, which lands back on the add-music view.
-        if (s.downloading + s.pending + s.paused === 0) queue.clearFinished();
+        if (settled) queue.clearFinished();
       } else if (input === "f") {
         if (s.failed > 0) queue.retryFailed();
       } else if (key.upArrow) {
@@ -396,19 +393,21 @@ function QueueView() {
   );
 
   if (s.total === 0) {
-    return null;
+    return queue.gathering ? <Spinner label="Gathering your songs…  c Cancel" /> : null;
   }
 
   const active = s.downloading > 0 || s.pending > 0;
-  const title = active
-    ? "Downloading"
-    : s.paused
-      ? "Paused"
-      : s.failed
-        ? "Done, some failed"
-        : s.canceled > 0 && s.done + s.skipped === 0
-          ? "Canceled"
-          : "All done";
+  const title = queue.gathering && !active
+    ? "Gathering playlists"
+    : active
+      ? "Downloading"
+      : s.paused
+        ? "Paused"
+        : s.failed
+          ? "Done, some failed"
+          : s.canceled > 0 && s.done + s.skipped === 0
+            ? "Canceled"
+            : "All done";
   const saved = s.done + s.skipped;
   const batchBreakdown =
     s.inputTotal > s.total || s.alreadySaved > 0
@@ -422,7 +421,7 @@ function QueueView() {
   if (s.downloading + s.pending > 0) cmds.push({ key: "[", label: "Pause" });
   if (s.paused > 0) cmds.push({ key: "]", label: "Resume" });
   if (s.failed > 0) cmds.push({ key: "f", label: "Retry" });
-  if (s.downloading + s.pending + s.paused > 0)
+  if (!settled)
     cmds.push({ key: "c", label: "Cancel" });
   else cmds.push({ key: "↵", label: "Done" });
 
@@ -526,18 +525,6 @@ function QueueView() {
   );
 }
 
-// ── Grouped playlist picker ─────────────────────────────────────────────
-
-/**
- * Point-and-shoot picker for the "what should we grab?" step: ↵ downloads
- * whatever the cursor is on (the "everything new" row at the top grabs it
- * all, a playlist row grabs just that one). Space optionally hand-picks a few
- * first (then ↵ downloads the picked set). One flat list — no group headers —
- * rendered ourselves for two-tone rows and a scroll window for long lists.
- *
- * Shows track counts and "N saved" badges using library data so users can
- * see at a glance which sets are already fully downloaded.
- */
 function isDirectLink(item: SourcePlaylist): boolean {
   return item.id === "single";
 }
@@ -601,6 +588,7 @@ function SingleListConfirm({
 // Exported for tests: the height invariant (never taller than the rows the
 // body has left) is what keeps Ink's redraw from corrupting on squashed
 // terminals, so it's pinned by test/ui.test.tsx.
+// Space picks playlists, and saved badges reflect the current library.
 export function PlaylistPicker({
   lists,
   sourceId,
@@ -634,6 +622,7 @@ export function PlaylistPicker({
   // "local"), and both sides go through sanitizeName: stored playlist names
   // mix raw feed titles with folder-derived (sanitized) ones, so a title with
   // special characters would otherwise never match its own folder.
+  const version = useLibrary(library);
   const ownedByPlaylist = useMemo(() => {
     const counts = new Map<string, number>();
     for (const t of library.all()) {
@@ -643,7 +632,7 @@ export function PlaylistPicker({
       counts.set(name, (counts.get(name) ?? 0) + 1);
     }
     return counts;
-  }, [library, sourceId, owner]);
+  }, [library, version, sourceId, owner]);
 
   // One flat list, no category headers: the order the source gave us already
   // reads naturally (likes first, then sets), and a header per bucket costs
@@ -652,16 +641,15 @@ export function PlaylistPicker({
   const searching = q.trim().length > 0;
   const ordered: SourcePlaylist[] = searching
     ? fuzzyFilter(q, lists, (item) => [item.title])
-    : [...lists];
+    : lists;
 
-  // Cursor space: row 0 is the "everything new" action, then every list.
+  // Row zero is the download action.
   const selectableCount = ordered.length + 1;
 
   useEffect(() => {
     if (cursor >= selectableCount) setCursor(Math.max(0, selectableCount - 1));
   }, [cursor, selectableCount]);
 
-  // Display rows: the action row, every list, then the hidden-saved summary.
   // Item idx is its cursor position (1-based, since the action row owns 0).
   type Row = { kind: "action" } | { kind: "item"; item: SourcePlaylist; idx: number };
   const rows: Row[] = [{ kind: "action" }];
@@ -690,12 +678,16 @@ export function PlaylistPicker({
       else if (key.end) setCursor(selectableCount - 1);
       else if (input === " ") {
         if (cursor === 0) {
-          // Space on the action row flips between all picked and none.
-          setSelected((s) =>
-            s.size === ordered.length
-              ? new Set()
-              : new Set(ordered.map((l) => l.id)),
-          );
+          // Toggle visible rows together without losing picks hidden by a search.
+          setSelected((s) => {
+            const next = new Set(s);
+            const allPicked = ordered.every(item => s.has(item.id));
+            for (const item of ordered) {
+              if (allPicked) next.delete(item.id);
+              else next.add(item.id);
+            }
+            return next;
+          });
           return;
         }
         const id = ordered[cursor - 1]?.id;
@@ -707,8 +699,8 @@ export function PlaylistPicker({
             return n;
           });
       } else if (key.return) {
-        if (cursor === 0) onSubmit(ordered.map((l) => l.id));
-        else if (selected.size > 0) onSubmit([...selected]);
+        if (selected.size > 0) onSubmit([...selected]);
+        else if (cursor === 0 && ordered.length) onSubmit(ordered.map(l => l.id));
         else {
           const id = ordered[cursor - 1]?.id;
           if (id) onSubmit([id]);
@@ -718,13 +710,6 @@ export function PlaylistPicker({
     { isActive: focused && !filtering },
   );
 
-  useInput(
-    (_input, key) => {
-      if (key.escape) setFiltering(false);
-    },
-    { isActive: focused && filtering },
-  );
-
   // Scroll window so long lists stay on screen, keeping the cursor centered.
   // Rows render exactly one line each (no margins), so the window height is
   // the rendered height (computed above the key handler so page jumps share
@@ -732,10 +717,7 @@ export function PlaylistPicker({
   // listRows already covers the standard 2-row header; our chrome beyond that
   // is the status line (shed first when squashed), the filter line and its
   // margin, and whatever the parent reserved.
-  const cursorRow =
-    cursor === 0
-      ? 0
-      : rows.findIndex((r) => r.kind === "item" && r.idx === cursor);
+  const cursorRow = cursor < rows.length ? cursor : -1;
   const start = Math.min(
     Math.max(0, cursorRow - Math.floor(height / 2)),
     Math.max(0, rows.length - height),
@@ -765,21 +747,8 @@ export function PlaylistPicker({
         </Text>
       ) : null}
       <Box marginBottom={1}>
-        <Text dimColor>{`${ICON.pointer} `}</Text>
-        {focused && filtering ? (
-          <TextField
-            defaultValue={q}
-            placeholder="Search playlists…"
-            onChange={setQ}
-            onSubmit={() => setFiltering(false)}
-          />
-        ) : (
-          <Box flexGrow={1} minWidth={0}>
-            <Text dimColor wrap="truncate-end">
-              {q || "Press / to search…"}
-            </Text>
-          </Box>
-        )}
+        <SearchRow editing={focused && filtering} query={q} placeholder="Search playlists…"
+          hint="Press / to search…" onChange={setQ} onClose={() => setFiltering(false)} />
       </Box>
       {visible.map((r, i) => {
         if (r.kind === "action") {
@@ -795,11 +764,11 @@ export function PlaylistPicker({
                   color={hereAction ? COLOR.accent : undefined}
                   bold={hereAction}
                 >
-                  ↓ Download all
+                  {selected.size ? "↓ Download picked" : "↓ Download all"}
                 </Text>
               </Box>
               <Box flexShrink={0} marginLeft={2}>
-                <Text dimColor>{everythingDetail}</Text>
+                <Text dimColor>{selected.size ? `${selected.size} picked` : everythingDetail}</Text>
               </Box>
             </Box>
           );
@@ -856,34 +825,32 @@ export function PlaylistPicker({
 
 // ── Landing hub ─────────────────────────────────────────────────────────
 
-/**
- * Download landing: pick a source to browse your playlists.
- */
 function DownloadHub({
   onPickSource,
   onPaste,
 }: {
-  onPickSource: (id: SourceId) => void;
+  onPickSource: (id: HandleSource) => void;
   onPaste: (raw: string) => void;
 }) {
-  const { region } = useStore();
-  const focused = region === "content";
+  const { region, captureMode } = useStore();
+  const focused = region === "content" && captureMode !== "menu";
   const [cursor, setCursor] = useState(0);
   const count = SOURCES.length;
-  const nameWidth = menuNameWidth();
+
+  function acceptPaste(input: string): boolean {
+    const text = input
+      .replace(/\x1b?\[<\d+;\d+;\d+[Mm]/g, "")
+      .replace(/[\r\n]+/g, " ")
+      .trim();
+    if (text.length <= 1) return false;
+    onPaste(text);
+    return true;
+  }
+  usePaste(acceptPaste, { isActive: focused });
 
   useInput(
     (input, key) => {
-      if (!key.ctrl && !key.meta) {
-        const text = input
-          .replace(/\x1b?\[<\d+;\d+;\d+[Mm]/g, "")
-          .replace(/[\r\n]+/g, " ")
-          .trim();
-        if (text.length > 1) {
-          onPaste(text);
-          return;
-        }
-      }
+      if (acceptPaste(input)) return;
       if (key.upArrow) setCursor((c) => wrapStep(c, -1, count));
       else if (key.downArrow) setCursor((c) => wrapStep(c, 1, count));
       else if (key.return) {
@@ -902,14 +869,11 @@ function DownloadHub({
           desc={s.desc}
           here={cursor === i}
           focused={focused}
-          nameWidth={nameWidth}
         />
       ))}
     </Box>
   );
 }
-
-// ── Source picker (removed — browse sources via DownloadHub) ────────────
 
 // ── Main Download component ─────────────────────────────────────────────
 
@@ -932,7 +896,7 @@ export function Download() {
   // Any queue at all (even a finished one) is worth landing on: a completed
   // batch shows its "all done" summary until the user clears it or moves on,
   // instead of bouncing back to the source picker mid-glance.
-  const hasItems = total > 0;
+  const hasItems = total > 0 || queue.gathering;
   const [step, setStep] = useState<Step>(() =>
     hasItems ? { name: "queue" } : { name: "pick-source" },
   );
@@ -948,15 +912,20 @@ export function Download() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingAdd, setPendingAdd]);
 
-  // Only an emptied-out queue (x clear, wipe-all) leaves nothing to show, so
-  // fall back to the source picker then.
   useEffect(() => {
-    if (step.name === "queue" && total === 0) {
+    if (step.name === "queue" && !hasItems) {
       setStep({ name: "pick-source" });
     } else if (step.name === "adding" && total > 0) {
       setStep({ name: "queue" });
     }
-  }, [step.name, total]);
+  }, [step.name, total, hasItems]);
+
+  useInput(input => {
+    if (input === "c") {
+      queue.cancelAll();
+      setStep(queue.stats().total > 0 ? { name: "queue" } : { name: "pick-source" });
+    }
+  }, { isActive: focused && step.name === "adding" });
 
   // The handle prompt is a text field (owns the whole keyboard); the
   // playlist picker only claims space + esc, so the player keys stay live on it.
@@ -979,10 +948,10 @@ export function Download() {
       if (key.escape) {
         if (hasItems) setStep({ name: "queue" });
         else setStep({ name: "pick-source" });
-      } else if (input === "e" && step.name === "pick-lists")
+      } else if (input === "e" && step.name === "pick-lists" && hasHandle(step.adapter.id))
         setStep({ name: "need-handle", source: step.adapter.id });
     },
-    { isActive: capture !== "none" },
+    { isActive: capture !== "none" && !filtering },
   );
 
   function adapterFor(source: SourceId, value: string): SourceAdapter {
@@ -1024,10 +993,12 @@ export function Download() {
     clearPartials();
     try {
       const tracks = await tracksFromUrl(source, url);
-      if (tracks.length === 0) {
+      if (tracks.length !== 1) {
         setStep({
           name: "error",
-          message: "Couldn't read that link.",
+          message: tracks.length === 0
+            ? "Couldn't read that link."
+            : "That link contains multiple songs. Paste one song’s link.",
           source,
         });
         return;
@@ -1073,14 +1044,6 @@ export function Download() {
       await enqueuePaste(paste.source, paste.url);
       return;
     }
-    if (d?.ok && d.kind === "track") {
-      await enqueuePaste(d.source, d.value);
-      return;
-    }
-    if (d && !d.ok) {
-      setStep({ name: "error", message: d.reason, source: d.source });
-      return;
-    }
     if (!paste.ok && isLinkInput(s)) {
       setStep({
         name: "error",
@@ -1096,8 +1059,7 @@ export function Download() {
     });
   }
 
-  function onPickSource(value: string): void {
-    const source = value as SourceId;
+  function onPickSource(source: HandleSource): void {
     const saved = savedValue(source);
     if (!saved) {
       setStep({ name: "need-handle", source });
@@ -1186,9 +1148,13 @@ export function Download() {
         );
       }
     };
-    await Promise.all(
-      Array.from({ length: Math.min(5, sel.length) }, () => worker()),
-    );
+    try {
+      await Promise.all(
+        Array.from({ length: Math.min(5, sel.length) }, () => worker()),
+      );
+    } finally {
+      queue.endGather(signal);
+    }
 
     if (signal.aborted) return; // canceled: leave the queue view's state alone
     if (queue.stats().total === 0) {
@@ -1200,24 +1166,6 @@ export function Download() {
           : { name: "info", message: "Nothing new to download." },
       );
     }
-  }
-
-  /** Options that turn a dead-end (empty/error) into something actionable. */
-  function retryOptions(source?: SourceId) {
-    const opts: { label: string; value: string }[] = [];
-    if (source)
-      opts.push({
-        label: "Try a different handle",
-        value: "handle",
-      });
-    opts.push({ label: "Pick another source", value: "source" });
-    return opts;
-  }
-
-  function onRetry(value: string, source?: SourceId): void {
-    if (value === "handle" && source)
-      setStep({ name: "need-handle", source });
-    else setStep({ name: "pick-source" });
   }
 
   // ── Queue step ──────────────────────────────────────────────────────
@@ -1233,11 +1181,10 @@ export function Download() {
   }
 
   if (step.name === "adding") {
-    const pct =
-      step.gather.total > 0 ? (step.gather.done / step.gather.total) * 100 : 0;
+    const pct = (step.gather.done / step.gather.total) * 100;
     return (
       <Box flexDirection="column">
-        <Spinner label="Gathering your songs…" />
+        <Spinner label="Gathering your songs…  c Cancel" />
         {step.gather.total > 1 ? (
           <Box marginTop={1}>
             <GradientBar pct={pct} width={24} />
@@ -1248,11 +1195,8 @@ export function Download() {
     );
   }
 
-
   if (step.name === "need-handle") {
-    // Generic links have no handle, so "link" never reaches this step; the
-    // narrowing is structural only.
-    const p = PROMPTS[step.source as HandleSource];
+    const p = PROMPTS[step.source];
     return (
       <Box flexDirection="column">
         <PageIntro title={p.title} hint={p.hint} focused={focused} />
@@ -1274,20 +1218,12 @@ export function Download() {
     // The hint legend is the first thing to go on a squashed terminal, so
     // the sets themselves keep their rows (`?` still has every key).
     const showHints = listRows >= 9 && !singleOnly;
-    const only = step.lists[0];
-    const introHint = only
-      ? isDirectLink(only)
-        ? ""
-        : only.count !== undefined
-          ? `${only.count} ${only.count === 1 ? "song" : "songs"}`
-          : ""
-      : "";
     return (
       <Box flexDirection="column">
         {singleOnly ? (
           <PageIntro
             title="Ready to download"
-            hint={introHint}
+            hint=""
             focused={focused}
           />
         ) : (
@@ -1324,47 +1260,25 @@ export function Download() {
     );
   }
 
-  if (step.name === "empty") {
+  if (step.name === "empty" || step.name === "error" || step.name === "info") {
+    const source = step.name === "info" ? undefined : step.source;
+    const message = step.name === "empty"
+      ? `Couldn't find anything public for ${step.label}. Check the handle.`
+      : step.message;
+    const options = [{ label: "Pick another source", value: "source" }];
+    if (hasHandle(source)) options.unshift({ label: "Try a different handle", value: "handle" });
     return (
       <Box flexDirection="column">
-        <StatusMessage variant="warning">
-          Couldn&apos;t find anything public for {step.label}. Check the handle.
+        <StatusMessage variant={step.name === "info" ? "success" : "warning"}>
+          {message}
         </StatusMessage>
         <Box marginTop={1}>
           <Select
             isDisabled={!focused}
-            options={retryOptions(step.source)}
-            onChange={(v) => onRetry(v, step.source)}
-          />
-        </Box>
-      </Box>
-    );
-  }
-
-  if (step.name === "info") {
-    return (
-      <Box flexDirection="column">
-        <StatusMessage variant="success">{step.message}</StatusMessage>
-        <Box marginTop={1}>
-          <Select
-            isDisabled={!focused}
-            options={retryOptions()}
-            onChange={(v) => onRetry(v)}
-          />
-        </Box>
-      </Box>
-    );
-  }
-
-  if (step.name === "error") {
-    return (
-      <Box flexDirection="column">
-        <StatusMessage variant="warning">{step.message}</StatusMessage>
-        <Box marginTop={1}>
-          <Select
-            isDisabled={!focused}
-            options={retryOptions(step.source)}
-            onChange={(v) => onRetry(v, step.source)}
+            options={options}
+            onChange={(value) => setStep(value === "handle" && hasHandle(source)
+              ? { name: "need-handle", source }
+              : { name: "pick-source" })}
           />
         </Box>
       </Box>
