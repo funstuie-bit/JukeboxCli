@@ -9,8 +9,6 @@ export interface SourcePlaylist {
   kind?: "liked" | "playlist" | "album";
   /** Track count, if known up front. */
   count?: number;
-  /** Category this belongs to in the picker, e.g. "Liked Songs" / "Liked Sets". */
-  group?: string;
 }
 
 export interface SourceTrack {

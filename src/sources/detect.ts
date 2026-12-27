@@ -3,7 +3,6 @@
 // says where it's from.
 
 import { normalizeHandle, ownerFromHandle } from "./handle";
-import { normalizeSpotifyHandle } from "./spotify/handle";
 import { parseSpotifyInput } from "./spotify/public";
 import { sanitizeName } from "../ytdlp/args";
 import type { SourceId } from "../library/types";
@@ -74,31 +73,9 @@ const YOUTUBE_PROFILE_HINT =
 const YOUTUBE_TRACK_HINT =
   "Paste a video link like youtube.com/watch?v=… or youtu.be/…";
 
-function withProtocol(raw: string): string {
+export function withProtocol(raw: string): string {
   const s = raw.trim();
   return /^https?:\/\//i.test(s) ? s : `https://${s}`;
-}
-
-/**
- * Reduce a YouTube watch URL to just its video: a pasted link often carries a
- * `&list=RD…&start_radio=1` mix, and yt-dlp would otherwise try to enumerate
- * that endless auto-playlist and hang. Keeps the original host/path (so
- * youtube.com vs www. vs music. is preserved), dropping every param but `v`.
- */
-function youtubeWatchUrl(raw: string): string {
-  const withProto = withProtocol(raw);
-  try {
-    const u = new URL(withProto);
-    const id = u.searchParams.get("v");
-    if (id) return `${u.origin}${u.pathname}?v=${id}`;
-  } catch {
-    // not parseable: fall back to the raw link
-  }
-  return withProto;
-}
-
-function pathSegments(path: string): string[] {
-  return path.replace(/^\//, "").split(/[/?#]/).filter(Boolean);
 }
 
 /**
@@ -110,52 +87,22 @@ export function detectInput(raw: string): DetectResult {
   const s = raw.trim();
   if (!s) return null;
 
-  // Spotify URIs (spotify:playlist:...) have no host.
-  if (/^spotify:/i.test(s)) {
+  const spotifyUri = /^spotify:/i.test(s);
+  const host = spotifyUri ? null : hostOf(s);
+  if (spotifyUri || host === "open.spotify.com" || host === "spotify.com") {
     const ref = parseSpotifyInput(s);
-    if (ref.type === "track") {
-      return { ok: true, source: "spotify", kind: "track", value: s };
+    const value = spotifyUri ? s : withProtocol(s);
+    switch (ref.type) {
+      case "track":
+        return { ok: true, source: "spotify", kind: "track", value };
+      case "playlist":
+      case "album":
+        return { ok: true, source: "spotify", kind: "collection", value };
+      case "user":
+        return { ok: true, source: "spotify", kind: "profile", value: ref.id };
+      default:
+        return { ok: false, source: "spotify", reason: "That doesn't look like a Spotify link." };
     }
-    if (ref.type === "playlist" || ref.type === "album") {
-      return { ok: true, source: "spotify", kind: "collection", value: s };
-    }
-    if (ref.type === "user") {
-      return {
-        ok: true,
-        source: "spotify",
-        kind: "profile",
-        value: normalizeSpotifyHandle(s),
-      };
-    }
-    return { ok: false, source: "spotify", reason: "That doesn't look like a Spotify link." };
-  }
-
-  const m = s.match(/^(?:https?:\/\/)?([^/\s?#]+)([/?#]\S*)?$/);
-  if (!m) return null;
-  const host = m[1]!.toLowerCase().replace(/^(?:www|m)\./, "");
-  // No dot means it can't be a hostname: "lumen" or "@lumen" is a bare handle.
-  if (!host.includes(".")) return null;
-  const path = m[2] ?? "";
-  const segments = pathSegments(path);
-  const firstSegment = segments[0] ?? "";
-
-  if (host === "open.spotify.com" || host === "spotify.com") {
-    const ref = parseSpotifyInput(s);
-    if (ref.type === "track") {
-      return { ok: true, source: "spotify", kind: "track", value: withProtocol(s) };
-    }
-    if (ref.type === "playlist" || ref.type === "album") {
-      return { ok: true, source: "spotify", kind: "collection", value: withProtocol(s) };
-    }
-    if (ref.type === "user") {
-      return {
-        ok: true,
-        source: "spotify",
-        kind: "profile",
-        value: normalizeSpotifyHandle(s),
-      };
-    }
-    return { ok: false, source: "spotify", reason: "That doesn't look like a Spotify link." };
   }
 
   if (host === "on.soundcloud.com") {
@@ -166,6 +113,16 @@ export function detectInput(raw: string): DetectResult {
         "Short links don't say whose profile that is. Paste the full song or profile link.",
     };
   }
+
+  if (
+    host !== "soundcloud.com" && host !== "youtu.be" &&
+    host !== "youtube.com" && host !== "music.youtube.com"
+  ) return null;
+
+  const value = withProtocol(s);
+  const url = new URL(value);
+  const segments = url.pathname.split("/").filter(Boolean);
+  const firstSegment = segments[0] ?? "";
 
   if (host === "soundcloud.com") {
     if (!firstSegment || SOUNDCLOUD_RESERVED.has(firstSegment.toLowerCase())) {
@@ -184,50 +141,36 @@ export function detectInput(raw: string): DetectResult {
         ok: true,
         source: "soundcloud",
         kind: "track",
-        value: withProtocol(s),
+        value,
       };
     }
-    return { ok: true, source: "soundcloud", kind: "profile", value: normalizeHandle(s) };
+    return { ok: true, source: "soundcloud", kind: "profile", value: normalizeHandle(firstSegment) };
   }
 
-  if (host === "youtu.be") {
-    const id = firstSegment;
-    if (!id) {
+  const shortLink = host === "youtu.be";
+  if (shortLink || firstSegment === "watch" || (!firstSegment && url.searchParams.has("v"))) {
+    const id = shortLink ? firstSegment : url.searchParams.get("v");
+    if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) {
       return { ok: false, source: "youtube", reason: YOUTUBE_TRACK_HINT };
     }
-    return {
-      ok: true,
-      source: "youtube",
-      kind: "track",
-      value: `https://www.youtube.com/watch?v=${id}`,
-    };
+    // Drop attached mixes and radio lists so yt-dlp reads only this video.
+    const watch = shortLink ? "https://www.youtube.com/watch" : url.origin + url.pathname;
+    return { ok: true, source: "youtube", kind: "track", value: `${watch}?v=${id}` };
   }
-
-  if (host === "youtube.com" || host === "music.youtube.com") {
-    if (firstSegment === "watch" || path.includes("v=")) {
-      return { ok: true, source: "youtube", kind: "track", value: youtubeWatchUrl(s) };
-    }
-    if (firstSegment === "shorts" && segments[1]) {
-      return { ok: true, source: "youtube", kind: "track", value: withProtocol(s) };
-    }
-    if (firstSegment.startsWith("@")) {
-      return { ok: true, source: "youtube", kind: "profile", value: normalizeHandle(s) };
-    }
-    if (!firstSegment || YOUTUBE_NOT_A_HANDLE.has(firstSegment.toLowerCase())) {
-      if (firstSegment === "playlist" && path.includes("list=")) {
-        return {
-          ok: true,
-          source: "youtube",
-          kind: "collection",
-          value: withProtocol(s),
-        };
-      }
-      return { ok: false, source: "youtube", reason: YOUTUBE_PROFILE_HINT };
-    }
-    return { ok: true, source: "youtube", kind: "profile", value: normalizeHandle(s) };
+  if (firstSegment === "shorts" && segments[1]) {
+    return { ok: true, source: "youtube", kind: "track", value };
   }
+  if (firstSegment === "playlist" && url.searchParams.get("list")?.trim()) {
+    return { ok: true, source: "youtube", kind: "collection", value };
+  }
+  if (!firstSegment || YOUTUBE_NOT_A_HANDLE.has(firstSegment.toLowerCase())) {
+    return { ok: false, source: "youtube", reason: YOUTUBE_PROFILE_HINT };
+  }
+  return { ok: true, source: "youtube", kind: "profile", value: normalizeHandle(firstSegment) };
+}
 
-  return null;
+export function isSoundcloudSetUrl(raw: string): boolean {
+  return /\/sets\/[^/?#]+/.test(raw.split(/[?#]/, 1)[0]!);
 }
 
 /**
@@ -240,7 +183,7 @@ export function effectiveKind(
   d: Extract<DetectResult, { ok: true }>,
 ): DetectKind {
   if (d.kind !== "profile") return d.kind;
-  if (d.source === "soundcloud" && /\/sets\/[^/?#]+/.test(raw)) {
+  if (d.source === "soundcloud" && isSoundcloudSetUrl(raw)) {
     return "collection";
   }
   return d.kind;
@@ -251,14 +194,9 @@ export type PasteLinkResult =
   | { ok: true; action: "download"; source: SourceId; url: string }
   | { ok: false; reason: string; source?: SourceId };
 
-function normalizeUrl(raw: string): string {
-  const s = raw.trim();
-  return /^https?:\/\//i.test(s) ? s : `https://${s}`;
-}
-
 /** Lowercased hostname with www./m. stripped, or null for non-URL input. */
 function hostOf(raw: string): string | null {
-  const m = raw.trim().match(/^(?:https?:\/\/)?([^/\s?#]+)([/?#]\S*)?$/);
+  const m = raw.trim().match(/^(?:https?:\/\/)?([^/\s?#]+)(?:[/?#]\S*)?$/i);
   if (!m) return null;
   return m[1]!.toLowerCase().replace(/^(?:www|m)\./, "");
 }
@@ -297,7 +235,7 @@ export function detectPasteLink(raw: string): PasteLinkResult {
   if (!s) return { ok: false, reason: "Paste a link first." };
   if (!isLinkInput(s)) return { ok: false, reason: NOT_A_LINK };
 
-  const url = normalizeUrl(s);
+  const url = withProtocol(s);
   const d = detectInput(s);
 
   if (d?.ok && d.kind === "track") {

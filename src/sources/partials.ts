@@ -1,8 +1,7 @@
 // A tiny process-level registry of playlists that came back cut short: cases
 // where we know the source's true total but couldn't fetch every track. The
 // add/gather flow clears it when a new batch begins; the queue view reads it to
-// show one calm "got N of M" line. Kept out of the queue and store so the fix
-// stays small and contained.
+// show one calm "got N of M" line.
 
 import type { SourceId } from "../library/types";
 
