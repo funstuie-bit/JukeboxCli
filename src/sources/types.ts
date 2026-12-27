@@ -25,7 +25,7 @@ export interface SourceTrack {
   /**
    * Normalized lowercase handle whose collection this track came from, so
    * likes/sets from different handles never merge (folders, dedupe, library
-   * grouping). Unset for Spotify, where playlists are pasted by link.
+   * grouping). Unset for Spotify, where profiles and links share one layout.
    */
   owner?: string;
 }
