@@ -1,3 +1,4 @@
+import { boundedText } from "../util/response";
 import { promises as fs, constants } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -135,18 +136,6 @@ function decoded(c: Cached, source: Lyrics["source"]): Lyrics {
   return { lines: timed.lines, plain: c.plainLyrics ? parseLrc(c.plainLyrics).plain : timed.plain, instrumental: c.instrumental, source,
     match: c.match ? lyricText(c.match) : undefined, plainOnly: c.plainOnly };
 }
-async function responseText(response: Response, limit = 256 * 1024): Promise<string> {
-  if (Number(response.headers.get("content-length")) > limit) { await response.body?.cancel(); throw Error("Lyrics response is too large."); }
-  const reader = response.body?.getReader(); if (!reader) return "";
-  const chunks: Uint8Array[] = []; let size = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read(); if (done) break;
-      size += value.length; if (size > limit) throw Error("Lyrics response is too large."); chunks.push(value);
-    }
-    return Buffer.concat(chunks).toString("utf8");
-  } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
-}
 
 /** One sequential provider client per app; cache is bounded and private, never beside music. */
 export function createLyricsService({ fetcher = fetch, cacheFile = path.join(paths.cache, "lyrics-v1.json"), now = Date.now, spacing = 300 }:
@@ -177,7 +166,7 @@ export function createLyricsService({ fetcher = fetch, cacheFile = path.join(pat
         if (response.status === 404) return null;
         throw Error("Lyrics provider unavailable. Local/cached lyrics still work.");
       }
-      const data: unknown = JSON.parse(await responseText(response, search ? 2 * 1024 * 1024 : 256 * 1024));
+      const data: unknown = JSON.parse(await boundedText(response, search ? 2 * 1024 * 1024 : 256 * 1024, "Lyrics response is too large."));
       signal.throwIfAborted(); return data;
     } finally { nextRequest = now() + spacing; }
   };
