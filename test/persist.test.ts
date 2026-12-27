@@ -51,14 +51,12 @@ describe("restorableItems", () => {
     const library = { has: () => false } as unknown as Library;
     const stub = qitem("900000001", "pending");
     stub.source = "soundcloud";
-    stub.track.title = "900000001";
     stub.track.downloadUrl = "https://api-v2.soundcloud.com/tracks/900000001";
     stub.track.playlistTitle = SOUNDCLOUD_LIKED_TITLE;
     // Same bare api-v2 shape, but inside a real set: yt-dlp resolves these
     // during download, so a restart must not drop them from the queue.
     const inSet = qitem("900000002", "pending");
     inSet.source = "soundcloud";
-    inSet.track.title = "900000002";
     inSet.track.downloadUrl = "https://api-v2.soundcloud.com/tracks/900000002";
     inSet.track.playlistTitle = "beach set";
     const real = qitem("fresh", "pending");
