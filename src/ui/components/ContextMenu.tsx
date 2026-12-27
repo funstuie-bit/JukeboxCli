@@ -6,7 +6,6 @@ import { MouseRow } from "./MouseRow";
 import { imageRect } from "./Cover";
 import { mouseEvents, type MousePress } from "../mouse";
 import { useStore } from "../store";
-import { COLOR } from "../theme";
 
 export interface ContextAction { label: string; run: () => void; disabled?: boolean }
 /** Opaque overlay; the caller keeps its background mounted but disables its controls. */
