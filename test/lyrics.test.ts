@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { mkdtempSync, writeFileSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createLyricsService, parseLrc, lyricIndex, lyricsSignature, lyricTitle, safeLyricMatch } from "../src/player/lyrics";
@@ -16,8 +16,11 @@ describe("LRC parsing and timing", () => {
     expect(parseLrc("[offset:100]\n[00:01]<00:01> Hello <00:02> world").lines[0]).toEqual({
       at: 1.1, text: "Hello world", words: [{ at: 1.1, text: "Hello" }, { at: 2.1, text: "world" }],
     });
-    for (const row of ["[00:01]<00:02> Hello <00:01> world", "[00:01][00:03]<00:01> Hello <00:02> world",
-      "[00:01] Prefix <00:01> Hello <00:02> world"]) expect(parseLrc(row).lines[0]?.words).toBeUndefined();
+    expect(parseLrc("[00:01]<00:02> Hello <00:01> world").lines).toEqual([{ at: 1, text: "Hello world" }]);
+    expect(parseLrc("[00:01][00:03]<00:01> Hello <00:02> world").lines).toEqual([
+      { at: 1, text: "Hello world" }, { at: 3, text: "Hello world" },
+    ]);
+    expect(parseLrc("[00:01] Prefix <00:01> Hello <00:02> world").lines).toEqual([{ at: 1, text: "Prefix Hello world" }]);
   });
   it("normalises mastering labels but preserves recording versions", () => {
     for (const t of ["Song (Remastered)", "Song - 2014 Remaster", "Song [Remastered 2014]"])
@@ -132,8 +135,10 @@ describe("lyrics service", () => {
     expect(init.headers).toMatchObject({ "User-Agent": expect.stringContaining("JukeboxCli/") });
     expect(init).toMatchObject({ credentials: "omit", redirect: "error" });
     expect(statSync(file).mode & 0o777).toBe(0o600);
-    const offline = createLyricsService({ fetcher: vi.fn(), cacheFile: file });
+    const offlineFetch = vi.fn();
+    const offline = createLyricsService({ fetcher: offlineFetch, cacheFile: file });
     expect((await offline(song, options(false))).lyrics?.source).toBe("Cache · LRCLIB");
+    expect(offlineFetch).not.toHaveBeenCalled();
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
   it("does not accept wrong artist, title or recording duration", async () => {
@@ -142,11 +147,12 @@ describe("lyrics service", () => {
       expect((await service(song, options())).lyrics).toBeUndefined();
     }
   });
-  it("supports instrumental and plain-only results", async () => {
-    for (const patch of [{ instrumental: true, plainLyrics: "", syncedLyrics: "" }, { syncedLyrics: null }]) {
-      const service = createLyricsService({ cacheFile: cacheFile(), fetcher: async () => Response.json({ ...record, ...patch }) });
-      expect((await service(song, options())).lyrics).toBeDefined();
-    }
+  it.each([
+    [{ instrumental: true, plainLyrics: "", syncedLyrics: "" }, { instrumental: true, lines: [], plain: [] }],
+    [{ syncedLyrics: null }, { instrumental: false, lines: [], plain: ["First fixture line", "Second fixture line"] }],
+  ])("supports provider response %j", async (patch, expected) => {
+    const service = createLyricsService({ cacheFile: cacheFile(), fetcher: async () => Response.json({ ...record, ...patch }) });
+    expect((await service(song, options())).lyrics).toMatchObject(expected);
   });
   it("honours Retry-After and never automatically retries", async () => {
     let now = 10000;
@@ -166,11 +172,13 @@ describe("lyrics service", () => {
     expect(readFileSync(file, "utf8")).toBe("broken");
   });
   it("bounds responses and rejects cancelled results without writing cache", async () => {
-    const oversize = createLyricsService({ cacheFile: cacheFile(), fetcher: async () => new Response("x".repeat(300000)) });
+    const oversize = createLyricsService({ cacheFile: cacheFile(), fetcher: async () => new Response(JSON.stringify(record).padEnd(300000)) });
     expect((await oversize(song, options())).lyrics).toBeUndefined();
     const abort = new AbortController();
-    const service = createLyricsService({ cacheFile: cacheFile(), fetcher: async () => { abort.abort(); return Response.json(record); } });
+    const file = cacheFile();
+    const service = createLyricsService({ cacheFile: file, fetcher: async () => { abort.abort(); return Response.json(record); } });
     await expect(service(song, { online: true, signal: abort.signal })).rejects.toThrow();
+    expect(existsSync(file)).toBe(false);
   });
   it("serialises concurrent requests and reuses a just-fetched matching record", async () => {
     const fetcher = vi.fn(async () => { await new Promise(r => setTimeout(r, 15)); return Response.json(record); });
