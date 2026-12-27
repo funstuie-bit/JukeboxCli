@@ -63,8 +63,6 @@ export interface Track {
   owner?: string;
   /** ISO timestamp of when it entered the library. */
   addedAt: string;
-  /** For Spotify-sourced tracks: the original Spotify id we matched from. */
-  spotifyId?: string;
   /** Legacy layout migration awaiting an available destination. */
   pendingOwnerMove?: boolean;
 }
