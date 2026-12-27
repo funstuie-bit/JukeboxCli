@@ -1,12 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
-import path from "node:path";
+import { platformHelper } from "./lifecycle";
 import type { Playback } from "./playback";
 import { cleanText } from "../util/format";
 import { isLive } from "./media";
 
 export interface MprisMetadata {
   status: "Playing" | "Paused" | "Stopped";
+  trackId?: string;
   title: string;
   artist: string;
   album: string;
@@ -20,6 +20,7 @@ export function mprisPayload(playback: Playback): MprisMetadata {
   const s = playback.getState();
   return {
     status: !s.track ? "Stopped" : s.paused ? "Paused" : "Playing",
+    trackId: s.track?.id,
     title: s.track ? cleanText(s.track.title).slice(0, 200) : "",
     artist: s.track?.artist ? cleanText(s.track.artist).slice(0, 200) : "",
     album: s.track?.album ? cleanText(s.track.album).slice(0, 200) : "",
@@ -38,16 +39,11 @@ export function startMprisBridge(
   if (process.platform !== "linux" || process.env.NODE_ENV === "test" || process.env.JUKEBOXCLI_MPRIS === "0") {
     return () => {};
   }
-  const roots = [
-    path.join(import.meta.dirname, "native/platform-events"),
-    path.resolve(import.meta.dirname, "../../native/platform-events"),
-    path.resolve(import.meta.dirname, "../../dist/native/platform-events"),
-  ];
-  const root = roots.find(r => existsSync(path.join(r, "mpris.mjs")));
-  if (!root) return () => {};
+  const helper = platformHelper("mpris.mjs");
+  if (!helper) return () => {};
   let child: ChildProcess;
   try {
-    child = spawn(process.execPath, [path.join(root, "mpris.mjs")], { stdio: ["pipe", "pipe", "ignore"] });
+    child = spawn(process.execPath, [helper], { stdio: ["pipe", "pipe", "ignore"] });
   } catch {
     return () => {};
   }
@@ -55,7 +51,7 @@ export function startMprisBridge(
   let pending = "";
   const pushState = () => {
     if (stopped || !child.stdin?.writable) return;
-    try { child.stdin.write(JSON.stringify(mprisPayload(playback)) + "\n"); } catch { /* ignore */ }
+    try { child.stdin.write(JSON.stringify(mprisPayload(playback)) + "\n"); } catch { stop(); }
   };
   child.stdout?.on("data", (chunk: Buffer) => {
     if (stopped) return;
@@ -68,21 +64,29 @@ export function startMprisBridge(
         if (msg.type === "ready") onStatus?.("Linux MPRIS2 active");
         else if (msg.type === "play-pause") void playback.togglePause();
         else if (msg.type === "play" && playback.getState().paused) void playback.togglePause();
-        else if (msg.type === "pause" && !playback.getState().paused) void playback.togglePause();
+        else if (msg.type === "pause" && playback.getState().track && !playback.getState().paused) void playback.togglePause();
         else if (msg.type === "next") void playback.next();
         else if (msg.type === "prev") void playback.prev();
         else if (msg.type === "stop") void playback.stop();
       } catch { /* ignore */ }
     }
   });
-  playback.on("state", pushState);
-  pushState();
-  return () => {
+  function detach() {
     stopped = true;
     playback.off("state", pushState);
+  }
+  function stop() {
+    if (stopped) return;
+    detach();
     try { child.stdin?.end(); } catch { /* ignore */ }
     const timer = setTimeout(() => { try { child.kill("SIGTERM"); } catch { /* ignore */ } }, 1000);
     timer.unref();
     child.once("exit", () => clearTimeout(timer));
-  };
+  }
+  child.on("error", stop);
+  child.stdin?.on("error", stop);
+  child.once("exit", detach);
+  playback.on("state", pushState);
+  pushState();
+  return stop;
 }
