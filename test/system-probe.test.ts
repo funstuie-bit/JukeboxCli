@@ -1,9 +1,9 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { execa } from "execa";
 
-vi.mock("execa", () => ({ execa: vi.fn() }));
+const execa = vi.hoisted(() => vi.fn(async () => ({})));
+vi.mock("execa", () => ({ execa }));
 const native = Buffer.from([0xca, 0xfe, 0xba, 0xbe, 1]);
 let file: string;
 
@@ -22,7 +22,6 @@ beforeEach(async () => {
   vi.stubEnv("PATH", home);
   file = path.join(home, "yt-dlp");
   await fs.writeFile(file, native, { mode: 0o755 });
-  vi.mocked(execa).mockResolvedValue({} as never);
 });
 
 afterEach(() => {
@@ -69,7 +68,7 @@ it("rechecks a same-size replacement and never records a failed probe", async ()
   await boot();
   await fs.writeFile(file + ".new", native, { mode: 0o755 });
   await fs.rename(file + ".new", file);
-  vi.mocked(execa).mockRejectedValueOnce(new Error("broken"));
+  execa.mockRejectedValueOnce(new Error("broken"));
   await expect(boot()).rejects.toThrow("System yt-dlp is missing");
   expect(await boot()).toBe(file);
   expect(execa).toHaveBeenCalledTimes(3);
@@ -89,7 +88,7 @@ it("rechecks scripts and never shares a success between profiles", async () => {
 it("runs a live check with library loader overrides", async () => {
   await boot();
   vi.stubEnv("LD_LIBRARY_PATH", "/test");
-  vi.mocked(execa).mockRejectedValueOnce(new Error("missing shared library"));
+  execa.mockRejectedValueOnce(new Error("missing shared library"));
   await expect(boot()).rejects.toThrow("System yt-dlp is missing");
   await boot();
   expect(execa).toHaveBeenCalledTimes(3);
@@ -105,7 +104,7 @@ it("does not reuse malformed, future or failed cache entries", async () => {
   await boot();
   expect(execa).toHaveBeenCalledTimes(2);
   clock.mockReturnValue(start - 1);
-  vi.mocked(execa).mockRejectedValueOnce(new Error("missing shared library"));
+  execa.mockRejectedValueOnce(new Error("missing shared library"));
   await expect(boot()).rejects.toThrow("System yt-dlp is missing");
   clock.mockReturnValue(start + 1);
   await boot();
@@ -113,10 +112,10 @@ it("does not reuse malformed, future or failed cache entries", async () => {
 });
 
 it("does not cache success if the file changes during the probe", async () => {
-  vi.mocked(execa).mockImplementationOnce((async () => {
+  execa.mockImplementationOnce(async () => {
     await fs.writeFile(file, Buffer.concat([native, Buffer.of(2)]));
     return {};
-  }) as typeof execa);
+  });
   await boot();
   await boot();
   expect(execa).toHaveBeenCalledTimes(2);

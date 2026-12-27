@@ -19,7 +19,7 @@ it("dims unavailable actions and scrolls keyboard selection inside a compact men
   for (let i = 0; i < 6; i++) await press(view, "\x1b[B");
   expect(view.lastFrame()).toContain("› Action 5");
   expect(view.lastFrame()!.split("\n").length).toBeLessThanOrEqual(8);
-  expect(Math.max(...view.lastFrame()!.split("\n").map(stringWidth))).toBeLessThanOrEqual(32);
+  expect(Math.max(...view.lastFrame()!.split("\n").map(line => stringWidth(line)))).toBeLessThanOrEqual(32);
   await press(view, "\r"); expect(enabled).toHaveBeenCalledOnce();
   await press(view, "c"); expect(close).toHaveBeenCalledOnce();
 });

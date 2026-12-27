@@ -48,6 +48,7 @@ describe("Servers UI (Navidrome / Jellyfin artist browsing & remembered view)", 
       {
         kind: "stream",
         id: "stream:server:srv_navi:t1",
+        sourceTrackId: "srv_navi:t1",
         source: "link",
         title: "Music Is Math",
         artist: "Boards of Canada",
@@ -67,7 +68,11 @@ describe("Servers UI (Navidrome / Jellyfin artist browsing & remembered view)", 
     function Harness() {
       const [base] = useState(() => makeStore({ region: "content", contentWidth: 110, listRows: 24, mediaServers }));
       const [config, setConfigState] = useState(base.config);
-      const setConfig = (next: typeof config) => { configWrites(next); setConfigState(next); };
+      const setConfig: typeof base.setConfig = update => {
+        const next = typeof update === "function" ? update(config) : update;
+        configWrites(next);
+        setConfigState(next);
+      };
       return <StoreContext.Provider value={{ ...base, config, setConfig }}><Servers /></StoreContext.Provider>;
     }
 
