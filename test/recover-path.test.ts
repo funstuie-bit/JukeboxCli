@@ -5,7 +5,6 @@ import path from "node:path";
 import {
   findDownloadedFile,
   mangledNameToRegex,
-  recoverMangledPath,
 } from "../src/util/recover-path";
 
 describe("mangledNameToRegex", () => {
@@ -29,11 +28,11 @@ describe("mangledNameToRegex", () => {
   });
 });
 
-describe("recoverMangledPath", () => {
+describe("Windows filename recovery", () => {
   const win32 = process.platform === "win32";
 
   it("returns undefined when the basename has no mangled characters", async () => {
-    expect(await recoverMangledPath(path.join("nowhere", "clean.opus"))).toBe(
+    expect(await findDownloadedFile(path.join("nowhere", "clean.opus"))).toBe(
       undefined,
     );
   });
@@ -45,7 +44,7 @@ describe("recoverMangledPath", () => {
       try {
         const real = path.join(dir, "song é mix.opus");
         await fs.writeFile(real, "x");
-        const got = await recoverMangledPath(path.join(dir, "song ? mix.opus"));
+        const got = await findDownloadedFile(path.join(dir, "song ? mix.opus"));
         expect(got).toBe(real);
       } finally {
         await fs.rm(dir, { recursive: true, force: true });
@@ -58,7 +57,7 @@ describe("recoverMangledPath", () => {
     try {
       await fs.writeFile(path.join(dir, "song a.opus"), "x");
       await fs.writeFile(path.join(dir, "song b.opus"), "x");
-      const got = await recoverMangledPath(path.join(dir, "song ?.opus"));
+      const got = await findDownloadedFile(path.join(dir, "song ?.opus"));
       expect(got).toBe(undefined);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
