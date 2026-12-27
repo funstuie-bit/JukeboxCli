@@ -219,6 +219,10 @@ collection; Escape returns to the collection list. Search and source filters sti
 work. Missing tags appear under Unknown artist/album/genre; browsing never moves files.
 Use Settings → Scan genre tags to read genres from existing local files.
 
+In Playlists (`2`), press `I` to preview a [portable playlist](docs/library-and-diagnostics.md).
+Imports check up to 16 local files at a time and keep the original order and duplicates.
+A stream-only preview skips the local path index.
+
 On a track, `x` toggles a mark and `X` clears marks. `A` appends the marked tracks;
 `P` puts them next, in displayed order, without interrupting playback. With no
 marks, A/P acts on the highlighted track as before. Marks clear after queueing or
