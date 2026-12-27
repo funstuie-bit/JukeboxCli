@@ -133,9 +133,6 @@ export async function convertTracks(
 ): Promise<ConvertResult> {
   const { onProgress, onConverted, shouldStop, exec = defaultExec } = opts;
   const pending = tracks.filter(t => t.source !== "local" && needsConversion(t, format));
-  const root = await fs.realpath(opts.libraryDir);
-  let version = opts.library?.getVersion();
-  const exclusive = await exclusiveDownloads(opts.library?.all() ?? tracks);
   const progress: ConvertProgress = {
     converted: 0,
     failed: 0,
@@ -147,7 +144,11 @@ export async function convertTracks(
     converted: progress.converted, failed, stopped, missingEncoder,
   });
   report();
+  if (!pending.length) return result();
 
+  const root = await fs.realpath(opts.libraryDir);
+  let version = opts.library?.getVersion();
+  const exclusive = await exclusiveDownloads(opts.library?.all() ?? tracks);
   for (const t of pending) {
     if (shouldStop?.()) {
       report();
