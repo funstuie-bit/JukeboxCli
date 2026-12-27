@@ -94,7 +94,7 @@ describe("moveLibraryDir", () => {
     await fs.mkdir(path.join(newRoot, "SetA"), { recursive: true });
     await fs.writeFile(path.join(newRoot, "SetA/Song One.mp3"), "stale");
     await fs.writeFile(path.join(newRoot, "Keep.mp3"), "keep");
-    const result = await moveLibraryDir(oldRoot, newRoot);
+    const result = await moveLibraryDir(oldRoot, newRoot, { overwrite: true });
     expect(result.movedFiles).toBe(1);
     expect(result.failures).toEqual([]);
     expect(

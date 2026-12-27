@@ -1,4 +1,6 @@
-import { promises as fs } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { entryAt } from "./file-safety";
+import { constants, promises as fs, realpathSync } from "node:fs";
 import path from "node:path";
 import type { Track } from "./types";
 
@@ -15,6 +17,8 @@ export interface MoveResult {
 }
 
 export interface MoveOptions {
+  /** Explicit user consent to replace conflicting files. */
+  overwrite?: boolean;
   onProgress?: (p: MoveProgress) => void;
   /** Injectable so tests can force the cross-device (EXDEV) fallback. */
   rename?: (from: string, to: string) => Promise<void>;
@@ -39,7 +43,18 @@ export function samePath(a: string, b: string): boolean {
 /** True when `child` sits at or under `parent`. */
 function isWithin(parent: string, child: string): boolean {
   const rel = path.relative(foldPath(parent), foldPath(child));
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+// Resolve symlinked ancestors even before Settings creates the new folder.
+function physicalPath(file: string): string {
+  try {
+    return realpathSync(file);
+  } catch (error) {
+    const parent = path.dirname(file);
+    if (parent === file || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return path.join(physicalPath(parent), path.basename(file));
+  }
 }
 
 /**
@@ -51,6 +66,16 @@ export function validateMoveRoots(
   oldRoot: string,
   newRoot: string,
 ): string | null {
+  const invalid = checkRoots(oldRoot, newRoot);
+  if (invalid) return invalid;
+  try {
+    return checkRoots(physicalPath(oldRoot), physicalPath(newRoot));
+  } catch {
+    return "Can't verify the music folders";
+  }
+}
+
+function checkRoots(oldRoot: string, newRoot: string): string | null {
   if (samePath(oldRoot, newRoot)) {
     return "That's already the music folder";
   }
@@ -78,8 +103,8 @@ async function countFiles(p: string): Promise<number> {
  * emptied. Each top-level entry first tries a plain rename (instant on the
  * same volume); any rename failure (EXDEV across drives, ENOTEMPTY/EPERM when
  * the target already exists) falls back to a per-file copy+delete so the move
- * still works across devices and merges into non-empty folders. Copies
- * overwrite, so re-running an interrupted move converges. Per-file errors are
+ * still works across devices and merges into non-empty folders. Conflicts
+ * stay in place unless replacement was explicitly selected. Per-file errors are
  * collected in `failures` and never abort the rest of the move.
  */
 export async function moveLibraryDir(
@@ -95,12 +120,15 @@ export async function moveLibraryDir(
       totalFiles: result.totalFiles,
     });
 
+  const invalid = validateMoveRoots(oldRoot, newRoot);
+  if (invalid) throw new Error(invalid);
   await fs.mkdir(newRoot, { recursive: true });
   let entries;
   try {
     entries = await fs.readdir(oldRoot, { withFileTypes: true });
-  } catch {
-    return result; // old folder never existed: nothing to move
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") result.failures.push(oldRoot);
+    return result;
   }
 
   // Count first so the progress label can show "Moving N/M" from tick one.
@@ -114,27 +142,17 @@ export async function moveLibraryDir(
 
   /** Copy+delete one file or dir, recursing; the slow but universal path. */
   async function moveTree(src: string, dst: string): Promise<void> {
-    let stat;
+    let stat, existing;
     try {
       stat = await fs.lstat(src);
-    } catch {
-      result.failures.push(src);
-      return;
-    }
-    if (stat.isSymbolicLink()) {
-      // Recreate the link instead of copying through it (a dir target would
-      // EISDIR, a file target would silently duplicate its bytes).
-      try {
-        const target = await fs.readlink(src);
-        await fs.rm(dst, { force: true }).catch(() => {});
-        await fs.symlink(target, dst);
-      } catch {
+      existing = await entryAt(dst);
+      if (existing && (stat.isDirectory() ? !existing.isDirectory() :
+          !opts.overwrite || !existing.isFile())) {
         result.failures.push(src);
         return;
       }
-      result.movedFiles++;
-      tick();
-      await fs.rm(src, { force: true }).catch(() => result.failures.push(src));
+    } catch {
+      result.failures.push(src);
       return;
     }
     if (stat.isDirectory()) {
@@ -159,7 +177,19 @@ export async function moveLibraryDir(
       return;
     }
     try {
-      await fs.copyFile(src, dst);
+      // Stage replacements beside the target. Never copy through a link
+      // or truncate the existing file on a failed cross-device copy.
+      const output = existing ? `${dst}.${randomUUID()}.tmp` : dst;
+      if (stat.isSymbolicLink()) await fs.symlink(await fs.readlink(src), output);
+      else if (stat.isFile()) await fs.copyFile(src, output, constants.COPYFILE_EXCL);
+      else throw new Error("Unsupported file type");
+      if (existing) {
+        try {
+          await fs.rename(output, dst);
+        } finally {
+          await fs.rm(output, { force: true });
+        }
+      }
     } catch {
       result.failures.push(src);
       return;
@@ -174,6 +204,12 @@ export async function moveLibraryDir(
     const src = path.join(oldRoot, e.name);
     const dst = path.join(newRoot, e.name);
     try {
+      // Only rename a new directory wholesale. Individual files use
+      // exclusive creation, even if another process races the move.
+      if (!e.isDirectory() || await entryAt(dst)) {
+        await moveTree(src, dst);
+        continue;
+      }
       await rename(src, dst);
       result.movedFiles += counts.get(e.name) ?? 0;
       tick();
@@ -211,6 +247,7 @@ export async function retargetTracks(
     if (!rel) continue;
     const candidate = path.join(newRoot, rel);
     try {
+      if (await entryAt(t.filePath)) continue; // skipped collision or leftover
       await fs.access(candidate);
     } catch {
       continue;

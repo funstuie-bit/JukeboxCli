@@ -452,7 +452,7 @@ export function Settings() {
       .catch(() => setFolderError("Can't create that folder"));
   }
 
-  function runMove(): void {
+  function runMove(overwrite: boolean): void {
     const oldRoot = path.resolve(config.libraryDir);
     const newRoot = folderDraft;
     setMoveNote(null);
@@ -472,6 +472,7 @@ export function Settings() {
       try {
         let lastTick = 0;
         const result = await moveLibraryDir(oldRoot, newRoot, {
+          overwrite,
           onProgress: (p) => {
             // Big libraries tick per file; ~10 updates a second is plenty.
             const now = Date.now();
@@ -714,15 +715,16 @@ export function Settings() {
               isDisabled={!focused}
               options={[
                 { label: "‹ Cancel", value: "cancel" },
-                { label: "Move everything", value: "confirm" },
+                { label: "Move everything (skip conflicts)", value: "confirm" },
+                { label: "Move and replace same-name files", value: "replace" },
               ]}
               onChange={(v) => {
                 // A download may have started while the page sat open.
-                if (v !== "confirm" || queue.activeCount > 0) {
+                if ((v !== "confirm" && v !== "replace") || queue.activeCount > 0) {
                   setMode("menu");
                   return;
                 }
-                runMove();
+                runMove(v === "replace");
               }}
             />
           </>

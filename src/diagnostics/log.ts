@@ -38,6 +38,30 @@ export function logEvent(area: "player" | "download" | "app", detail: string): P
   return writes;
 }
 
+let checkedDownloadLog = false;
+
+/** Shared best-effort log for download and conversion failures. */
+export async function logDownloadFailure(label: string, detail: string): Promise<void> {
+  void logEvent("download", label === "convert" ? `Conversion failed: ${detail}` : detail);
+  if (process.env.VITEST) return;
+  try {
+    await fs.mkdir(path.dirname(downloadLogFile), { recursive: true });
+    const stat = await fs.lstat(downloadLogFile).catch(() => null);
+    if (stat && !stat.isFile()) return;
+    if (!checkedDownloadLog) {
+      checkedDownloadLog = true;
+      if (stat && stat.size > 1_000_000) {
+        await fs.rm(`${downloadLogFile}.old`, { force: true });
+        await fs.rename(downloadLogFile, `${downloadLogFile}.old`);
+      }
+    }
+    const line = `${new Date().toISOString()} [${redactLog(label)}] ${redactLog(detail)}\n`;
+    await fs.appendFile(downloadLogFile, line, { mode: 0o600 });
+  } catch {
+    // Diagnostics must never interrupt a batch.
+  }
+}
+
 async function tail(file: string): Promise<string> {
   try {
     const stat = await fs.lstat(file);
