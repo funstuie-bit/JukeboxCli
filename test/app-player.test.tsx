@@ -34,7 +34,14 @@ vi.mock("../src/library/library", async () => {
 });
 vi.mock("node:fs", async importOriginal => {
   const actual = await importOriginal<typeof import("node:fs")>();
-  return { ...actual, existsSync: (file: string) => file.startsWith("/music/soundcli/") || actual.existsSync(file) };
+  return {
+    ...actual,
+    existsSync: (file: string) => file.startsWith("/music/soundcli/") || actual.existsSync(file),
+    access: (file: string, callback: (error: NodeJS.ErrnoException | null) => void) => {
+      if (file.startsWith("/music/soundcli/")) queueMicrotask(() => callback(null));
+      else actual.access(file, callback);
+    },
+  };
 });
 vi.mock("../src/player/art", () => ({
   loadCoverArt: async () => null,

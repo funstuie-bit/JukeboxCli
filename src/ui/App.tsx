@@ -38,7 +38,7 @@ import { createStreamResolver } from "../player/resolve";
 import { Discover } from "./sections/Discover";
 import { Listen } from "./sections/Listen";
 import { readSession, persistListeningSession } from "../player/session";
-import { existsSync } from "node:fs";
+import { sessionFiles } from "../player/session-files";
 import { PlayHistory } from "../player/history";
 import { SavedPlaylistsStore, WatchLaterStore } from "../player/saved-lists";
 import { PodcastStore } from "../sources/podcasts";
@@ -318,9 +318,8 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
 
       const session = readSession();
       if (session) {
-        await playback.restoreSession(session, id => {
-          const t = library.get(id); return t && existsSync(t.filePath) ? t : undefined;
-        });
+        const found = await sessionFiles(session.ids, library);
+        await playback.restoreSession(session, id => found.get(id));
       }
       const lastId = session ? undefined : history.ids()[0];
       if (lastId) {
