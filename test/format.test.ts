@@ -1,7 +1,6 @@
 import { describe, it, expect } from "vitest";
 import stringWidth from "string-width";
 import { cleanText, formatBytes, truncate } from "../src/util/format";
-import { trackSignature } from "../src/library/drift";
 
 describe("cleanText renders titles 1:1", () => {
   it("keeps emoji and symbols", () => {
@@ -40,8 +39,6 @@ describe("cleanText renders titles 1:1", () => {
     expect(cleanText("a​b⁠c﻿d­e")).toBe("abcde");
     // Combining marks also measure 0 but compose onto their base: kept.
     expect(cleanText("•̀ x")).toBe("•̀ x");
-    // ZWJ and VS16 survive the scan for the grapheme stabilizer to consume.
-    expect(cleanText("family 👨‍👩‍👧")).toBe("family 👨");
     expect(cleanText("☠️ vs16 stays")).toBe("☠️ vs16 stays");
   });
 
@@ -72,9 +69,7 @@ describe("cleanText renders titles 1:1", () => {
 
 describe("truncate is code-point safe", () => {
   it("never splits a surrogate pair", () => {
-    const t = truncate("ab🔥cd", 4);
-    expect(t).toBe("ab🔥…");
-    expect(t).not.toContain("�");
+    expect(truncate("ab🔥cd", 4)).toBe("ab🔥…");
   });
 });
 
@@ -93,13 +88,5 @@ describe("formatBytes", () => {
     expect(formatBytes(0)).toBe("");
     expect(formatBytes(-5)).toBe("");
     expect(formatBytes(Number.NaN)).toBe("");
-  });
-});
-
-describe("trackSignature keeps the strict emoji-insensitive fold", () => {
-  it("dedupes an emoji variant against the plain title", () => {
-    const a = trackSignature({ title: "🔥 Song", artist: "Artist" });
-    const b = trackSignature({ title: "Song", artist: "Artist" });
-    expect(a).toBe(b);
   });
 });

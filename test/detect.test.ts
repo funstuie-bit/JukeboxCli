@@ -36,31 +36,17 @@ describe("detectInput", () => {
     });
   });
 
-  it("detects YouTube video and short links as single tracks", () => {
-    expect(detectInput("https://www.youtube.com/watch?v=abc123")).toEqual({
-      ok: true,
-      source: "youtube",
-      kind: "track",
-      value: "https://www.youtube.com/watch?v=abc123",
-    });
-    expect(detectInput("youtube.com/watch?v=abc123")).toEqual({
-      ok: true,
-      source: "youtube",
-      kind: "track",
-      value: "https://youtube.com/watch?v=abc123",
-    });
-    expect(detectInput("https://youtu.be/abc123")).toEqual({
-      ok: true,
-      source: "youtube",
-      kind: "track",
-      value: "https://www.youtube.com/watch?v=abc123",
-    });
-    expect(detectInput("https://youtube.com/shorts/xyz")).toEqual({
-      ok: true,
-      source: "youtube",
-      kind: "track",
-      value: "https://youtube.com/shorts/xyz",
-    });
+  it.each([
+    ["https://www.youtube.com/watch?v=abc123", "track", "https://www.youtube.com/watch?v=abc123"],
+    ["youtube.com/watch?v=abc123", "track", "https://youtube.com/watch?v=abc123"],
+    ["https://youtu.be/abc123", "track", "https://www.youtube.com/watch?v=abc123"],
+    ["https://youtube.com/shorts/xyz", "track", "https://youtube.com/shorts/xyz"],
+    ["https://youtube.com/playlist?list=PLxyz", "collection", "https://youtube.com/playlist?list=PLxyz"],
+  ] as const)("detects YouTube %s as a %s", (input, kind, value) => {
+    expect(detectInput(input)).toEqual({ ok: true, source: "youtube", kind, value });
+  });
+
+  it("strips the radio mix from a YouTube watch link", () => {
     // A watch link with a radio/mix attached is still one video: the
     // &list=RD…&start_radio is dropped so yt-dlp never chases the endless mix.
     expect(
@@ -75,16 +61,7 @@ describe("detectInput", () => {
     });
   });
 
-  it("detects YouTube playlist links as collections", () => {
-    expect(detectInput("https://youtube.com/playlist?list=PLxyz")).toEqual({
-      ok: true,
-      source: "youtube",
-      kind: "collection",
-      value: "https://youtube.com/playlist?list=PLxyz",
-    });
-  });
-
-  it("refuses raw YouTube channel links with a hint", () => {
+  it("refuses raw YouTube channel links and site pages", () => {
     for (const input of [
       "https://www.youtube.com/channel/UCabc123",
       "https://youtube.com/c/somename",
@@ -92,9 +69,7 @@ describe("detectInput", () => {
       "https://www.youtube.com/",
       "https://youtube.com/playlist",
     ]) {
-      const d = detectInput(input);
-      expect(d).not.toBeNull();
-      expect(d).toMatchObject({ ok: false, source: "youtube" });
+      expect(detectInput(input)).toMatchObject({ ok: false, source: "youtube" });
     }
   });
 
@@ -138,56 +113,20 @@ describe("detectInput", () => {
       "https://soundcloud.com/",
       "https://on.soundcloud.com/abc",
     ]) {
-      const d = detectInput(input);
-      expect(d).not.toBeNull();
-      expect(d).toMatchObject({ ok: false, source: "soundcloud" });
+      expect(detectInput(input)).toMatchObject({ ok: false, source: "soundcloud" });
     }
   });
 
-  it("detects Spotify playlists, albums, and tracks", () => {
-    const playlist = "https://open.spotify.com/playlist/00000000000000000000AA";
-    expect(detectInput(playlist)).toEqual({
-      ok: true,
-      source: "spotify",
-      kind: "collection",
-      value: playlist,
-    });
-    expect(detectInput("open.spotify.com/album/abc")).toEqual({
-      ok: true,
-      source: "spotify",
-      kind: "collection",
-      value: "https://open.spotify.com/album/abc",
-    });
-    expect(detectInput("https://open.spotify.com/track/abc123xyz")).toEqual({
-      ok: true,
-      source: "spotify",
-      kind: "track",
-      value: "https://open.spotify.com/track/abc123xyz",
-    });
-    expect(detectInput("spotify:track:abc123xyz012345678901")).toEqual({
-      ok: true,
-      source: "spotify",
-      kind: "track",
-      value: "spotify:track:abc123xyz012345678901",
-    });
-    expect(detectInput("spotify:playlist:00000000000000000000AA")).toEqual({
-      ok: true,
-      source: "spotify",
-      kind: "collection",
-      value: "spotify:playlist:00000000000000000000AA",
-    });
-    expect(detectInput("https://open.spotify.com/user/spotify")).toEqual({
-      ok: true,
-      source: "spotify",
-      kind: "profile",
-      value: "spotify",
-    });
-    expect(detectInput("spotify:user:myname")).toEqual({
-      ok: true,
-      source: "spotify",
-      kind: "profile",
-      value: "myname",
-    });
+  it.each([
+    ["https://open.spotify.com/playlist/00000000000000000000AA", "collection", "https://open.spotify.com/playlist/00000000000000000000AA"],
+    ["open.spotify.com/album/abc", "collection", "https://open.spotify.com/album/abc"],
+    ["https://open.spotify.com/track/abc123xyz", "track", "https://open.spotify.com/track/abc123xyz"],
+    ["spotify:track:abc123xyz012345678901", "track", "spotify:track:abc123xyz012345678901"],
+    ["spotify:playlist:00000000000000000000AA", "collection", "spotify:playlist:00000000000000000000AA"],
+    ["https://open.spotify.com/user/spotify", "profile", "spotify"],
+    ["spotify:user:myname", "profile", "myname"],
+  ] as const)("detects Spotify %s as a %s", (input, kind, value) => {
+    expect(detectInput(input)).toEqual({ ok: true, source: "spotify", kind, value });
   });
 
   it("returns null for bare handles and unrecognized hosts", () => {
@@ -235,33 +174,21 @@ describe("detectPasteLink", () => {
     expect(siteFromUrl("https://www.tiktok.com/@x/video/1")).toBe("tiktok.com");
   });
 
-  it("rejects profile links: paste is one song only", () => {
-    expect(detectPasteLink("https://youtube.com/@NASA")).toMatchObject({
-      ok: false,
-      source: "youtube",
-    });
-    expect(detectPasteLink("soundcloud.com/somehandle/likes")).toMatchObject({
-      ok: false,
-      source: "soundcloud",
-    });
-    expect(detectPasteLink("https://open.spotify.com/user/spotify")).toMatchObject({
-      ok: false,
-      source: "spotify",
-    });
-  });
+  function expectRejected(input: string, source: string) {
+    expect(detectPasteLink(input)).toMatchObject({ ok: false, source });
+  }
 
-  it("rejects playlist and album links: paste is one song only", () => {
-    expect(
-      detectPasteLink("https://open.spotify.com/playlist/00000000000000000000AA"),
-    ).toMatchObject({ ok: false, source: "spotify" });
-    expect(detectPasteLink("open.spotify.com/album/abc")).toMatchObject({
-      ok: false,
-      source: "spotify",
-    });
-    expect(
-      detectPasteLink("https://youtube.com/playlist?list=PLxyz"),
-    ).toMatchObject({ ok: false, source: "youtube" });
-  });
+  it.each([
+    ["https://youtube.com/@NASA", "youtube"],
+    ["soundcloud.com/somehandle/likes", "soundcloud"],
+    ["https://open.spotify.com/user/spotify", "spotify"],
+  ])("rejects a pasted profile link %s", expectRejected);
+
+  it.each([
+    ["https://open.spotify.com/playlist/00000000000000000000AA", "spotify"],
+    ["open.spotify.com/album/abc", "spotify"],
+    ["https://youtube.com/playlist?list=PLxyz", "youtube"],
+  ])("rejects a pasted playlist or album link %s", expectRejected);
 
   it("surfaces known-host pages it can't use instead of falling through", () => {
     // A raw channel link must never flat-download a whole channel into Links/.

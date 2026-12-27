@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -82,14 +82,14 @@ describe("downloadFfTool", () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "soundcli-ff-"));
     const dest = path.join(dir, "ffmpeg-test.bin");
     const payload = Buffer.from("not really ffmpeg, but bytes all the same");
-    const urls: string[] = [];
-    const impl: FetchImpl = async (url) => {
-      urls.push(url);
-      return new Response(new Uint8Array(zlib.gzipSync(payload)));
-    };
+    const impl = vi.fn<FetchImpl>(async () =>
+      new Response(new Uint8Array(zlib.gzipSync(payload))),
+    );
     try {
       await downloadFfTool("ffmpeg", dest, impl);
-      expect(urls[0]).toBe(ffDownloadUrl("ffmpeg"));
+      const [url, init] = impl.mock.calls[0]!;
+      expect(url).toBe(ffDownloadUrl("ffmpeg"));
+      expect(new Headers(init?.headers).get("User-Agent")).toBe(USER_AGENT);
       const onDisk = await fs.readFile(dest);
       expect(onDisk.equals(payload)).toBe(true);
       // The temp file never survives a successful rename.
@@ -113,33 +113,15 @@ describe("downloadFfTool", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
-
-  it("sends a User-Agent on the GitHub fetch", async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "soundcli-ff-"));
-    const dest = path.join(dir, "ffmpeg-ua.bin");
-    let seenUA: unknown;
-    const impl: FetchImpl = async (_url, init) => {
-      seenUA = (init?.headers as Record<string, string> | undefined)?.[
-        "User-Agent"
-      ];
-      return new Response(new Uint8Array(zlib.gzipSync(Buffer.from("x"))));
-    };
-    try {
-      await downloadFfTool("ffmpeg", dest, impl);
-      expect(seenUA).toBe(USER_AGENT);
-    } finally {
-      await fs.rm(dir, { recursive: true, force: true });
-    }
-  });
 });
 
 describe("detectSystemFf", () => {
   const runs = async (): Promise<boolean> => true;
+  const findPair = async (name: string) =>
+    name === "ffmpeg" ? "/usr/bin/ffmpeg" : "/usr/bin/ffprobe";
 
   it("returns the pair when both are found and runnable", async () => {
-    const find = async (name: string) =>
-      name === "ffmpeg" ? "/usr/bin/ffmpeg" : "/usr/bin/ffprobe";
-    expect(await detectSystemFf(find, runs)).toEqual({
+    expect(await detectSystemFf(findPair, runs)).toEqual({
       ffmpeg: "/usr/bin/ffmpeg",
       ffprobe: "/usr/bin/ffprobe",
     });
@@ -152,10 +134,8 @@ describe("detectSystemFf", () => {
   });
 
   it("returns null when a found tool will not run", async () => {
-    const find = async (name: string) =>
-      name === "ffmpeg" ? "/usr/bin/ffmpeg" : "/usr/bin/ffprobe";
     const probe = async (p: string): Promise<boolean> => p.endsWith("ffmpeg");
-    expect(await detectSystemFf(find, probe)).toBeNull();
+    expect(await detectSystemFf(findPair, probe)).toBeNull();
   });
 });
 
