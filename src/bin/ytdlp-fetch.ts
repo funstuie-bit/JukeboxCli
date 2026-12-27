@@ -136,18 +136,23 @@ async function probeBinary(dest: string): Promise<boolean> {
 // zipapps may depend on a separately updated interpreter, so always run them.
 async function nativeIdentity(file: string): Promise<string | undefined> {
   try {
-    const stat = await fs.stat(file, { bigint: true });
-    if (!stat.isFile()) return;
-    const handle = await fs.open(file, "r");
+    if (process.platform !== "darwin" && process.platform !== "linux") return;
+    // Loader overrides can change the libraries used by an unchanged binary.
+    if (Object.keys(process.env).some(key => /^(LD|DYLD)_/.test(key))) return;
+    // Read metadata and magic from the same open file. O_NONBLOCK avoids
+    // stalling startup if a PATH entry is replaced by a FIFO.
+    const handle = await fs.open(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
     try {
+      const stat = await handle.stat({ bigint: true });
+      if (!stat.isFile()) return;
       const header = Buffer.alloc(4);
       if ((await handle.read(header, 0, 4, 0)).bytesRead !== 4) return;
       // ELF, 64-bit Mach-O or universal Mach-O.
       if (![0x7f454c46, 0xcffaedfe, 0xcafebabe, 0xcafebabf].includes(header.readUInt32BE())) return;
+      return [path.resolve(file), stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs, stat.mode].join(":");
     } finally {
       await handle.close();
     }
-    return [path.resolve(file), stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs, stat.mode].join(":");
   } catch { return; } // Unreadable executable or metadata: fall back to the live probe.
 }
 
@@ -157,11 +162,18 @@ async function startupProbe(file: string): Promise<boolean> {
   const cache = path.join(paths.cache, "system-ytdlp-probe.json");
   try {
     const saved = JSON.parse(await fs.readFile(cache, "utf8"));
-    const age = Date.now() - saved.checkedAt;
-    if (saved.identity === identity && age >= 0 && age < 15 * 60_000) return true;
+    // Never extend expiry on a hit. Shared libraries can change even when
+    // the executable metadata stays the same.
+    if (saved.identity === identity && Number.isSafeInteger(saved.checkedAt)) {
+      const age = Date.now() - saved.checkedAt;
+      if (age >= 0 && age < 2 * 60_000) return true;
+    }
   } catch { /* No usable previous check. */ }
 
-  if (!await probeBinary(file)) return false;
+  if (!await probeBinary(file)) {
+    await fs.rm(cache, { force: true }).catch(() => {});
+    return false;
+  }
   if (identity === await nativeIdentity(file)) {
     try {
       await fs.mkdir(paths.cache, { recursive: true });

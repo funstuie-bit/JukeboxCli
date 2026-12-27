@@ -16,6 +16,9 @@ async function boot() {
 beforeEach(async () => {
   const home = await fs.mkdtemp(path.join(process.env.JUKEBOXCLI_HOME!, "probe-"));
   vi.stubEnv("JUKEBOXCLI_HOME", home);
+  for (const key of Object.keys(process.env)) {
+    if (/^(LD|DYLD)_/.test(key)) vi.stubEnv(key, undefined);
+  }
   vi.stubEnv("PATH", home);
   file = path.join(home, "yt-dlp");
   await fs.writeFile(file, native, { mode: 0o755 });
@@ -28,14 +31,14 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
-it("reuses a successful probe for 15 minutes without extending the expiry", async () => {
+it("reuses a successful probe for two minutes without extending the expiry", async () => {
   const start = Date.now();
   const clock = vi.spyOn(Date, "now").mockReturnValue(start);
   expect(await boot()).toBe(file);
-  clock.mockReturnValue(start + 14 * 60_000);
+  clock.mockReturnValue(start + 119_999);
   expect(await boot()).toBe(file);
   expect(execa).toHaveBeenCalledTimes(1);
-  clock.mockReturnValue(start + 15 * 60_000);
+  clock.mockReturnValue(start + 120_000);
   expect(await boot()).toBe(file);
   expect(execa).toHaveBeenCalledTimes(2);
   clock.mockReturnValue(start);
@@ -81,4 +84,40 @@ it("rechecks scripts and never shares a success between profiles", async () => {
   await boot();
   await boot();
   expect(execa).toHaveBeenCalledTimes(4);
+});
+
+it("runs a live check with library loader overrides", async () => {
+  await boot();
+  vi.stubEnv("LD_LIBRARY_PATH", "/test");
+  vi.mocked(execa).mockRejectedValueOnce(new Error("missing shared library"));
+  await expect(boot()).rejects.toThrow("System yt-dlp is missing");
+  await boot();
+  expect(execa).toHaveBeenCalledTimes(3);
+});
+
+it("does not reuse malformed, future or failed cache entries", async () => {
+  const start = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+  await boot();
+  const cache = path.join(path.dirname(file), "cache", "system-ytdlp-probe.json");
+  const saved = JSON.parse(await fs.readFile(cache, "utf8"));
+  await fs.writeFile(cache, JSON.stringify({ ...saved, checkedAt: String(start) }));
+  await boot();
+  expect(execa).toHaveBeenCalledTimes(2);
+  clock.mockReturnValue(start - 1);
+  vi.mocked(execa).mockRejectedValueOnce(new Error("missing shared library"));
+  await expect(boot()).rejects.toThrow("System yt-dlp is missing");
+  clock.mockReturnValue(start + 1);
+  await boot();
+  expect(execa).toHaveBeenCalledTimes(4);
+});
+
+it("does not cache success if the file changes during the probe", async () => {
+  vi.mocked(execa).mockImplementationOnce((async () => {
+    await fs.writeFile(file, Buffer.concat([native, Buffer.of(2)]));
+    return {};
+  }) as typeof execa);
+  await boot();
+  await boot();
+  expect(execa).toHaveBeenCalledTimes(2);
 });
