@@ -12,13 +12,35 @@ try:
    sock=tmp+'/'+key
    p=subprocess.Popen(['mpv','--no-config','--no-video','--ao=pulse','--audio-device=pulse/'+name,'--input-ipc-server='+sock,'--idle=yes','av://lavfi:sine=frequency='+str(hz)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);children.append(p);return p,sock
   target,ipc=player(440,'selected');other,_=player(880,'other');time.sleep(1)
-  capture=subprocess.Popen([probe,str(target.pid)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True);children.append(capture)
+  def observe(player):
+   child=subprocess.Popen([probe,str(player.pid)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+   children.append(child)
+   return child
+  capture=observe(target)
+  control=observe(other)
   def pause(value):
-   with socket.socket(socket.AF_UNIX) as s:s.connect(ipc);s.sendall((json.dumps({'command':['set_property','pause',value]})+'\n').encode());s.recv(4096)
+   with socket.socket(socket.AF_UNIX) as s:
+    s.settimeout(3)
+    s.connect(ipc)
+    s.sendall((json.dumps({'command':['set_property','pause',value],'request_id':1})+'\n').encode())
+    with s.makefile() as stream:
+     deadline=time.monotonic()+3
+     for line in stream:
+      if time.monotonic()>deadline:break
+      response=json.loads(line)
+      if response.get('request_id')==1:
+       if response.get('error')!='success':raise RuntimeError(response)
+       return
+    raise RuntimeError('Missing pause reply')
   time.sleep(3);pause(True);time.sleep(4);pause(False)
-  out,err=capture.communicate(timeout=15);print(out);print(err)
-  rows=[line.split() for line in out.splitlines()];samples={int(r[0]):float(r[2]) for r in rows}
+  def levels(child):
+   out,err=child.communicate(timeout=15)
+   if child.returncode:raise RuntimeError(err)
+   return {int(r[0]):float(r[2]) for r in (line.split() for line in out.splitlines())}
+  samples=levels(capture)
+  unrelated=levels(control)
   assert samples[2]>.001 and samples[5]<.00001 and samples[6]<.00001 and samples[9]>.001,samples
+  assert unrelated[5]>.001 and unrelated[6]>.001,unrelated
   print('PASS: selected mpv signal; silence while selected paused despite unrelated tone; recovery after resume')
 finally:
  for p in children:

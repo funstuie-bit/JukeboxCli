@@ -1,12 +1,14 @@
 // From the checkout to measure: node --import tsx scripts/benchmark-enqueue.ts
 // Add --no-opt to stress CPU throughput. Requires no network, media or tools.
 import { strict as assert } from "node:assert";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Library } from "../src/library/library";
 
-process.env.JUKEBOXCLI_HOME = mkdtempSync(join(tmpdir(), "jukeboxcli-enqueue-"));
+const profile = mkdtempSync(join(tmpdir(), "jukeboxcli-enqueue-"));
+process.env.JUKEBOXCLI_HOME = profile;
+process.once("exit", () => rmSync(profile, { recursive: true, force: true }));
 // Resolve from cwd so the same script can also measure the base checkout.
 const { DownloadQueue } = await import(join(process.cwd(), "src/download/queue.ts")) as typeof import("../src/download/queue");
 const { defaultConfig } = await import(join(process.cwd(), "src/config/config.ts")) as typeof import("../src/config/config");

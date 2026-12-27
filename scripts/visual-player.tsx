@@ -7,7 +7,8 @@ import { makeStore, makeFakePlayback, PLACEHOLDER_TRACKS } from "./fake-data";
 import { StoreContext } from "../src/ui/store";
 import { NowPlaying } from "../src/ui/views/NowPlaying";
 import { uiTheme, COLOR } from "../src/ui/theme";
-import { probeGraphics, enableGraphics, graphicsPainter, graphicsProtocol } from "../src/player/graphics";
+import { ensureFfmpeg } from "../src/bin/ffmpeg-fetch";
+import { createGraphicsRenderer, probeGraphics, enableGraphics, graphicsPainter, graphicsProtocol } from "../src/player/graphics";
 import { appendFileSync } from "node:fs";
 import { trackFromUrl } from "../src/player/url";
 import type { PlayableTrack } from "../src/player/media";
@@ -15,6 +16,8 @@ import { defaultConfig } from "../src/config/config";
 
 const file = process.argv[2];
 if (!file) throw new Error("Pass an audio file with embedded artwork (read-only), or --radio for a network-free radio fixture.");
+process.env.JUKEBOXCLI_SYSTEM_TOOLS = "1";
+await ensureFfmpeg();
 const native = await probeGraphics();
 if (native) enableGraphics();
 process.stdout.write("\x1b[?1049h\x1b[H\x1b]0;JukeboxCli Visual Test\x07");
@@ -48,11 +51,17 @@ function Demo() {
     </Box>
   </StoreContext.Provider></ThemeProvider>;
 }
+let app: ReturnType<typeof render> | undefined;
+const renderer = createGraphicsRenderer(async () => {
+  await app?.waitUntilRenderFlush();
+  if (process.env.JUKEBOXCLI_VISUAL_REPORT) appendFileSync(process.env.JUKEBOXCLI_VISUAL_REPORT,
+    JSON.stringify({ native, protocol: native ? graphicsProtocol : "blocks", ...graphicsPainter?.status }) + "\n");
+}, () => graphicsPainter);
 try {
-  const app = render(<Demo />, { onRender: () => { setImmediate(() => {
-    graphicsPainter?.paint();
-    if (process.env.JUKEBOXCLI_VISUAL_REPORT) appendFileSync(process.env.JUKEBOXCLI_VISUAL_REPORT,
-      JSON.stringify({ native, protocol: native ? graphicsProtocol : "blocks", ...graphicsPainter?.status }) + "\n");
-  }); } });
+  app = render(<Demo />, { onRender: renderer.onRender });
   await app.waitUntilExit();
-} finally { graphicsPainter?.clear(); process.stdout.write("\x1b[?1049l"); }
+} finally {
+  renderer.dispose();
+  graphicsPainter?.clear();
+  process.stdout.write("\x1b[?1049l");
+}
