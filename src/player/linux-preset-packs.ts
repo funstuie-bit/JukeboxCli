@@ -2,12 +2,12 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { execa } from "execa";
-import { isImportedPack, listImportedPacks } from "./import-preset-pack";
+import { listImportedPacks } from "./import-preset-pack";
 import { paths } from "../config/paths";
 
-export const PRESET_PACKS = ["classic", "cream-of-the-crop", "combined", "milkdrop-original", "en-d"] as const;
-export type PresetPack = typeof PRESET_PACKS[number] | `import:${string}`;
-export const isPresetPack = (value: unknown): value is PresetPack => PRESET_PACKS.includes(value as typeof PRESET_PACKS[number]) || isImportedPack(value);
+import { isImportedPack, PRESET_PACKS, type PresetPack, type DownloadablePack } from "./preset-names";
+export { PRESET_PACKS, DOWNLOADABLE_PACKS, isPresetPack, type PresetPack, type DownloadablePack } from "./preset-names";
+
 export const presetPackLabel = (pack: PresetPack): string => isImportedPack(pack) ? "Imported pack" : ({ classic: "Built-in Classic", "cream-of-the-crop": "Cream of the Crop", combined: "Combined / shuffled", "milkdrop-original": "MilkDrop Original", "en-d": "En D" })[pack as typeof PRESET_PACKS[number]];
 const root = path.join(paths.data, "projectM");
 export const PACK_SOURCES = [
@@ -18,8 +18,6 @@ export const EXTRA_PACK_SOURCES = {
   "milkdrop-original": { repo: "presets-milkdrop-original", revision: "e03b83e3338d8f1ed6cbcf908c719f249ef24288", sha256: "7d77502c03a10bb989e69b4bb01a8e65a1710f8cc23e3b5eff73f2b54d882630" },
   "en-d": { repo: "presets-en-d", revision: "fff71ea81223109f3558351667eef851f2781c96", sha256: "fa91e0fa4acd1d9fb6c42c50f12360ceee761826e2282c86bca6df19b2a22e0b" },
 } as const;
-export type DownloadablePack = "cream-of-the-crop" | keyof typeof EXTRA_PACK_SOURCES;
-export const DOWNLOADABLE_PACKS: DownloadablePack[] = ["cream-of-the-crop", "milkdrop-original", "en-d"];
 const packSources = (pack: DownloadablePack) => [pack === "cream-of-the-crop" ? PACK_SOURCES[0] : EXTRA_PACK_SOURCES[pack], PACK_SOURCES[1]];
 const packRevision = (pack: DownloadablePack) => packSources(pack).map(s => s.revision.slice(0, 12)).join("-");
 const packDir = (base: string, pack: DownloadablePack) => path.join(base, `${pack === "cream-of-the-crop" ? "cream" : pack}-${packRevision(pack)}`);

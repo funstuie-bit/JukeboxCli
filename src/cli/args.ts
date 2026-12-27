@@ -1,8 +1,8 @@
 // Tiny argv parser for the few things soundcli accepts beyond "just open the
 // dashboard". Kept as a pure function so it's trivially testable.
 
-import { isPresetPack, type PresetPack, type DownloadablePack, DOWNLOADABLE_PACKS } from "../player/linux-preset-packs";
-import { CTL_ACTIONS, type CtlAction } from "../player/control-socket";
+import { isPresetPack, type PresetPack, type DownloadablePack, DOWNLOADABLE_PACKS } from "../player/preset-names";
+import { CTL_ACTIONS, type CtlAction } from "../player/control-client";
 import type { Config } from "../config/config";
 
 export type CliCommand =
