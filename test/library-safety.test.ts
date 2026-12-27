@@ -84,10 +84,11 @@ it("skips conflicting files and keeps the original index paths", async () => {
   const source = await file("old/set/song.mp3", "original");
   const target = await file("new/set/song.mp3", "other");
   const old = join(root, "old"), dest = join(root, "new");
-  expect((await moveLibraryDir(old, dest)).failures).toEqual([source]);
+  const result = await moveLibraryDir(old, dest);
+  expect(result.failures).toEqual([source]);
   expect(await fs.readFile(source, "utf8")).toBe("original");
   expect(await fs.readFile(target, "utf8")).toBe("other");
-  expect(await retargetTracks([track(source)], old, dest)).toEqual([]);
+  expect(await retargetTracks([track(source)], result)).toEqual([]);
 });
 
 it("does not copy through linked destination folders", async () => {
