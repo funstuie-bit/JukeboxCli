@@ -219,6 +219,10 @@ collection; Escape returns to the collection list. Search and source filters sti
 work. Missing tags appear under Unknown artist/album/genre; browsing never moves files.
 Use Settings → Scan genre tags to read genres from existing local files.
 
+Background rescans reuse the audio files listed in each folder, saving a separate
+check per file on network drives. If a folder can't be read, JukeboxCli keeps
+the index and tries again on the next scan.
+
 On a track, `x` toggles a mark and `X` clears marks. `A` appends the marked tracks;
 `P` puts them next, in displayed order, without interrupting playback. With no
 marks, A/P acts on the highlighted track as before. Marks clear after queueing or
