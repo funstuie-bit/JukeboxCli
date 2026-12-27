@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, onTestFinished } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -57,41 +57,41 @@ it("rejects unexpected upstream source instead of building without the fix", () 
   expect(patchFirstFrame("int mouseHideTimeoutSeconds; m_projectM->renderFrame();")).toContain(FIRST_FRAME_PATCH);
 });
 
+function companion(script: string) {
+  const child = spawn(process.execPath, ["-e", script], { stdio: ["ignore", "ignore", "pipe"] });
+  onTestFinished(() => {
+    if (!child.killed && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  });
+  return child;
+}
+
 it("waits for native readiness, including a split marker, instead of treating spawn as success", async () => {
-  const child = spawn(process.execPath, ["-e", `setTimeout(()=>{process.stderr.write('JUKEBOXCLI_PROJECTM_');setTimeout(()=>process.stderr.write('READY\\n'),30)},100);setInterval(()=>{},1000)`], { stdio: ["ignore", "ignore", "pipe"] });
+  const child = companion(`setTimeout(()=>{process.stderr.write('JUKEBOXCLI_PROJECTM_');setTimeout(()=>process.stderr.write('READY\\n'),30)},100);setInterval(()=>{},1000)`);
   let complete = false;
-  try {
-    const ready = waitForVisualizerReady(child).then(r => { complete = true; return r; });
-    await new Promise(r => setTimeout(r, 30)); expect(complete).toBe(false);
-    expect((await ready).ok).toBe(true);
-  } finally { child.kill("SIGKILL"); }
+  const ready = waitForVisualizerReady(child).then(r => { complete = true; return r; });
+  await new Promise(r => setTimeout(r, 30)); expect(complete).toBe(false);
+  expect((await ready).ok).toBe(true);
 });
 
 it("stops its own companion on startup timeout", async () => {
-  const child = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: ["ignore", "ignore", "pipe"] });
-  try {
-    expect((await waitForVisualizerReady(child, undefined, 100)).ok).toBe(false);
-    expect(child.killed).toBe(true);
-  } finally { child.kill("SIGKILL"); }
+  const child = companion("setInterval(()=>{},1000)");
+  expect((await waitForVisualizerReady(child, undefined, 100)).ok).toBe(false);
+  expect(child.killed).toBe(true);
 });
 
 it("does not lose readiness when a preset emits a large burst of shader diagnostics", async () => {
-  const child = spawn(process.execPath, ["-e", "process.stderr.write('JUKEBOXCLI_PROJECTM_READY\\n'+'x'.repeat(12000));setInterval(()=>{},1000)"], { stdio: ["ignore", "ignore", "pipe"] });
-  try { expect((await waitForVisualizerReady(child)).ok).toBe(true); }
-  finally { child.kill("SIGKILL"); }
+  const child = companion("process.stderr.write('JUKEBOXCLI_PROJECTM_READY\\n'+'x'.repeat(12000));setInterval(()=>{},1000)");
+  expect((await waitForVisualizerReady(child)).ok).toBe(true);
 });
 
 it("requires process audio readiness in addition to the first preset", async () => {
-  const child = spawn(process.execPath, ["-e", "process.stderr.write('JUKEBOXCLI_PROJECTM_READY\\n');setTimeout(()=>process.stderr.write('JUKEBOXCLI_AUDIO_READY\\n'),150);setInterval(()=>{},1000)"], { stdio: ["ignore", "ignore", "pipe"] });
+  const child = companion("process.stderr.write('JUKEBOXCLI_PROJECTM_READY\\n');setTimeout(()=>process.stderr.write('JUKEBOXCLI_AUDIO_READY\\n'),150);setInterval(()=>{},1000)");
   let done = false;
-  try {
-    const ready = waitForVisualizerReady(child, undefined, 2000, true).then(r => { done = true; return r; });
-    await new Promise(r => setTimeout(r, 80)); expect(done).toBe(false);
-    expect((await ready).ok).toBe(true);
-  } finally { child.kill("SIGKILL"); }
+  const ready = waitForVisualizerReady(child, undefined, 2000, true).then(r => { done = true; return r; });
+  await new Promise(r => setTimeout(r, 80)); expect(done).toBe(false);
+  expect((await ready).ok).toBe(true);
 });
 it("fails closed if no process audio arrives", async () => {
-  const child = spawn(process.execPath, ["-e", "process.stderr.write('JUKEBOXCLI_PROJECTM_READY\\n');setInterval(()=>{},1000)"], { stdio: ["ignore", "ignore", "pipe"] });
-  try { expect((await waitForVisualizerReady(child, undefined, 200, true)).ok).toBe(false); }
-  finally { child.kill("SIGKILL"); }
+  const child = companion("process.stderr.write('JUKEBOXCLI_PROJECTM_READY\\n');setInterval(()=>{},1000)");
+  expect((await waitForVisualizerReady(child, undefined, 200, true)).ok).toBe(false);
 });

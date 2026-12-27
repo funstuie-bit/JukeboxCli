@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
@@ -6,7 +7,14 @@ import { describe, expect, it } from "vitest";
 const mpv = spawnSync("which", ["mpv"], { encoding: "utf8" }).stdout?.trim();
 const supported = process.platform !== "win32" && Boolean(mpv);
 function alive(pid: number): boolean {
-  try { process.kill(pid, 0); return true; } catch { return false; }
+  try {
+    process.kill(pid, 0);
+    // Linux keeps an exited process's pid until its parent reaps it.
+    return process.platform !== "linux" || !readFileSync(`/proc/${pid}/stat`, "utf8").includes(") Z ");
+  } catch (error) {
+    if (["ESRCH", "ENOENT"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
+    throw error;
+  }
 }
 
 describe.skipIf(!supported)("real mpv parent lifetime", () => {

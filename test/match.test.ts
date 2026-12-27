@@ -59,16 +59,16 @@ describe("timeMatch", () => {
   });
 });
 
-describe("scoreCandidate", () => {
-  const target = { title: "Velvet Signal", artist: "Circuit Fauna", durationSec: 248 };
+const target = { title: "Velvet Signal", artist: "Circuit Fauna", durationSec: 248 };
+const official: MatchCandidate = {
+  title: "Circuit Fauna - Velvet Signal (Official Audio)",
+  uploader: "Circuit Fauna",
+  durationSec: 248,
+};
 
+describe("scoreCandidate", () => {
   it("scores the clean studio upload highly", () => {
-    const clean: MatchCandidate = {
-      title: "Circuit Fauna - Velvet Signal (Official Audio)",
-      uploader: "Circuit Fauna",
-      durationSec: 248,
-    };
-    expect(scoreCandidate(target, clean)).toBeGreaterThan(80);
+    expect(scoreCandidate(target, official)).toBeGreaterThan(80);
   });
 
   it("rejects an hour-long loop on duration", () => {
@@ -98,8 +98,6 @@ describe("scoreCandidate", () => {
 });
 
 describe("pickBest", () => {
-  const target = { title: "Velvet Signal", artist: "Circuit Fauna", durationSec: 248 };
-
   it("picks the clean studio version over remix / live / sped-up", () => {
     const candidates: MatchCandidate[] = [
       {
@@ -112,11 +110,7 @@ describe("pickBest", () => {
         uploader: "Remixes",
         durationSec: 300,
       },
-      {
-        title: "Circuit Fauna - Velvet Signal (Official Audio)",
-        uploader: "Circuit Fauna",
-        durationSec: 248,
-      },
+      official,
       {
         title: "Velvet Signal (Live)",
         uploader: "Circuit Fauna",
@@ -128,20 +122,12 @@ describe("pickBest", () => {
   });
 
   it("respects duration proximity when titles tie", () => {
-    const candidates: MatchCandidate[] = [
-      {
-        title: "Circuit Fauna - Velvet Signal",
-        uploader: "Circuit Fauna",
-        durationSec: 248, // exact
-      },
-      {
-        title: "Circuit Fauna - Velvet Signal",
-        uploader: "Circuit Fauna",
-        durationSec: 268, // 20s long -> worse time match
-      },
-    ];
-    const best = pickBest(target, candidates);
-    expect(best?.durationSec).toBe(248);
+    // Both clear the score floor. A less exact uploader makes duration count.
+    const exact = { title: "Circuit Fauna - Velvet Signal", uploader: "CF Uploads", durationSec: 248 };
+    const longer = { ...exact, durationSec: 258 };
+    expect(pickBest(target, [longer])).toEqual(longer);
+    expect(pickBest(target, [longer, exact])).toEqual(exact);
+    expect(pickBest(target, [exact, longer])).toEqual(exact);
   });
 
   it("returns null when nothing clears the floor", () => {

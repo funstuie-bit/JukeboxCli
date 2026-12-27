@@ -47,8 +47,22 @@ describe("listening queue", () => {
   });
   it("publishes shuffle order before notifying subscribers", async () => {
     const p = new Playback(null, () => {}); await p.play(list[0]!, list);
-    p.on("state", () => expect(p.session().order.length).toBe(p.getState().list.length));
-    p.enqueue(track("x"), true); p.toggleShuffle(); p.moveQueue(0, 1);
+    let notifications = 0;
+    p.on("state", state => {
+      notifications++;
+      const { order } = p.session();
+      expect([...order].sort((a, b) => a - b)).toEqual(state.list.map((_, i) => i));
+      expect(order.map(i => state.list[i]!.id)).toEqual(ids(p));
+    });
+    for (const change of [
+      () => p.enqueue(track("x"), true),
+      () => p.toggleShuffle(),
+      () => p.moveQueue(p.queueEntries()[0]!.index, 1),
+    ]) {
+      const before = notifications;
+      change();
+      expect(notifications).toBeGreaterThan(before);
+    }
   });
 });
 

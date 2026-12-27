@@ -8,11 +8,22 @@ describe("native media-key bridge", () => {
     expect(mediaBindings).not.toContain("playlist-next");
   });
   it("routes transport idempotently and keeps stop non-destructive", async () => {
+    const stop = mediaBindings.split("\n").find(line => line.startsWith("STOP "));
+    expect(stop).toBe("STOP script-message jukeboxcli-media pause");
+    const action = mediaAction(stop!.split(" ").slice(2));
+    expect(action).toBe("pause");
+    const track = { id: "fixture" };
     let paused = false;
-    const player = { getState: () => ({ paused, loading: false, track: {} }),
+    const player = { getState: () => ({ paused, loading: false, track }),
       togglePause: vi.fn(async () => { paused = !paused; }), next: vi.fn(async () => {}), prev: vi.fn(async () => {}), seek: vi.fn(async () => {}) };
     await dispatchMediaAction(player, "play"); expect(player.togglePause).not.toHaveBeenCalled();
-    await dispatchMediaAction(player, "pause"); await dispatchMediaAction(player, "pause"); expect(player.togglePause).toHaveBeenCalledTimes(1);
+    await dispatchMediaAction(player, action!);
+    await dispatchMediaAction(player, action!);
+    expect(player.togglePause).toHaveBeenCalledTimes(1);
+    expect(player.getState()).toMatchObject({ paused: true, track });
+    expect(player.next).not.toHaveBeenCalled();
+    expect(player.prev).not.toHaveBeenCalled();
+    expect(player.seek).not.toHaveBeenCalled();
     await dispatchMediaAction(player, "play"); expect(paused).toBe(false);
     await dispatchMediaAction(player, "next"); await dispatchMediaAction(player, "previous");
     expect(player.next).toHaveBeenCalledOnce(); expect(player.prev).toHaveBeenCalledOnce();

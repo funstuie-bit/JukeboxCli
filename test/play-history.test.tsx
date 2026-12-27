@@ -1,17 +1,15 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import { mkdtemp, readFile, writeFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { cleanup, render } from "ink-testing-library";
+import { act, press, renderReady } from "./ink-input";
 import { PlayHistory } from "../src/player/history";
 import { trackFromUrl } from "../src/player/url";
 import { StoreContext } from "../src/ui/store";
 import { History } from "../src/ui/sections/History";
 import { Home } from "../src/ui/sections/Home";
 import { makeStore, makeFakeLibrary, makeFakePlayback } from "../scripts/fake-data";
-afterEach(cleanup);
 const stream = { ...trackFromUrl("https://example.com/song.mp3"), title: "Stream fixture", durationSec: 259 };
-const tick = () => new Promise(r => setTimeout(r, 50));
 
 it("keeps legacy history, persists allowlisted streams privately and retains them when local files disappear", async () => {
   const file = path.join(await mkdtemp(path.join(tmpdir(), "jukeboxcli-history-")), "history.json");
@@ -42,23 +40,18 @@ it("shows and replays a stream from History and Home without adding a library fi
   const history = PlayHistory.empty(); history.record(stream);
   const playTrack = vi.fn();
   const store = makeStore({ history, playTrack, playback: makeFakePlayback({ track: stream }), library: makeFakeLibrary([]), region: "content", rows: 40, contentWidth: 90 });
-  const view = render(<StoreContext.Provider value={store}><History /></StoreContext.Provider>);
+  const view = await renderReady(<StoreContext.Provider value={store}><History /></StoreContext.Provider>);
   expect(view.lastFrame()).toContain("Stream fixture");
   expect(view.lastFrame()).toContain("4:19");
-  await tick(); view.stdin.write("\r"); await tick();
-  expect(playTrack).toHaveBeenCalledWith(expect.objectContaining({ id: stream.id }), expect.any(Array));
-  view.unmount(); playTrack.mockClear();
-  const home = render(<StoreContext.Provider value={store}><Home /></StoreContext.Provider>);
+  await press(view, "\r"); expect(playTrack).toHaveBeenCalledWith(expect.objectContaining({ id: stream.id }), expect.any(Array));
+  await act(async () => { view.unmount(); }); playTrack.mockClear();
+  const home = await renderReady(<StoreContext.Provider value={store}><Home /></StoreContext.Provider>);
   expect(home.lastFrame()).toContain("Recent · Stream fixture");
-  await tick();
-  for (let i = 0; i < 6; i++) { home.stdin.write("\x1b[B"); await tick(); }
-  home.stdin.write("\r"); await tick();
-  expect(playTrack).toHaveBeenCalledWith(expect.objectContaining({ id: stream.id }));
+  for (let i = 0; i < 6; i++) { await press(home, "\x1b[B"); }
+  await press(home, "\r"); expect(playTrack).toHaveBeenCalledWith(expect.objectContaining({ id: stream.id }));
   expect(store.library.has(stream.id)).toBe(false);
-  home.unmount();
-  const remove = render(<StoreContext.Provider value={store}><History /></StoreContext.Provider>);
-  await tick(); remove.stdin.write("d"); await tick();
-  expect(remove.lastFrame()).toContain("Remove from history");
-  remove.stdin.write("y"); await tick();
-  expect(history.ids()).toEqual([]);
+  await act(async () => { home.unmount(); });
+  const remove = await renderReady(<StoreContext.Provider value={store}><History /></StoreContext.Provider>);
+  await press(remove, "d"); expect(remove.lastFrame()).toContain("Remove from history");
+  await press(remove, "y"); expect(history.ids()).toEqual([]);
 });

@@ -23,29 +23,24 @@ describe("sectionForDigit", () => {
 });
 
 describe("footerHints", () => {
-  it("lists source tabs for library and playlists sets view", () => {
+  it("lists source tabs and rename for library and playlists sets view", () => {
     for (const section of ["library", "playlists"] as const) {
       const keys = footerHints("content", section).map((h) => h.keys);
       expect(keys).toContain("[ ]");
       expect(keys).toContain("/");
+      expect(keys).toContain("t");
     }
   });
 
-  it("includes rename key for library and playlists", () => {
-    const libraryKeys = footerHints("content", "library").map((h) => h.keys);
-    expect(libraryKeys).toContain("t");
-
-    const playlistsKeys = footerHints("content", "playlists", "sets").map((h) => h.keys);
-    expect(playlistsKeys).toContain("t");
-
-    const songsKeys = footerHints("content", "playlists", "songs").map((h) => h.keys);
-    expect(songsKeys).toContain("t");
+  it("includes rename at explicit sets depth", () => {
+    expect(footerHints("content", "playlists", "sets").map(h => h.keys)).toContain("t");
   });
 
   it("drops set-only keys on playlists drill-down", () => {
     const keys = footerHints("content", "playlists", "songs").map((h) => h.keys);
     expect(keys).toContain("↵");
     expect(keys).toContain("esc");
+    expect(keys).toContain("t");
     expect(keys).toContain("/");
     expect(keys).not.toContain("[ ]");
   });
@@ -75,10 +70,5 @@ describe("footerHints", () => {
       const keys = footerHints("content", section).map((h) => h.keys);
       expect(keys).not.toContain("esc");
     }
-    // Songs depth keeps esc: there it steps back to the sets list.
-    const songsKeys = footerHints("content", "playlists", "songs").map(
-      (h) => h.keys,
-    );
-    expect(songsKeys).toContain("esc");
   });
 });
