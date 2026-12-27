@@ -1,4 +1,4 @@
-import { promises as fs } from "node:fs";
+import { promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
 import type { Library } from "./library";
 import { libId, type Track } from "./types";
@@ -26,6 +26,24 @@ export interface ReconcileResult {
   adopted: number;
   /** Ownerless tracks that inherited the owner of the folder they sit in. */
   healedOwners: number;
+}
+
+// An unmounted volume may expose an empty, readable mount point. Never
+// infer that the entire collection was removed from an empty listing. For
+// a single loose file, remember a positive observation so we can recognise
+// its deletion from the same directory later in this process.
+const lastSingle = new WeakMap<Library, { file: string; root: BigIntStats }>();
+
+async function confirmSingleDeletion(
+  library: Library,
+  dir: string,
+  file: string,
+): Promise<boolean> {
+  const seen = lastSingle.get(library);
+  if (!seen || seen.file !== file || path.dirname(file) !== path.resolve(dir)) return false;
+  const root = await fs.stat(dir, { bigint: true });
+  return root.dev === seen.root.dev && root.ino === seen.root.ino &&
+    root.mtimeNs > seen.root.mtimeNs;
 }
 
 /**
@@ -61,6 +79,19 @@ export async function reconcileLibrary(
       byBasename = await indexAudioByBasename(libraryDir, { requireComplete: true });
     } catch {
       return result(); // unavailable root or incomplete subtree, retry next scan
+    }
+    const tracks = library.all();
+    const single = tracks.length === 1 ? tracks[0]!.filePath : undefined;
+    if (byBasename.size > 0) {
+      lastSingle.delete(library);
+      if (single && path.dirname(single) === path.resolve(libraryDir) &&
+          byBasename.get(path.basename(single))?.includes(single)) {
+        const root = await fs.stat(libraryDir, { bigint: true }).catch(() => undefined);
+        if (root) lastSingle.set(library, { file: single, root });
+      }
+    } else if (tracks.length && (!single ||
+        !(await confirmSingleDeletion(library, libraryDir, single).catch(() => false)))) {
+      return result();
     }
     for (const paths of byBasename.values()) {
       for (const p of paths) existsCache.set(p, true);
@@ -158,9 +189,14 @@ export async function reconcileLibrary(
   // 2) Collapse duplicate songs among the survivors (all still on disk).
   //    Hand-added files never take part: the app manages what it downloaded,
   //    but it must never delete a file the user put there themselves.
-  for (const group of findDuplicates(
-    library.all().filter((t) => t.source !== "local"),
-  )) {
+  const groups = findDuplicates(library.all().filter((t) => t.source !== "local"));
+  const claims = new Map<string, number>();
+  if (groups.length) {
+    for (const t of library.all()) {
+      claims.set(t.filePath, (claims.get(t.filePath) ?? 0) + 1);
+    }
+  }
+  for (const group of groups) {
     const sorted = [...group.tracks].sort((a, b) =>
       a.addedAt.localeCompare(b.addedAt),
     );
@@ -169,6 +205,7 @@ export async function reconcileLibrary(
     for (const dup of sorted.slice(1)) {
       // A cached directory listing can age. Recheck the survivor before
       // removing anything, and never overwrite a concurrent replacement.
+      const beforeCheck = library.getVersion();
       if (!(await fileExists(keptPath)) || library.get(kept.id) !== kept) return result();
       if (library.get(dup.id) !== dup) continue;
       // Don't delete a file the kept copy also points to. Windows paths are
@@ -178,9 +215,23 @@ export async function reconcileLibrary(
         process.platform === "win32"
           ? dup.filePath.toLowerCase() === keptPath.toLowerCase()
           : dup.filePath === keptPath;
+      // Listing hits are only for discovery. Recheck both filesystem objects
+      // before unlinking, including aliases on case-insensitive volumes.
+      if (!sameAsKept && claims.get(dup.filePath) !== 1) continue;
+      if (byBasename && !byBasename.get(path.basename(dup.filePath))?.includes(dup.filePath)) continue;
+      try {
+        const [survivor, candidate] = await Promise.all([fs.lstat(keptPath), fs.lstat(dup.filePath)]);
+        if (library.getVersion() !== beforeCheck) return result();
+        if (!survivor.isFile() || !candidate.isFile() || !survivor.size ||
+            (kept.fileSize !== undefined && kept.fileSize !== survivor.size) ||
+            (dup.fileSize !== undefined && dup.fileSize !== candidate.size) ||
+            (!sameAsKept && survivor.dev === candidate.dev && survivor.ino === candidate.ino)) continue;
+      } catch {
+        return result();
+      }
       if (dup.filePath && !sameAsKept) {
         try {
-          await fs.rm(dup.filePath, { force: true });
+          await fs.unlink(dup.filePath);
           existsCache.set(dup.filePath, false);
           deletedFiles++;
         } catch {
