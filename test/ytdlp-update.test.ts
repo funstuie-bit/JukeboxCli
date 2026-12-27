@@ -4,7 +4,6 @@ import {
   isNewerVersion,
   parseLatestFromLocation,
   shouldCheck,
-  UPDATE_CHECK_INTERVAL_MS,
 } from "../src/bin/ytdlp-update";
 import { downloadVerified } from "../src/bin/ytdlp-fetch";
 import type { FetchImpl } from "../src/util/net";
@@ -70,9 +69,10 @@ describe("shouldCheck", () => {
   });
 
   it("respects the daily interval", () => {
-    expect(
-      shouldCheck({ checkedAt: now - UPDATE_CHECK_INTERVAL_MS - 1, channel: "stable" }, now),
-    ).toBe(true);
+    const yesterday = now - 24 * 60 * 60 * 1000;
+    expect(shouldCheck({ checkedAt: yesterday + 1, channel: "stable" }, now)).toBe(false);
+    expect(shouldCheck({ checkedAt: yesterday, channel: "stable" }, now)).toBe(true);
+    expect(shouldCheck({ checkedAt: yesterday - 1, channel: "stable" }, now)).toBe(true);
     expect(shouldCheck({ checkedAt: now - 60_000, channel: "stable" }, now)).toBe(false);
     expect(shouldCheck({ checkedAt: now - 60_000, channel: "stable" }, now, "nightly")).toBe(true);
   });
@@ -116,48 +116,35 @@ describe("fetchLatestVersion", () => {
 // --version is torn or antivirus-mangled, so it gets one delete-and-retry
 // before the friendly give-up.
 describe("downloadVerified", () => {
-  it("downloads once when the probe passes", async () => {
+  function verify(...probes: boolean[]) {
     const calls: string[] = [];
-    await downloadVerified(
+    const result = downloadVerified(
       "/tmp/yt-dlp",
       async () => void calls.push("download"),
       async () => {
         calls.push("probe");
-        return true;
+        return probes.shift() ?? false;
       },
       async () => void calls.push("remove"),
     );
+    return { calls, result };
+  }
+
+  it("downloads once when the probe passes", async () => {
+    const { calls, result } = verify(true);
+    await result;
     expect(calls).toEqual(["download", "probe"]);
   });
 
   it("deletes and re-downloads once when the first probe fails", async () => {
-    let probes = 0;
-    const calls: string[] = [];
-    await downloadVerified(
-      "/tmp/yt-dlp",
-      async () => void calls.push("download"),
-      async () => {
-        calls.push("probe");
-        return ++probes >= 2;
-      },
-      async () => void calls.push("remove"),
-    );
+    const { calls, result } = verify(false, true);
+    await result;
     expect(calls).toEqual(["download", "probe", "remove", "download", "probe"]);
   });
 
   it("throws plainly (and leaves no torn exe) when the retry also fails", async () => {
-    const calls: string[] = [];
-    await expect(
-      downloadVerified(
-        "/tmp/yt-dlp",
-        async () => void calls.push("download"),
-        async () => {
-          calls.push("probe");
-          return false;
-        },
-        async () => void calls.push("remove"),
-      ),
-    ).rejects.toThrow(/JukeboxCli downloaded yt-dlp, but verification failed: startup check failed/);
+    const { calls, result } = verify(false, false);
+    await expect(result).rejects.toThrow(/JukeboxCli downloaded yt-dlp, but verification failed: startup check failed/);
     expect(calls).toEqual([
       "download",
       "probe",

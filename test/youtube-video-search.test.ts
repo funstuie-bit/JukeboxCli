@@ -12,12 +12,16 @@ it("maps ordinary videos to stable watch URLs with metadata, and skips non-video
   for (const value of [null, {...video,type:"Channel"}, {...video,video_id:"invalid"}]) expect(youtubeVideoResult(value)).toBeNull();
 });
 it("uses general YouTube video search and continues through the same API", async () => {
-  const getContinuation = vi.fn(async () => ({ videos:[video],has_continuation:false }));
+  const second = { ...video, video_id: "lmnopqrstuv" };
+  const getContinuation = vi.fn(async () => ({ videos: [second], has_continuation: false }));
   api.search.mockResolvedValue({videos:[video],has_continuation:true,getContinuation});
   const page = await searchYouTubeVideos(" documentary ");
   expect(api.search).toHaveBeenCalledWith("documentary",{type:"video"});
-  expect(page.items).toHaveLength(1); const next = await page.more!();
-  expect(next.items).toHaveLength(1); expect(next.more).toBeUndefined();
+  expect(page.items.map(item => item.id)).toEqual([video.video_id]);
+  const next = await page.more!();
+  expect(getContinuation).toHaveBeenCalledTimes(1);
+  expect(next.items.map(item => item.id)).toEqual([second.video_id]);
+  expect(next.more).toBeUndefined();
 });
 it("refuses cancelled continuation and does not search empty input", async () => {
   const getContinuation=vi.fn(); const page=youtubeVideoPage({videos:[],has_continuation:true,getContinuation},"test");

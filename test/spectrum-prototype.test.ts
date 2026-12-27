@@ -77,7 +77,9 @@ describe("isolated spectrum prototype", () => {
     expect(mirror.every(row => row === [...row].reverse().join(""))).toBe(true);
     const outline = spectrumRows(values, 80, 7, values, "outline");
     expect(outline.join("\n")).toMatch(/[┌┐│└┘]/);
-    expect(Math.max(...outline.flatMap(row => [...row.matchAll(/─+/g)].map(match => match[0].length)))).toBeLessThan(20);
+    const runs = outline.flatMap(row => [...row.matchAll(/─+/g)].map(match => match[0].length));
+    expect(runs.length).toBeGreaterThan(0);
+    expect(Math.max(...runs)).toBeLessThan(20);
   });
   it("leaves missing, non-finite and sub-floor readings blank", () => {
     for (const values of [[], [NaN, Infinity, -Infinity], [-120, -66, -65]]) {

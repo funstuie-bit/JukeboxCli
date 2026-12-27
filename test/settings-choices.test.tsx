@@ -53,5 +53,4 @@ it("also retains keyboard preferences after toggling and returning from the shor
 it("displays the running JukeboxCli version in Settings", async () => {
   const view = await renderReady(<Harness />);
   expect(view.lastFrame()).toContain(`Settings · JukeboxCli v${pkg.version}`);
-  expect(view.lastFrame()).toContain(`v${pkg.version}`);
 });
