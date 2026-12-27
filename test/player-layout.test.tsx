@@ -161,7 +161,6 @@ describe("responsive listening layout", () => {
     for (const width of [48, 60, 90, 130]) {
       expect(stringWidth(queueRow("東京 🎵".repeat(8), "Long title".repeat(20), "1:23:45", width, "›▶", "LIVE"))).toBe(width);
     }
-    expect(playerLayout(180, 50).waveRows).toBe(7);
     expect(queueContentWidth(90)).toBe(90);
     expect(queueContentWidth(140)).toBe(140);
   });

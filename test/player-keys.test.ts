@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   handlePlayerMode,
   handlePlayerTransport,
@@ -25,7 +25,7 @@ describe("player-keys", () => {
     expect(shouldBlockPlayerSpace("none")).toBe(false);
   });
 
-  it("reports canControl only for mpv with a loaded track", async () => {
+  it("reports control for idle mpv and no control for external playback", async () => {
     const ext = new Playback(null, () => {});
     await ext.play(track("a"));
     expect(playerCanControl(ext)).toBe(false);
@@ -36,14 +36,21 @@ describe("player-keys", () => {
 
   it("handlePlayerTransport recognizes transport bindings", () => {
     const p = new Playback("mpv", () => {});
+    const next = vi.spyOn(p, "next").mockResolvedValue(undefined);
+    const seek = vi.spyOn(p, "seek").mockResolvedValue(undefined);
+    const pause = vi.spyOn(p, "togglePause").mockResolvedValue(undefined);
     expect(handlePlayerTransport(p, "n")).toBe(true);
+    expect(next).toHaveBeenCalledOnce();
     // j/l scrub and k pauses alongside space; ←/→ scrub too.
     expect(handlePlayerTransport(p, "j")).toBe(true);
     expect(handlePlayerTransport(p, "l")).toBe(true);
     expect(handlePlayerTransport(p, "", { leftArrow: true })).toBe(true);
     expect(handlePlayerTransport(p, "", { rightArrow: true })).toBe(true);
+    expect(seek.mock.calls).toEqual([[-15], [15], [-15], [15]]);
     expect(handlePlayerTransport(p, "k")).toBe(true);
+    expect(pause).toHaveBeenCalledOnce();
     expect(handlePlayerTransport(p, " ")).toBe(true);
+    expect(pause).toHaveBeenCalledTimes(2);
     expect(handlePlayerTransport(p, "q")).toBe(false);
   });
 

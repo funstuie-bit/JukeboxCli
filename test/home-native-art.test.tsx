@@ -56,7 +56,6 @@ it.each([
     expect(fixture.blocks).toHaveBeenCalledWith(recent.filePath, 8, 4, "cover");
     expect(fixture.blocks).toHaveBeenCalledWith("https://example.com/radio.png", 8, 4, "cover");
     const artworkRows = lines.map((line, y) => ({ line, y })).filter(row => row.y > heading && row.line.includes("▀"));
-    expect(artworkRows).toHaveLength(4);
     expect(artworkRows.map(row => row.line.match(/▀/g)?.length)).toEqual([16, 16, 16, 16]);
     expect(fixture.set).not.toHaveBeenCalled();
   }
