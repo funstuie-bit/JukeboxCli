@@ -11,9 +11,6 @@ import { spotifySearchQuery, makeSpotify } from "../src/sources/spotify/adapter"
 import { clearSpotifyTokenCache } from "../src/sources/spotify/token";
 import {
   parseSpotifyInput,
-  readPublicPlaylist,
-  readPublicAlbum,
-  readPublicTrack,
   readPublicEntity,
   clearSpotifyCache,
 } from "../src/sources/spotify/public";
@@ -159,7 +156,7 @@ describe("readPublicEntity (tokenless embed reader)", () => {
         ]),
       ),
     );
-    const pl = await readPublicPlaylist("PL123");
+    const pl = await readPublicEntity("playlist", "PL123");
     expect(pl.name).toBe("My Mix");
     expect(pl.tracks).toHaveLength(2);
     expect(pl.tracks[0]).toMatchObject({
@@ -178,8 +175,8 @@ describe("readPublicEntity (tokenless embed reader)", () => {
     fetchResilientMock.mockResolvedValue(
       okResponse(embedHtml("Cached", [{ id: "t1", title: "One" }])),
     );
-    await readPublicPlaylist("SAME");
-    await readPublicPlaylist("SAME"); // should hit the in-memory cache
+    await readPublicEntity("playlist", "SAME");
+    await readPublicEntity("playlist", "SAME"); // should hit the in-memory cache
     expect(fetchResilientMock).toHaveBeenCalledTimes(1);
   });
 
@@ -187,7 +184,7 @@ describe("readPublicEntity (tokenless embed reader)", () => {
     fetchResilientMock.mockResolvedValue(
       okResponse(embedHtml("An Album", [{ id: "a1", title: "Track" }])),
     );
-    await readPublicAlbum("ALB1");
+    await readPublicEntity("album", "ALB1");
     expect(fetchResilientMock.mock.calls[0]?.[0]).toBe(
       "https://open.spotify.com/embed/album/ALB1",
     );
@@ -195,7 +192,7 @@ describe("readPublicEntity (tokenless embed reader)", () => {
     fetchResilientMock.mockResolvedValue(
       okResponse(embedHtml("A Single", [{ id: "s1", title: "Hit" }])),
     );
-    const tr = await readPublicTrack("TRK1");
+    const tr = await readPublicEntity("track", "TRK1");
     expect(fetchResilientMock.mock.calls[1]?.[0]).toBe(
       "https://open.spotify.com/embed/track/TRK1",
     );

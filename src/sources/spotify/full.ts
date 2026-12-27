@@ -6,6 +6,7 @@
 // gracefully to the embed (up to 100 tracks), so a Spotify-side change can never
 // break downloading. All endpoints here are tokenless (no app keys, no cookies).
 
+import { mapLimit } from "../../util/map-limit";
 import { fetchResilient } from "../../util/net";
 import { recordPartial } from "../partials";
 import { gidFromId } from "./gid";
@@ -25,7 +26,7 @@ const META_CONCURRENCY = 10;
 /** The embed returns at most this many tracks; fewer means the whole list. */
 const EMBED_CAP = 100;
 
-function spHeaders(
+export function spHeaders(
   accessToken: string,
   clientId: string,
 ): Record<string, string> {
@@ -106,33 +107,10 @@ async function fetchTrackMeta(
   }
 }
 
-/** Map over items with bounded concurrency, preserving input order. */
-async function mapPool<T, R>(
-  items: T[],
-  limit: number,
-  fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const out = new Array<R>(items.length);
-  let cursor = 0;
-  const worker = async (): Promise<void> => {
-    while (cursor < items.length) {
-      const i = cursor++;
-      out[i] = await fn(items[i]!);
-    }
-  };
-  await Promise.all(
-    Array.from({ length: Math.min(limit, items.length) }, () => worker()),
-  );
-  return out;
-}
-
 /**
  * Read a public playlist's full track list with no login. Falls back to the
  * embed reader (up to 100 tracks) on any spclient failure, and records a
  * cut-short notice when it knows the true total but couldn't fetch every track.
- *
- * @param id - The Spotify playlist id.
- * @returns The playlist name and every track we could resolve, in order.
  */
 export async function readFullPlaylist(
   id: string,
@@ -155,7 +133,7 @@ export async function readFullPlaylist(
     const byUri = new Map<string, SpotifyPublicTrack>();
     for (const t of embed.tracks) byUri.set(`spotify:track:${t.id}`, t);
     const overflow = uris.filter((u) => !byUri.has(u));
-    const resolved = await mapPool(overflow, META_CONCURRENCY, (u) =>
+    const resolved = await mapLimit(overflow, META_CONCURRENCY, (u) =>
       fetchTrackMeta(u, headers),
     );
     overflow.forEach((u, i) => {
@@ -171,15 +149,18 @@ export async function readFullPlaylist(
       if (t) tracks.push(t);
     }
 
-    if (tracks.length < total) {
+    // A length-only or truncated response can have fewer usable items than
+    // the embed. Keep the more complete list and report its actual shortfall.
+    const result = tracks.length < embed.tracks.length ? embed : { id, name: embed.name, tracks };
+    if (result.tracks.length < total) {
       recordPartial({
         source: "spotify",
         title: embed.name,
-        got: tracks.length,
+        got: result.tracks.length,
         total,
       });
     }
-    return { id, name: embed.name, tracks };
+    return result;
   } catch {
     // spclient/token failed: degrade to the embed (up to 100). We can't know
     // whether more tracks exist, so we don't claim a total or a cut-short.
@@ -193,10 +174,6 @@ export async function readFullPlaylist(
  * at the cap we ask spclient for the real length (one request, no per-track
  * metadata). Any token/spclient failure degrades to the embed count, so it
  * never blocks and never claims more than we could see.
- *
- * @param id - The Spotify playlist id.
- * @param embedCount - How many tracks the embed returned (its capped count).
- * @returns The true total when we can read it, else the embed count.
  */
 export async function readPlaylistTotal(
   id: string,
