@@ -1,4 +1,5 @@
 import { execa } from "execa";
+import { ffmpegBinPath, ffprobeBinPath } from "../bin/ffmpeg-fetch";
 import { findOnPath } from "../util/exec";
 import { visualizerEnabled } from "../player/spectrum";
 import { promises as fs } from "node:fs";
@@ -12,8 +13,7 @@ export async function installationReport() {
   let config: Partial<Config> = {};
   try { config = JSON.parse(await fs.readFile(configFile, "utf8")) ?? {}; } catch { /* install defaults */ }
   const provider = ytDlpProvider(config.ytdlpProvider);
-  const tools = await Promise.all(["mpv", "ffmpeg", "ffprobe", "yt-dlp"].map(async name => {
-    const executable = name === "mpv" && process.env.SOUNDCLI_MPV ? process.env.SOUNDCLI_MPV : await findOnPath(name);
+  async function probe(name: string, executable: string | null) {
     if (!executable) return { name, ok: false, error: "Not on PATH" };
     // Python-based yt-dlp can start slowly on a cold installation.
     const timeout = name === "yt-dlp" ? 15000 : 5000;
@@ -26,7 +26,13 @@ export async function installationReport() {
         typeof failure?.exitCode === "number" ? `Exited with code ${failure.exitCode}` : "Could not start executable";
       return { name, ok: false, path: executable, error: reason };
     }
-  }));
+  }
+  const tools = await Promise.all(["mpv", "ffmpeg", "ffprobe", "yt-dlp"].map(async name =>
+    probe(name, name === "mpv" && process.env.SOUNDCLI_MPV ? process.env.SOUNDCLI_MPV : await findOnPath(name))));
+  if (process.env.JUKEBOXCLI_SYSTEM_TOOLS !== "1" && (!tools[1]?.ok || !tools[2]?.ok)) {
+    const pair = await Promise.all([probe("ffmpeg", ffmpegBinPath()), probe("ffprobe", ffprobeBinPath())]);
+    if (pair.every(tool => tool.ok)) tools.splice(1, 2, ...pair);
+  }
   let managedYtDlp: { path: string; version?: string; requestedChannel: string; error?: string } | undefined;
   let pendingYtDlp: { path: string; version: string } | undefined;
   if (provider === "managed") {

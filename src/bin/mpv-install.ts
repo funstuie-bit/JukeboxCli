@@ -37,9 +37,6 @@ export async function ensureMpvInstalled(
         ],
         { timeout: 300_000 },
       );
-    } else if (process.platform === "darwin") {
-      onStatus?.("setting up the player…");
-      await execa("brew", ["install", "mpv"], { timeout: 300_000 });
     } else {
       // Linux installs typically need sudo; skip auto-install and fall back.
       return null;

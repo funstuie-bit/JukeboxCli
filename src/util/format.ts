@@ -238,15 +238,7 @@ export function formatEtaShort(sec?: number): string {
 
 /** Human-readable transfer rate, e.g. "1.2 MB/s". */
 export function formatBytesPerSec(bytes?: number): string {
-  if (bytes === undefined || !Number.isFinite(bytes) || bytes <= 0) return "";
-  const units = ["B/s", "KB/s", "MB/s", "GB/s"];
-  let n = bytes;
-  let i = 0;
-  while (n >= 1024 && i < units.length - 1) {
-    n /= 1024;
-    i++;
-  }
-  return `${n.toFixed(n < 10 && i > 0 ? 1 : 0)} ${units[i]}`;
+  return formatSize(bytes, ["B/s", "KB/s", "MB/s", "GB/s"]);
 }
 
 /**
@@ -255,8 +247,11 @@ export function formatBytesPerSec(bytes?: number): string {
  * the next library scan stats them).
  */
 export function formatBytes(bytes?: number): string {
+  return formatSize(bytes, ["B", "KB", "MB", "GB", "TB"]);
+}
+
+function formatSize(bytes: number | undefined, units: string[]): string {
   if (bytes === undefined || !Number.isFinite(bytes) || bytes <= 0) return "";
-  const units = ["B", "KB", "MB", "GB", "TB"];
   let n = bytes;
   let i = 0;
   while (n >= 1024 && i < units.length - 1) {

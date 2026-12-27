@@ -76,6 +76,11 @@ function parseLine(line: string): { flag: string; value?: string } | null {
   const trimmed = line.trim();
   if (!trimmed || trimmed.startsWith("#")) return null;
 
+  // Values may contain quoted spaces. Never silently fold later options into a value.
+  const unquoted = trimmed.replace(/"([^"\\]|\\.)*"|'[^']*'/g, "value");
+  if (/\s--?[a-zA-Z]/.test(unquoted)) {
+    throw new Error("Use one yt-dlp option per line. Quote values containing option-like text.");
+  }
   // --flag value or -f value
   const spaceMatch = trimmed.match(/^(--?[\w-]+)\s+(.+)$/);
   if (spaceMatch) {
@@ -118,8 +123,6 @@ export async function importFromYtDlpConfig(filePath: string): Promise<ImportRes
     const pairs = parseConfigContent(content);
 
     for (const { flag, value } of pairs) {
-      // Some lines have multiple flags, e.g. "-f bestaudio --audio-format mp3"
-      // We split those. But for now, treat the line as a single unit.
       const mapping = MAPPABLE_FLAGS.find((m) => m.flags.includes(flag));
       if (mapping) {
         if (value !== undefined) {
@@ -136,11 +139,4 @@ export async function importFromYtDlpConfig(filePath: string): Promise<ImportRes
   }
 
   return result;
-}
-
-/** Detect if there's a yt-dlp config and offer to import it. */
-export async function detectAndImport(): Promise<ImportResult | null> {
-  const path = await findYtDlpConfig();
-  if (!path) return null;
-  return importFromYtDlpConfig(path);
 }
