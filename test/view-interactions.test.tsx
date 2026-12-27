@@ -156,7 +156,7 @@ it("avoids decoding a hidden player and renders elapsed time with a clean wavefo
 });
 
 it("reports fullscreen setup from commands and scopes S to player search", async () => {
-  const store = makeStore({ listRows: 24, cols: 130, pendingPlayerAction: "fullscreen", savedPlaylists: SavedPlaylistsStore.empty() });
+  const store = makeStore({ listRows: 24, cols: 130, pendingPlayerAction: "fullscreen", savedPlaylists: await SavedPlaylistsStore.load() });
   const save = vi.spyOn(store.savedPlaylists!, "saveQueue");
   const view = await renderReady(<StoreContext.Provider value={store}><NowPlaying /></StoreContext.Provider>, 130);
   expect(view.lastFrame()).toContain("Fixture needs installation");
