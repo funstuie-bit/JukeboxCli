@@ -80,7 +80,7 @@ it("repairs an unhealthy cached ffprobe and checks both downloads before stampin
   await expect(ff.ensureFfmpeg(undefined, fetcher, probe)).rejects.toThrow(/could not start/);
   expect(fetcher).toHaveBeenCalledTimes(2);
   await expect(fs.stat(stamp)).rejects.toMatchObject({ code: "ENOENT" });
-  const healthy = vi.fn(async () => {});
+  const healthy = vi.fn(async (_file: string) => {});
   await ff.ensureFfmpeg(undefined, fetcher, healthy);
   expect(healthy.mock.calls.map(call => call[0])).toEqual([ff.ffmpegBinPath(), ff.ffprobeBinPath()]);
   expect(JSON.parse(await fs.readFile(stamp, "utf8")).tag).toBe(ff.FFBIN_TAG);

@@ -23,7 +23,7 @@ describe("Radio Browser directory", () => {
 
   it("supports names, exact tags and country codes", async () => {
     const urls: URL[] = [];
-    const fetcher = async (input: URL | RequestInfo) => { urls.push(new URL(String(input))); return Response.json([]); };
+    const fetcher = async (input: Parameters<typeof fetch>[0]) => { urls.push(new URL(String(input))); return Response.json([]); };
     await searchRadioDirectory("NTS", signal(), fetcher);
     await searchRadioDirectory("tag:ambient", signal(), fetcher);
     await searchRadioDirectory("country:gb", signal(), fetcher);
@@ -55,7 +55,7 @@ describe("Radio Browser directory", () => {
 
   it("loads browsable tags and countries with station counts", async () => {
     const urls: URL[] = [];
-    const fetcher = async (input: URL | RequestInfo) => {
+    const fetcher = async (input: Parameters<typeof fetch>[0]) => {
       const url = new URL(String(input)); urls.push(url);
       return Response.json(url.pathname.endsWith("/tags")
         ? [{ name: "jazz", stationcount: 1134 }, { name: "Jazz", stationcount: 10 }, { name: "", stationcount: 2 }]

@@ -58,7 +58,7 @@ it.each([false, true])("Linux MPRIS2 serves metadata and methods (name taken %s)
     let buf = Buffer.alloc(0);
     let authed = false;
     conn.on("data", (chunk) => {
-      buf = Buffer.concat([buf, chunk]);
+      buf = Buffer.concat([buf, typeof chunk === "string" ? Buffer.from(chunk) : chunk]);
       if (!authed) {
         const nl = buf.indexOf("\r\n");
         if (nl < 0) return;
