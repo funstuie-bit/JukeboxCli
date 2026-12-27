@@ -333,13 +333,13 @@ describe("App player workflow", () => {
     await press(view, "/"); expect(view.lastFrame()).toContain("Search LRCLIB");
     await press(view, "\u0015"); await press(view, "plain remix n p l m ? 9");
     expect(view.lastFrame()).toContain("Search LRCLIB");
-    await press(view, "\r"); await new Promise(r => setTimeout(r, 500));
-    expect(view.lastFrame()).toContain("Fixture album");
+    await press(view, "\r");
+    await vi.waitFor(() => expect(view.lastFrame()).toContain("Fixture album"), { timeout: 5000 });
     await press(view, "\u001b[B"); await press(view, "\u001b[A"); await press(view, "\r");
-    await new Promise(r => setTimeout(r, 500)); expect(view.lastFrame()).toContain("› Manual fixture");
+    await vi.waitFor(() => expect(view.lastFrame()).toContain("› Manual fixture"), { timeout: 5000 });
     await press(view, "/"); await press(view, "\u0015"); await press(view, "slow"); await press(view, "\r");
     await new Promise(r => setTimeout(r, 500)); await press(view, "\u001b");
-    await new Promise(r => setTimeout(r, 500)); expect(view.lastFrame()).toContain("› Manual fixture");
+    await vi.waitFor(() => expect(view.lastFrame()).toContain("› Manual fixture"), { timeout: 5000 });
     await press(view, "O"); expect(view.lastFrame()).toContain("lyrics.ovh · plain only");
     await press(view, "\u0015"); await press(view, "invalid"); await press(view, "\r");
     expect(view.lastFrame()).toContain("Use Artist - Song");
