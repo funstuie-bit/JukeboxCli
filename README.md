@@ -158,7 +158,8 @@ in the [Linux install guide](docs/linux-install.md) and the
 - Shows sharp cover artwork in Ghostty, Kitty-compatible, iTerm2 and Sixel terminals, with text and block fallbacks elsewhere.
 - Runs a live visualiser by default on Mac and Linux, with six styles you can cycle using `v`.
 - Offers optional Mac and Linux fullscreen effects powered by projectM/MilkDrop presets.
-- Supports local LRC files and optional online lyrics.
+- Supports local LRC files and optional online lyrics. Playback updates reuse the
+  wrapped lyrics until the text, sync mode or panel width changes.
 - Downloads from YouTube and SoundCloud, and imports music from supported Spotify links.
 - Handles shuffle, repeat, queue editing and listening history. mpv supplies playback and macOS media-key support.
 
