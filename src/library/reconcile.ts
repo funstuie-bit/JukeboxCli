@@ -1,7 +1,8 @@
 import { promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
 import type { Library } from "./library";
-import { libId, type Track } from "./types";
+import { sameContents } from "./file-safety";
+import { localTrackId, type Track } from "./types";
 import {
   fileExists,
   fileSizeOf,
@@ -143,15 +144,23 @@ export async function reconcileLibrary(
       relinked++;
     };
 
-    // Pass 1 — same filename: a plain move or folder reorganize.
-    const stillMissing: Track[] = [];
-    for (const t of missing) {
-      const next = (byBasename.get(path.basename(t.filePath)) ?? []).find(
-        (p) => !claimed.has(p),
-      );
-      if (next) await relink(t, next);
-      else stillMissing.push(t);
-    }
+    // A match must be unique in both directions. A single orphan for
+    // two lost entries is just as ambiguous as two orphans for one entry.
+    const uniqueMatches = async <K>(
+      tracks: Track[], key: (t: Track) => K, files: Map<K, string[]>,
+    ): Promise<Track[]> => {
+      const counts = new Map<K, number>();
+      for (const t of tracks) counts.set(key(t), (counts.get(key(t)) ?? 0) + 1);
+      const unmatched: Track[] = [];
+      for (const t of tracks) {
+        const k = key(t);
+        const candidates = counts.get(k) === 1 ? files.get(k)?.filter(p => !claimed.has(p)) : undefined;
+        if (candidates?.length === 1) await relink(t, candidates[0]!);
+        else unmatched.push(t);
+      }
+      return unmatched;
+    };
+    const stillMissing = await uniqueMatches(missing, t => path.basename(t.filePath), byBasename);
 
     // Pass 2 — same content size: a rename (possibly + move). Only the
     // unclaimed "orphan" files are stat'd, and only when an entry with a
@@ -171,10 +180,7 @@ export async function reconcileLibrary(
         else bySize.set(size, [p]);
       }
       if (library.getVersion() !== beforeStats) return result();
-      for (const t of renameable) {
-        const next = bySize.get(t.fileSize!)?.find((p) => !claimed.has(p));
-        if (next) await relink(t, next);
-      }
+      await uniqueMatches(renameable, t => t.fileSize!, bySize);
     }
   }
 
@@ -226,6 +232,8 @@ export async function reconcileLibrary(
             (kept.fileSize !== undefined && kept.fileSize !== survivor.size) ||
             (dup.fileSize !== undefined && dup.fileSize !== candidate.size) ||
             (!sameAsKept && survivor.dev === candidate.dev && survivor.ino === candidate.ino)) continue;
+        if (!sameAsKept && !(await sameContents(keptPath, dup.filePath))) continue;
+        if (library.getVersion() !== beforeCheck) return result();
       } catch {
         return result();
       }
@@ -266,6 +274,7 @@ export async function reconcileLibrary(
     const claimed = new Set(library.all().map((t) => t.filePath));
     const beforeAdoptions = library.getVersion();
     const adoptions: Track[] = [];
+    const reserved = new Set<string>();
     for (const paths of byBasename.values()) {
       for (const p of paths) {
         if (claimed.has(p)) continue;
@@ -278,11 +287,8 @@ export async function reconcileLibrary(
           continue;
         }
         const rel = path.relative(libraryDir, p);
-        // Ids are path-derived; if a moved track still holds this id (a new
-        // file appeared at its old spot), salt with the size so the adoption
-        // never overwrites the survivor's entry.
-        let id = libId("local", rel);
-        if (library.get(id)) id = libId("local", `${rel}#${stat.size}`);
+        const id = localTrackId(rel, key => reserved.has(key) || !!library.get(key));
+        reserved.add(id);
         adoptions.push({
           id,
           source: "local",
@@ -336,12 +342,10 @@ export async function reconcileLibrary(
       const [owner] = owners;
       for (const t of members) {
         if (t.owner) continue;
-        // Merge onto the live entry so a concurrent upsert isn't clobbered.
-        const live = library.get(t.id) ?? t;
         heals.push({
-          ...live,
+          ...t,
           owner,
-          playlist: playlistFromPath(live.filePath, libraryDir, owner),
+          playlist: playlistFromPath(t.filePath, libraryDir, owner),
         });
       }
     }

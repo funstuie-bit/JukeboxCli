@@ -3,6 +3,7 @@ import path from "node:path";
 import type { Config } from "../config/config";
 import type { Library } from "./library";
 import { SOURCE_LABELS, libId } from "./types";
+import { entryAt } from "./file-safety";
 import { fileExists } from "./drift";
 import { ownerFromHandle } from "../sources/handle";
 import { sanitizeName } from "../ytdlp/args";
@@ -36,9 +37,8 @@ export async function migrateOwnerLayout(
     // Hand-added local files aren't ours to relocate at all.
     if (t.source === "spotify" || t.source === "local") continue;
 
-    // Already-owned tracks are post-migration (downloads write the owner and the
-    // canonical path), so only legacy ownerless tracks ever need relocating.
-    const wasOwnerless = !t.owner;
+    // Only legacy tracks and explicitly pending moves need relocating.
+    const needsMove = !t.owner || t.pendingOwnerMove;
 
     let owner = t.owner;
     if (!owner) {
@@ -54,9 +54,11 @@ export async function migrateOwnerLayout(
     // dropping the track from the index with its file orphaned on disk.
     const newId = libId(t.source, t.sourceTrackId, owner);
     const idChanged = newId !== t.id;
-    const backfillOnly = async (): Promise<void> => {
+    const backfillOnly = async (pendingOwnerMove = false): Promise<void> => {
+      if (idChanged || !t.owner || Boolean(t.pendingOwnerMove) !== pendingOwnerMove) {
+        await library.upsert({ ...t, id: newId, owner, pendingOwnerMove: pendingOwnerMove || undefined });
+      }
       if (idChanged) {
-        await library.upsert({ ...t, id: newId, owner });
         await library.remove(t.id);
         backfilled++;
       }
@@ -64,7 +66,7 @@ export async function migrateOwnerLayout(
 
     // Don't drag an already-migrated track back to the canonical layout: respect
     // wherever the user has since moved it (reconcile re-links moves instead).
-    if (!wasOwnerless) {
+    if (!needsMove) {
       await backfillOnly();
       continue;
     }
@@ -73,7 +75,7 @@ export async function migrateOwnerLayout(
     // else (changed libraryDir, cross-drive leftovers) gets the owner stamp
     // but stays where it is.
     const rel = path.relative(config.libraryDir, t.filePath);
-    const inside = rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+    const inside = rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 
     const canonical = path.join(
       config.libraryDir,
@@ -93,18 +95,16 @@ export async function migrateOwnerLayout(
       await backfillOnly();
       continue;
     }
-    if (await fileExists(canonical, existsCache)) {
-      // Never overwrite (fs.rename replaces existing files on Windows).
-      await backfillOnly();
-      continue;
-    }
-
     try {
       await fs.mkdir(path.dirname(canonical), { recursive: true });
+      if (await entryAt(canonical)) {
+        await backfillOnly(true);
+        continue;
+      }
       await fs.rename(t.filePath, canonical);
       existsCache?.set(t.filePath, false);
       existsCache?.set(canonical, true);
-      await library.upsert({ ...t, id: newId, owner, filePath: canonical });
+      await library.upsert({ ...t, id: newId, owner, pendingOwnerMove: undefined, filePath: canonical });
       if (idChanged) {
         await library.remove(t.id);
         backfilled++;
@@ -114,7 +114,7 @@ export async function migrateOwnerLayout(
       // folder if this was its last file.
       await fs.rmdir(path.dirname(t.filePath)).catch(() => {});
     } catch {
-      await backfillOnly();
+      await backfillOnly(true);
     }
   }
 

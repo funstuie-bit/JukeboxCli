@@ -76,14 +76,14 @@ describe("convert: ffmpeg arguments", () => {
       await convertTracks([trackAt("/x/Song.webm")], format, { exec });
       expect(calls.length).toBe(1);
       expect(calls[0]).toEqual([
-        "-y",
+        "-n",
         "-i",
         "/x/Song.webm",
         ...encoder,
         ...art,
         "-f",
         muxer,
-        "/x/Song." + format + ".tmp",
+        expect.stringMatching(new RegExp(`^/x/Song[.]${format}[.][a-f0-9-]+[.]tmp$`)),
       ]);
     });
   }
