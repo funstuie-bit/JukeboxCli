@@ -12,6 +12,8 @@ export interface MoveProgress {
 export interface MoveResult {
   movedFiles: number;
   totalFiles: number;
+  /** Successful regular-file transfers, keyed by normalized source path. */
+  movedPaths: ReadonlyMap<string, string>;
   /** Paths that could not be moved; they stay behind in the old folder. */
   failures: string[];
 }
@@ -19,6 +21,10 @@ export interface MoveResult {
 export interface MoveOptions {
   /** Explicit user consent to replace conflicting files. */
   overwrite?: boolean;
+  /** Refuse to switch roots when indexed files are unavailable. */
+  indexedTracks?: readonly Track[];
+  /** Runs once after source checks, before moving the first entry. */
+  onReady?: () => void;
   onProgress?: (p: MoveProgress) => void;
   /** Injectable so tests can force the cross-device (EXDEV) fallback. */
   rename?: (from: string, to: string) => Promise<void>;
@@ -89,12 +95,13 @@ function checkRoots(oldRoot: string, newRoot: string): string | null {
 }
 
 /** Count the files under `p` (a file counts as 1, dirs recurse). */
-async function countFiles(p: string): Promise<number> {
+async function countFiles(p: string, files: string[]): Promise<number> {
   const stat = await fs.lstat(p);
+  if (stat.isFile()) files.push(p);
   if (!stat.isDirectory()) return 1;
   const entries = await fs.readdir(p, { withFileTypes: true });
   let n = 0;
-  for (const e of entries) n += await countFiles(path.join(p, e.name));
+  for (const e of entries) n += await countFiles(path.join(p, e.name), files);
   return n;
 }
 
@@ -113,7 +120,8 @@ export async function moveLibraryDir(
   opts: MoveOptions = {},
 ): Promise<MoveResult> {
   const rename = opts.rename ?? ((from: string, to: string) => fs.rename(from, to));
-  const result: MoveResult = { movedFiles: 0, totalFiles: 0, failures: [] };
+  const movedPaths = new Map<string, string>();
+  const result: MoveResult = { movedFiles: 0, totalFiles: 0, movedPaths, failures: [] };
   const tick = (): void =>
     opts.onProgress?.({
       movedFiles: result.movedFiles,
@@ -127,17 +135,48 @@ export async function moveLibraryDir(
   try {
     entries = await fs.readdir(oldRoot, { withFileTypes: true });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") result.failures.push(oldRoot);
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" && !opts.indexedTracks?.length) {
+      opts.onReady?.(); // First use, before any music has been saved.
+    } else {
+      result.failures.push(oldRoot);
+    }
     return result;
   }
 
-  // Count first so the progress label can show "Moving N/M" from tick one.
-  const counts = new Map<string, number>();
+  // Snapshot actual regular files for whole-directory renames. Destination
+  // existence alone cannot distinguish our moves from unrelated recordings.
+  const trees = new Map<string, { count: number; files: string[] }>();
+  const pending = new Set(opts.indexedTracks?.filter(t => isWithin(oldRoot, t.filePath))
+    .map(t => path.resolve(t.filePath)));
   for (const e of entries) {
-    const src = path.join(oldRoot, e.name);
-    counts.set(e.name, await countFiles(src).catch(() => 0));
-    result.totalFiles += counts.get(e.name)!;
+    const files: string[] = [];
+    const count = await countFiles(path.join(oldRoot, e.name), files).catch(() => 0);
+    trees.set(e.name, { count, files });
+    for (const file of files) pending.delete(path.resolve(file));
+    result.totalFiles += count;
   }
+  // Only accept a case variant if the volume itself resolves it to an
+  // observed file. A case-sensitive Mac volume can hold both A.mp3 and a.mp3.
+  const aliases = new Map<string, string>();
+  if (foldsCase && pending.size) {
+    const observed = new Set(Array.from(trees.values()).flatMap(tree => tree.files));
+    const root = await fs.realpath(oldRoot);
+    for (const file of pending) {
+      const resolved = await fs.realpath(file).catch(() => null);
+      if (!resolved) break;
+      const source = path.join(oldRoot, path.relative(root, resolved));
+      if (!observed.has(source) || !samePath(file, source)) break;
+      aliases.set(file, path.resolve(source));
+      pending.delete(file);
+    }
+  }
+  // Even an empty, readable mount point can mean the volume is offline.
+  // Switching roots would let the next scan relink missing songs by name.
+  if (pending.size) {
+    result.failures.push(oldRoot);
+    return result;
+  }
+  opts.onReady?.();
   tick();
 
   /** Copy+delete one file or dir, recursing; the slow but universal path. */
@@ -197,7 +236,12 @@ export async function moveLibraryDir(
     result.movedFiles++;
     tick();
     // The copy landed; a stuck source file is a leftover, not a lost move.
-    await fs.rm(src, { force: true }).catch(() => result.failures.push(src));
+    try {
+      await fs.rm(src);
+      if (stat.isFile()) movedPaths.set(path.resolve(src), dst);
+    } catch {
+      result.failures.push(src);
+    }
   }
 
   for (const e of entries) {
@@ -211,44 +255,36 @@ export async function moveLibraryDir(
         continue;
       }
       await rename(src, dst);
-      result.movedFiles += counts.get(e.name) ?? 0;
+      const tree = trees.get(e.name)!;
+      for (const file of tree.files) {
+        movedPaths.set(path.resolve(file), path.join(dst, path.relative(src, file)));
+      }
+      result.movedFiles += tree.count;
       tick();
     } catch {
       await moveTree(src, dst);
     }
   }
 
+  for (const [alias, source] of aliases) {
+    const moved = movedPaths.get(source);
+    if (moved) movedPaths.set(alias, moved);
+  }
   await fs.rmdir(oldRoot).catch(() => {}); // only removes if emptied
   return result;
 }
 
-/**
- * Re-point tracks that lived under `oldRoot` to `newRoot`, keeping the same
- * relative layout. A track is only retargeted when its file actually exists
- * at the new path: a file the move failed to carry keeps its still-valid old
- * path, so nothing gets pruned by the next scan. Returns changed tracks only.
- */
+/** Only retarget files confirmed by this move, never skipped collisions. */
 export async function retargetTracks(
   tracks: readonly Track[],
-  oldRoot: string,
-  newRoot: string,
+  result: MoveResult,
 ): Promise<Track[]> {
-  // Fold-aware prefix check ending at a separator boundary (displayPath's
-  // idiom): path.relative would miss case-variant paths on darwin, and the
-  // slice keeps the track's original casing for the rebuilt path.
-  const root = oldRoot.replace(/[\\/]+$/, "");
-  const foldedRoot = foldPath(root);
   const changed: Track[] = [];
   for (const t of tracks) {
-    if (!foldPath(t.filePath).startsWith(foldedRoot)) continue;
-    const boundary = t.filePath[root.length];
-    if (boundary !== "/" && boundary !== "\\") continue;
-    const rel = t.filePath.slice(root.length + 1);
-    if (!rel) continue;
-    const candidate = path.join(newRoot, rel);
+    const candidate = result.movedPaths.get(path.resolve(t.filePath));
+    if (!candidate) continue;
     try {
-      if (await entryAt(t.filePath)) continue; // skipped collision or leftover
-      await fs.access(candidate);
+      if (await entryAt(t.filePath) || !(await entryAt(candidate))?.isFile()) continue;
     } catch {
       continue;
     }
