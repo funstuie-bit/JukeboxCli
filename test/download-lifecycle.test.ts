@@ -23,7 +23,8 @@ if (!process.argv.includes('!is_live') || !process.argv.includes('--break-match-
 if (process.argv.at(-1) === 'fixture:live') {
   process.exit(101); // --print can suppress the explanatory stdout line
 } else if (process.argv.at(-1) === 'fixture:finite') {
-  console.log('SCMETA\\tfixture\\tFinite track\\tNA\\tArtist\\tNA\\t10\\tArtist\\thttps://example.com/track\\tSingles\\tm4a\\t/tmp/finite.m4a\\tNA');
+  if (!process.argv.some(arg => arg.startsWith('after_move:SCMETA\\t%(.{') && arg.endsWith('})j'))) process.exit(2);
+  console.log('SCMETA\\t' + JSON.stringify({ id: 'fixture', title: 'Finite\\ttrack\\npart two', artist: 'Artist', duration: 10, filepath: '/tmp/finite.m4a' }));
 } else {
   const child = spawn(process.execPath, ['-e', "process.on('SIGTERM',()=>{}); setInterval(()=>{},100); console.log('ready')"], {stdio:['ignore','pipe','inherit']});
   child.stdout.once('data', () => fs.writeFileSync(process.env.JUKEBOX_TEST_PIDS, JSON.stringify({root:process.pid, helper:child.pid})));
@@ -48,7 +49,7 @@ async function alive(pid: number) {
 it("reports a filtered live stream instead of treating it as already saved; finite media still completes", async () => {
   await setup();
   await expect(downloadTrack({ url: "fixture:live", config: defaultConfig, sourceLabel: "YouTube" })).rejects.toThrow("Live streams cannot be downloaded");
-  await expect(downloadTrack({ url: "fixture:finite", config: defaultConfig, sourceLabel: "YouTube" })).resolves.toMatchObject({ status: "downloaded", meta: { id: "fixture", title: "Finite track" } });
+  await expect(downloadTrack({ url: "fixture:finite", config: defaultConfig, sourceLabel: "YouTube" })).resolves.toMatchObject({ status: "downloaded", meta: { id: "fixture", title: "Finite\ttrack\npart two", filepath: "/tmp/finite.m4a", duration: 10 } });
 });
 it.skipIf(process.platform === "win32")("cancel kills a resistant helper in its own group, leaving unrelated playback alone", async () => {
   const { pidfile } = await setup();
