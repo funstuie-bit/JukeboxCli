@@ -1,6 +1,7 @@
 import { LIVE_DOWNLOAD_ERROR } from "../../ytdlp/live";
 import { usePalette } from "../palette";
 import stringWidth from "string-width";
+import { fitCells } from "../cells";
 import { useEffect, useRef, useState } from "react";
 import { Box, Text } from "ink";
 import { useActionInput as useInput } from "../hooks/useActionInput";
@@ -310,16 +311,8 @@ export function videoRow(item: import("../../sources/music").MusicResult, width:
 }
 
 function clipCells(text: string, width: number): string {
-  if (width <= 0) return "";
-  if (stringWidth(text) <= width) return text;
-  let value = "";
-  for (const { segment } of new Intl.Segmenter().segment(text)) {
-    if (stringWidth(value + segment) > width - 1) break;
-    value += segment;
-  }
-  return value + "…";
+  return fitCells(text, width, { ellipsis: true });
 }
 function padColumn(text: string, width: number): string {
-  const value = clipCells(text, width - 1);
-  return value + " ".repeat(Math.max(0, width - stringWidth(value)));
+  return fitCells(text, width - 1, { ellipsis: true, pad: true }) + " ";
 }
