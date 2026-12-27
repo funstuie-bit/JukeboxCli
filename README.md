@@ -160,6 +160,7 @@ in the [Linux install guide](docs/linux-install.md) and the
 - Offers optional Mac and Linux fullscreen effects powered by projectM/MilkDrop presets.
 - Supports local LRC files and optional online lyrics.
 - Downloads from YouTube and SoundCloud, and imports music from supported Spotify links.
+  When you add several playlists, the download queue reuses its duplicate checks as each list arrives.
 - Handles shuffle, repeat, queue editing and listening history. mpv supplies playback and macOS media-key support.
 
 [What's different?](docs/whats-different.md) covers what I added to soundcli, the
