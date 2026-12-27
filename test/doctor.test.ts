@@ -14,7 +14,7 @@ it("allows bounded cold yt-dlp startup while keeping other probes short", async 
   vi.mocked(execa).mockResolvedValue({ stdout: "fixture version" } as never);
   const report = await installationReport();
   expect(report.ok).toBe(true);
-  expect(report.toolsMode).toContain("managed");
+  expect(report.toolsMode).toBe("system-managed tools (no app downloads/updates)");
   expect(execa).toHaveBeenCalledWith("/fixture/yt-dlp", ["--version"], { timeout: 15000 });
   expect(execa).toHaveBeenCalledWith("/fixture/ffmpeg", ["-version"], { timeout: 5000 });
 });
