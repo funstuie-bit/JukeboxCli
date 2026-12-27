@@ -26,7 +26,6 @@ export type RepeatMode = "off" | "all" | "one";
 export interface PlaybackState {
   audioDetails?: AudioDetails;
   chapters?: Chapter[];
-  chapter?: number;
   mediaTracks?: MediaTrack[];
   subVisible?: boolean;
   onTop?: boolean;
@@ -34,7 +33,6 @@ export interface PlaybackState {
   sleepTimer?: { mode: "minutes" | "track" | "album"; remaining?: number };
   speed?: number;
   replayGain?: ReplayGainMode;
-  loudnessNorm?: boolean;
   notice?: string;
   mode?: PlaybackMode;
   continuationStatus?: string;
@@ -48,7 +46,6 @@ export interface PlaybackState {
   engine: Engine;
   mpvAvailable: boolean;
   repeat: RepeatMode;
-  /** Whether the list is being played in a shuffled order. */
   shuffle?: boolean;
   /** True while a file is loading (mpv engine only). */
   loading?: boolean;
@@ -67,11 +64,6 @@ export interface PlaybackState {
 
 export type Opener = (file: string) => void;
 
-function defaultOpener(file: string): void {
-  openPath(file);
-}
-
-/** Clamp a volume into the valid 0..100 range as an integer. */
 function clampVolume(v: number): number {
   if (Number.isNaN(v)) return 0;
   return Math.max(0, Math.min(100, Math.round(v)));
@@ -133,18 +125,13 @@ export class Playback extends EventEmitter {
   setSponsorBlock(cfg: SponsorBlockConfig, fetcher?: typeof fetchSponsorSegments): void {
     this.sponsorBlock = validSponsorBlock(cfg);
     if (fetcher) this.sponsorFetcher = fetcher;
-    if (!this.sponsorBlock.enabled) {
-      this.sponsorAbort?.abort();
-      this.activeSegments = [];
-      this.skippedSegmentIds.clear();
-      this.update({ lastSkippedSegment: undefined });
-    } else if (this.state.track) {
-      this.loadSponsorSegments(this.state.track);
-    }
+    this.loadSponsorSegments(this.state.track);
+    if (!this.sponsorBlock.enabled) this.update({ lastSkippedSegment: undefined });
   }
   private loadSponsorSegments(track: Track | null): void {
     this.sponsorAbort?.abort();
     this.activeSegments = [];
+    this.pendingSkip = undefined;
     this.skippedSegmentIds.clear();
     if (!this.sponsorBlock.enabled || !track) return;
     const vid = youtubeVideoId(track);
@@ -157,13 +144,26 @@ export class Playback extends EventEmitter {
       this.activeSegments = segments;
     }).catch(() => {});
   }
-  private checkSponsorSkip(posSec: number): void {
-    if (!this.sponsorBlock.enabled || !this.activeSegments.length || this.state.paused || this.state.loading) return;
+  private pendingSkip?: SkipSegment;
+  private checkSponsorSkip(posSec: number): void | Promise<void> {
+    if (!this.sponsorBlock.enabled || !this.activeSegments.length || this.pendingSkip || !this.mpv ||
+        !this.state.seekable || !this.state.track || isLive(this.state.track) || this.state.paused || this.state.loading) return;
     const hit = this.activeSegments.find(s => !this.skippedSegmentIds.has(s.uuid) && posSec >= s.start && posSec < s.end - 0.5);
-    if (!hit) return;
-    this.skippedSegmentIds.add(hit.uuid);
-    this.update({ lastSkippedSegment: hit, notice: `Skipped ${hit.category} (undo in ^K)` });
-    void this.seekTo(hit.end);
+    if (hit) return this.skipSegment(hit);
+  }
+  private async skipSegment(hit: SkipSegment): Promise<void> {
+    const request = this.playRequest;
+    this.pendingSkip = hit;
+    try {
+      await this.seekTo(hit.end);
+      if (request !== this.playRequest || !this.activeSegments.includes(hit)) return;
+      this.skippedSegmentIds.add(hit.uuid);
+      this.update({ lastSkippedSegment: hit, notice: `Skipped ${hit.category} (undo in ^K)` });
+    } catch {
+      // A rejected seek leaves the segment eligible for a later position update.
+    } finally {
+      if (this.pendingSkip === hit) this.pendingSkip = undefined;
+    }
   }
   async undoSponsorSkip(): Promise<void> {
     const seg = this.state.lastSkippedSegment;
@@ -202,7 +202,6 @@ export class Playback extends EventEmitter {
     const next = enabled === true;
     await this.mpv?.setLoudnessNorm?.(next);
     this.loudnessNorm = next;
-    this.update({ loudnessNorm: next });
   }
   async setSpeed(value: number): Promise<void> {
     const next = validPlaybackSpeed(value);
@@ -234,7 +233,13 @@ export class Playback extends EventEmitter {
     clearTimeout(this.sleepTimeout);
     void this.restoreFadeVolume();
     this.update({ sleepTimer: mode === "off" ? undefined : { mode, ...(mode === "minutes" ? { remaining: minutes * 60 } : {}) } });
-    if (mode === "track" || mode === "album") this.cancelPrefetch();
+    if (mode === "track" || mode === "album") {
+      this.cancelPrefetch();
+      // An already appended entry survives aborting the resolver.
+      void this.mpv?.clearNext().catch(() => {
+        if (this.state.sleepTimer?.mode === mode) this.update({ notice: "Could not clear the next track in mpv" });
+      });
+    }
     if (mode !== "minutes") return;
     this.sleepDeadline = Date.now() + minutes * 60_000;
     const FADE_SEC = 10;
@@ -358,7 +363,7 @@ export class Playback extends EventEmitter {
   private prefetchToken = 0;
   private prepared: { token: number; index: number; track: Track; media: ResolvedMedia; withoutCookies: boolean } | null = null;
 
-  constructor(mpvPath: string | null, opener: Opener = defaultOpener, private readonly resolver?: MediaResolver) {
+  constructor(mpvPath: string | null, opener: Opener = openPath, private readonly resolver?: MediaResolver) {
     super();
     this.mpvPath = mpvPath;
     this.opener = opener;
@@ -379,7 +384,6 @@ export class Playback extends EventEmitter {
       canControl: engine === "mpv",
       speed: 1,
       replayGain: "off",
-      loudnessNorm: false,
     };
   }
 
@@ -451,11 +455,7 @@ export class Playback extends EventEmitter {
     // Restore never opens an external application or starts audible playback.
     // Remote restoration is lazy: offline launch remains usable and silent.
     if (index >= 0 && this.mpvPath && !isStream(list[index]!)) {
-      await this.play(list[index]!, list, index, true);
-      if (this.mpv && this.state.engine === "mpv") {
-        await this.mpv.seekAbsolute(s.position).catch(() => {});
-        this.update({ position: s.position, paused: true });
-      }
+      await this.play(list[index]!, list, index, true, false, "audio", s.position);
     }
   }
 
@@ -637,7 +637,6 @@ export class Playback extends EventEmitter {
     });
     m.on("property", (name: string, data: unknown) => {
       if (name === "chapter-list") { const chapters = validChapters(data); this.update({ chapters: chapters.length ? chapters : this.resolvedChapters }); return; }
-      if (name === "chapter") { this.update({ chapter: typeof data === "number" && data >= 0 ? data : undefined }); return; }
       if (name === "track-list") { this.update({ mediaTracks: validMediaTracks(data) }); return; }
       if (name === "sub-visibility" && typeof data === "boolean") { this.update({ subVisible: data }); return; }
       if (name === "ontop" && typeof data === "boolean") { this.update({ onTop: data }); return; }
@@ -652,7 +651,7 @@ export class Playback extends EventEmitter {
         this.update({ audioDetails: details }); return;
       }
       if (name === "time-pos" && typeof data === "number") {
-        this.checkSponsorSkip(data);
+        void this.checkSponsorSkip(data);
         const pos = Math.floor(data);
         if (pos !== this.state.position) this.update({ position: pos });
       } else if (name === "duration" && typeof data === "number" && Number.isFinite(data) && data > 0 && !isLive(this.state.track)) {
@@ -683,7 +682,7 @@ export class Playback extends EventEmitter {
       this.prepared = null;
       this.resolvedChapters = next.media.chapters ?? [];
       this.update({ track: next.track, index: next.index, position: 0,
-        chapters: this.resolvedChapters, chapter: undefined, mediaTracks: [], lastSkippedSegment: undefined,
+        chapters: this.resolvedChapters, mediaTracks: [], lastSkippedSegment: undefined,
         mode: "audio", duration: next.track.durationSec ?? 0, loading: false, engine: "mpv", canControl: true, error: undefined, cookieRetryAvailable: false, withoutCookies: next.withoutCookies,
         broadcastTitle: undefined, seekable: undefined });
       this.loadSponsorSegments(next.track);
@@ -711,7 +710,6 @@ export class Playback extends EventEmitter {
     return m;
   }
 
-  /** Rebuild the play order to match the current list and shuffle setting. */
   private rebuildOrder(): void {
     const len = this.state.list.length;
     if (this.state.shuffle) {
@@ -763,7 +761,9 @@ export class Playback extends EventEmitter {
               await this.play(this.state.list[firstIndex]!, this.state.list, firstIndex);
               return;
             }
-          } catch { /* fall through to stop cleanly */ }
+          } catch {
+            if (request !== this.playRequest) return;
+          }
         }
       }
       // Nothing left to play. Clear cleanly so the now-playing bar returns to
@@ -778,7 +778,6 @@ export class Playback extends EventEmitter {
       decision === this.state.index && this.state.withoutCookies === true);
   }
 
-  /** Cycle repeat: off → all (loop the list) → one (lock current track) → off. */
   cycleRepeat(): void {
     const next: RepeatMode =
       this.state.repeat === "off"
@@ -822,7 +821,7 @@ export class Playback extends EventEmitter {
   async play(track: Track, list: Track[] = [track], index = -1, startPaused = false, fresh = false, mode: PlaybackMode = "audio", startPosition = 0, withoutCookies = false): Promise<void> {
     this.autoAdvanceBlocked = false;
     this.resolvedChapters = [];
-    this.update({ notice: undefined, audioDetails: undefined, chapters: [], chapter: undefined, mediaTracks: [], lastSkippedSegment: undefined });
+    this.update({ notice: undefined, audioDetails: undefined, chapters: [], mediaTracks: [], lastSkippedSegment: undefined });
     this.loadSponsorSegments(track);
     const request = ++this.playRequest;
     this.resolving?.abort();
@@ -843,7 +842,6 @@ export class Playback extends EventEmitter {
       if (this.backStack.length > 500) this.backStack.shift();
     }
     this.state = { ...this.state,
-      track,
       mode,
       list,
       index: safeIdx,
@@ -855,7 +853,7 @@ export class Playback extends EventEmitter {
       seekable: undefined, broadcastTitle: undefined,
     };
     if (newList) this.rebuildOrder();
-    this.update({});
+    this.update({ track });
 
     const m = this.ensureMpv();
     if (m) {
@@ -868,9 +866,11 @@ export class Playback extends EventEmitter {
         this.applyMetadata(this.state.index, media);
         const load = async (resolved: ResolvedMedia) => {
           this.resolvedChapters = resolved.chapters ?? [];
-          const effectiveSpeed = isLive(track) ? 1 : this.preferredSpeed;
+          const effectiveSpeed = isLive(this.state.track) ? 1 : this.preferredSpeed;
           await m.setSpeed?.(effectiveSpeed)?.catch(() => {});
+          if (request !== this.playRequest) return;
           this.update({ chapters: this.resolvedChapters, speed: effectiveSpeed });
+          if (request !== this.playRequest) return;
           await m.loadMedia({ ...resolved, mode, startPosition }, startPaused);
           if (request !== this.playRequest) return;
           if (mode === "video" && !(await m.command(["get_property", "vid"]))) throw new StreamResolutionError("no-video");
@@ -969,11 +969,8 @@ export class Playback extends EventEmitter {
     }
     if (!this.mpv) {
       const index = this.state.index >= 0 ? this.state.index : this.order[0];
-      const position = this.state.position;
       if (index !== undefined) {
-        await this.playQueueIndex(index);
-        const m = this.mpv as MpvPlayer | null;
-        if (m && position > 0) await m.seekAbsolute(position).catch(() => {});
+        await this.play(this.state.track, this.state.list, index, false, false, this.state.mode, this.state.position, this.state.withoutCookies);
       }
       return;
     }
@@ -1001,18 +998,21 @@ export class Playback extends EventEmitter {
     }
   }
 
-  /** Jump back to the start of the current track. */
   async restart(): Promise<void> {
     const { track, list, index } = this.state;
     if (!track || this.state.loading || isLive(track) || this.state.seekable === false) return;
-    try {
-      if (this.mpv) {
+    const request = this.playRequest;
+    if (this.mpv && !this.autoAdvanceBlocked) {
+      try {
         await this.mpv.seekAbsolute(0);
-        this.update({ position: 0, paused: false });
+        if (request !== this.playRequest) return;
+        if (this.state.paused) await this.mpv.command(["set_property", "pause", false]);
+        if (request === this.playRequest) this.update({ position: 0, paused: false });
         return;
+      } catch {
+        if (request !== this.playRequest) return;
+        // Fall through to reload if mpv cannot seek or resume.
       }
-    } catch {
-      // fall through to reload
     }
     if (list.length && index >= 0) {
       await this.play(track, list, index);
