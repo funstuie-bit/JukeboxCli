@@ -48,6 +48,8 @@ export interface Track {
   filePath: string;
   /** Byte size of the audio file, recorded so a renamed file can be re-linked. */
   fileSize?: number;
+  /** A scan inferred this path or found a local claim. Preserve the original audio. */
+  preserveOriginal?: boolean;
   webpageUrl?: string;
   /** Playlist this track was downloaded under, if any. */
   playlist?: string;
