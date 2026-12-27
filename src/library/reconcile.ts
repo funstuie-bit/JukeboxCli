@@ -1,4 +1,4 @@
-import { promises as fs } from "node:fs";
+import { promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
 import type { Library } from "./library";
 import { libId, type Track } from "./types";
@@ -28,6 +28,24 @@ export interface ReconcileResult {
   healedOwners: number;
 }
 
+// An unmounted volume may expose an empty, readable mount point. Never
+// infer that the entire collection was removed from an empty listing. For
+// a single loose file, remember a positive observation so we can recognise
+// its deletion from the same directory later in this process.
+const lastSingle = new WeakMap<Library, { file: string; root: BigIntStats }>();
+
+async function confirmSingleDeletion(
+  library: Library,
+  dir: string,
+  file: string,
+): Promise<boolean> {
+  const seen = lastSingle.get(library);
+  if (!seen || seen.file !== file || path.dirname(file) !== path.resolve(dir)) return false;
+  const root = await fs.stat(dir, { bigint: true });
+  return root.dev === seen.root.dev && root.ino === seen.root.ino &&
+    root.mtimeNs > seen.root.mtimeNs;
+}
+
 /**
  * Silent library hygiene: drop entries whose audio file is gone, collapse
  * duplicate songs down to a single copy (deleting the redundant files),
@@ -37,7 +55,7 @@ export interface ReconcileResult {
  */
 export async function reconcileLibrary(
   library: Library,
-  existsCache?: Map<string, boolean>,
+  existsCache = new Map<string, boolean>(),
   libraryDir?: string,
 ): Promise<ReconcileResult> {
   let prunedMissing = 0;
@@ -47,17 +65,56 @@ export async function reconcileLibrary(
   let adopted = 0;
   let healedOwners = 0;
 
-  // One walk of the music folder serves both the re-link pass and adoption.
-  const byBasename = libraryDir
-    ? await indexAudioByBasename(libraryDir)
-    : undefined;
+  const result = (): ReconcileResult => ({
+    prunedMissing, mergedDuplicates, deletedFiles, relinked, adopted, healedOwners,
+  });
 
-  // 0) Re-link first: a track whose file was moved, reorganized, or renamed
-  //    inside the library folder should be re-found, not dropped as missing.
+  // A successful walk already proves the exact paths of regular audio files.
+  // Never infer absence from the listing: symlinks, other extensions, case
+  // differences and paths outside libraryDir still need an explicit check.
+  const version = library.getVersion();
+  let byBasename: Map<string, string[]> | undefined;
+  if (libraryDir) {
+    try {
+      byBasename = await indexAudioByBasename(libraryDir, { requireComplete: true });
+    } catch {
+      return result(); // unavailable root or incomplete subtree, retry next scan
+    }
+    const tracks = library.all();
+    const single = tracks.length === 1 ? tracks[0]!.filePath : undefined;
+    if (byBasename.size > 0) {
+      lastSingle.delete(library);
+      if (single && path.dirname(single) === path.resolve(libraryDir) &&
+          byBasename.get(path.basename(single))?.includes(single)) {
+        const root = await fs.stat(libraryDir, { bigint: true }).catch(() => undefined);
+        if (root) lastSingle.set(library, { file: single, root });
+      }
+    } else if (tracks.length && (!single ||
+        !(await confirmSingleDeletion(library, libraryDir, single).catch(() => false)))) {
+      return result();
+    }
+    for (const paths of byBasename.values()) {
+      for (const p of paths) existsCache.set(p, true);
+    }
+  }
+
+  // Ignore cached negatives: migration cannot tell a missing file from a
+  // transient I/O error. Only a confirmed absence can trigger a move or prune.
   const missing: Track[] = [];
   for (const t of library.all()) {
-    if (!(await fileExists(t.filePath, existsCache))) missing.push(t);
+    if (existsCache.get(t.filePath)) continue;
+    try {
+      await fs.access(t.filePath);
+      existsCache.set(t.filePath, true);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return result();
+      missing.push(t);
+    }
   }
+  // A disappearing mount can also return ENOENT for every path.
+  if (missing.length && libraryDir && !(await fileExists(libraryDir))) return result();
+  // A download or library move may have changed the claims during the walk.
+  if (library.getVersion() !== version) return result();
   if (missing.length > 0 && libraryDir && byBasename) {
     const missingIds = new Set(missing.map((t) => t.id));
     // Files a present track already points at are off-limits, and each found
@@ -70,7 +127,8 @@ export async function reconcileLibrary(
     );
     const relink = async (t: Track, next: string): Promise<void> => {
       // Merge onto the live entry so a concurrent download upsert isn't clobbered.
-      const live = library.get(t.id) ?? t;
+      const live = library.get(t.id);
+      if (!live || live.filePath !== t.filePath) return;
       // Folders are the organizing truth: a re-found file takes its new parent
       // folder as its playlist, so renaming a playlist folder or moving songs
       // between folders in a file manager is what re-sorts them in the app.
@@ -79,8 +137,8 @@ export async function reconcileLibrary(
         filePath: next,
         playlist: playlistFromPath(next, libraryDir, live.owner),
       });
-      existsCache?.set(t.filePath, false);
-      existsCache?.set(next, true);
+      existsCache.set(t.filePath, false);
+      existsCache.set(next, true);
       claimed.add(next);
       relinked++;
     };
@@ -102,15 +160,17 @@ export async function reconcileLibrary(
       (t) => typeof t.fileSize === "number",
     );
     if (renameable.length > 0) {
+      const beforeStats = library.getVersion();
       const bySize = new Map<number, string[]>();
       for (const p of [...byBasename.values()].flat()) {
         if (claimed.has(p)) continue;
         const size = await fileSizeOf(p);
-        if (size === undefined) continue;
+        if (size === undefined) return result();
         const arr = bySize.get(size);
         if (arr) arr.push(p);
         else bySize.set(size, [p]);
       }
+      if (library.getVersion() !== beforeStats) return result();
       for (const t of renameable) {
         const next = bySize.get(t.fileSize!)?.find((p) => !claimed.has(p));
         if (next) await relink(t, next);
@@ -119,8 +179,8 @@ export async function reconcileLibrary(
   }
 
   // 1) Prune entries whose file is still gone after the re-link pass.
-  for (const t of library.all()) {
-    if (!(await fileExists(t.filePath, existsCache))) {
+  for (const t of missing) {
+    if (library.get(t.id) === t) {
       await library.remove(t.id);
       prunedMissing++;
     }
@@ -129,14 +189,25 @@ export async function reconcileLibrary(
   // 2) Collapse duplicate songs among the survivors (all still on disk).
   //    Hand-added files never take part: the app manages what it downloaded,
   //    but it must never delete a file the user put there themselves.
-  for (const group of findDuplicates(
-    library.all().filter((t) => t.source !== "local"),
-  )) {
+  const groups = findDuplicates(library.all().filter((t) => t.source !== "local"));
+  const claims = new Map<string, number>();
+  if (groups.length) {
+    for (const t of library.all()) {
+      claims.set(t.filePath, (claims.get(t.filePath) ?? 0) + 1);
+    }
+  }
+  for (const group of groups) {
     const sorted = [...group.tracks].sort((a, b) =>
       a.addedAt.localeCompare(b.addedAt),
     );
-    const keptPath = sorted[0]!.filePath;
+    const kept = sorted[0]!;
+    const keptPath = kept.filePath;
     for (const dup of sorted.slice(1)) {
+      // A cached directory listing can age. Recheck the survivor before
+      // removing anything, and never overwrite a concurrent replacement.
+      const beforeCheck = library.getVersion();
+      if (!(await fileExists(keptPath)) || library.get(kept.id) !== kept) return result();
+      if (library.get(dup.id) !== dup) continue;
       // Don't delete a file the kept copy also points to. Windows paths are
       // case-insensitive, so two case-variant strings can name that one file;
       // string equality alone would delete the song both entries share.
@@ -144,15 +215,30 @@ export async function reconcileLibrary(
         process.platform === "win32"
           ? dup.filePath.toLowerCase() === keptPath.toLowerCase()
           : dup.filePath === keptPath;
+      // Listing hits are only for discovery. Recheck both filesystem objects
+      // before unlinking, including aliases on case-insensitive volumes.
+      if (!sameAsKept && claims.get(dup.filePath) !== 1) continue;
+      if (byBasename && !byBasename.get(path.basename(dup.filePath))?.includes(dup.filePath)) continue;
+      try {
+        const [survivor, candidate] = await Promise.all([fs.lstat(keptPath), fs.lstat(dup.filePath)]);
+        if (library.getVersion() !== beforeCheck) return result();
+        if (!survivor.isFile() || !candidate.isFile() || !survivor.size ||
+            (kept.fileSize !== undefined && kept.fileSize !== survivor.size) ||
+            (dup.fileSize !== undefined && dup.fileSize !== candidate.size) ||
+            (!sameAsKept && survivor.dev === candidate.dev && survivor.ino === candidate.ino)) continue;
+      } catch {
+        return result();
+      }
       if (dup.filePath && !sameAsKept) {
         try {
-          await fs.rm(dup.filePath, { force: true });
-          existsCache?.set(dup.filePath, false);
+          await fs.unlink(dup.filePath);
+          existsCache.set(dup.filePath, false);
           deletedFiles++;
         } catch {
-          // locked or undeletable; the index entry still goes.
+          return result(); // leave both entries intact on storage failure
         }
       }
+      if (library.get(dup.id) !== dup) continue;
       await library.remove(dup.id);
       mergedDuplicates++;
     }
@@ -178,6 +264,7 @@ export async function reconcileLibrary(
     }
 
     const claimed = new Set(library.all().map((t) => t.filePath));
+    const beforeAdoptions = library.getVersion();
     const adoptions: Track[] = [];
     for (const paths of byBasename.values()) {
       for (const p of paths) {
@@ -206,9 +293,10 @@ export async function reconcileLibrary(
           playlist: playlistFromPath(p, libraryDir),
           addedAt: stat.mtime.toISOString(),
         });
-        existsCache?.set(p, true);
+        existsCache.set(p, true);
       }
     }
+    if (library.getVersion() !== beforeAdoptions) return result();
     if (adoptions.length > 0) {
       await library.upsertMany(adoptions);
       adopted = adoptions.length;
@@ -284,12 +372,5 @@ export async function reconcileLibrary(
     if (updates.length > 0) await library.upsertMany(updates);
   }
 
-  return {
-    prunedMissing,
-    mergedDuplicates,
-    deletedFiles,
-    relinked,
-    adopted,
-    healedOwners,
-  };
+  return result();
 }

@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -22,16 +22,21 @@ function track(over: Partial<Track>): Track {
 /** A minimal in-memory Library (no disk persistence) for testing reconcile. */
 function fakeLibrary(tracks: Track[]): Library {
   const map = new Map(tracks.map((t) => [t.id, t]));
+  let version = 0;
   return {
+    getVersion: () => version,
     all: () => [...map.values()],
     get: (id: string) => map.get(id),
     remove: async (id: string) => {
+      version++;
       map.delete(id);
     },
     upsert: async (t: Track) => {
+      version++;
       map.set(t.id, t);
     },
     upsertMany: async (ts: Track[]) => {
+      version++;
       for (const t of ts) map.set(t.id, t);
     },
   } as unknown as Library;
@@ -113,9 +118,13 @@ describe("reconcileLibrary", () => {
 
   it("still prunes a file that is genuinely gone", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "soundcli-gone-"));
-    const library = fakeLibrary([
-      track({ id: "youtube:a", filePath: path.join(dir, "ghost.mp3") }),
-    ]);
+    const filePath = path.join(dir, "ghost.mp3");
+    await fs.writeFile(filePath, "audio");
+    const library = fakeLibrary([track({ id: "youtube:a", filePath })]);
+    // Observe the mounted directory before deleting its sole file.
+    await fs.utimes(dir, 1, 1);
+    await reconcileLibrary(library, undefined, dir);
+    await fs.unlink(filePath);
     const r = await reconcileLibrary(library, undefined, dir);
 
     expect(r.relinked).toBe(0);
@@ -395,5 +404,178 @@ describe("reconcileLibrary", () => {
     expect(library.get("youtube:b")!.owner).toBeUndefined();
 
     await fs.rm(dir, { recursive: true, force: true });
+  });
+});
+
+describe("background library scans", () => {
+  let dir: string;
+  async function fixture() {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), "jukebox-rescan-"));
+    const filePath = path.join(dir, "song.mp3");
+    await fs.writeFile(filePath, "audio");
+    return track({ filePath, fileSize: 5 });
+  }
+  const disconnected = Object.assign(new Error("share disconnected"), { code: "EIO" });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    if (dir) await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it("trusts exact regular paths but checks skipped links and unlisted extensions", async () => {
+    const listed = await fixture();
+    const link = path.join(dir, "linked.mp3");
+    const other = path.join(dir, "track.aiff");
+    await fs.symlink(listed.filePath, link);
+    await fs.writeFile(other, "audio");
+    const library = fakeLibrary([listed,
+      track({ id: "link", title: "Link", filePath: link, fileSize: 5 }),
+      track({ id: "other", title: "Other", filePath: other, fileSize: 5 }),
+    ]);
+    const access = vi.spyOn(fs, "access");
+    await reconcileLibrary(library, new Map([[listed.filePath, false]]), dir);
+    expect(access).toHaveBeenCalledTimes(2);
+    expect(access).toHaveBeenCalledWith(link);
+    expect(access).toHaveBeenCalledWith(other);
+    expect(library.getVersion()).toBe(0);
+
+    await fs.unlink(link);
+    const r = await reconcileLibrary(library, new Map(), dir);
+    expect(r.prunedMissing).toBe(1);
+    expect(library.get("link")).toBeUndefined();
+  });
+
+  it("does not prune or adopt after a partial walk on a disconnected drive", async () => {
+    await fixture();
+    const nested = path.join(dir, "nested");
+    await fs.mkdir(nested);
+    const original = track({ filePath: path.join(nested, "song.mp3") });
+    const library = fakeLibrary([original]);
+    const read = fs.readdir;
+    vi.spyOn(fs, "readdir").mockImplementation(async (...args) => {
+      if (args[0] === nested) throw disconnected;
+      return read(...args);
+    });
+    await reconcileLibrary(library, new Map(), dir);
+    expect(library.getVersion()).toBe(0);
+    expect(library.all()).toEqual([original]);
+  });
+
+  it("treats an unlisted path with a failed probe as unknown, even after a cached miss", async () => {
+    const listed = await fixture();
+    const unknown = path.join(dir, "missing.mp3");
+    const library = fakeLibrary([listed, track({ id: "b", filePath: unknown })]);
+    vi.spyOn(fs, "access").mockRejectedValueOnce(disconnected);
+    await reconcileLibrary(library, new Map([[unknown, false]]), dir);
+    expect(library.getVersion()).toBe(0);
+  });
+
+  it("rechecks the retained copy before deleting a duplicate", async () => {
+    const listed = await fixture();
+    const dup = path.join(dir, "other.mp3");
+    await fs.writeFile(dup, "audio");
+    const library = fakeLibrary([listed, track({ id: "b", filePath: dup })]);
+    vi.spyOn(fs, "access").mockRejectedValueOnce(disconnected);
+    const r = await reconcileLibrary(library, new Map(), dir);
+    expect(r.deletedFiles).toBe(0);
+    expect(library.getVersion()).toBe(0);
+    await expect(fs.readFile(dup, "utf8")).resolves.toBe("audio");
+  });
+
+  it("aborts pruning when the root disappears after the listing", async () => {
+    await fixture();
+    const library = fakeLibrary([track({ filePath: path.join(dir, "missing.mp3") })]);
+    vi.spyOn(fs, "access").mockRejectedValue(Object.assign(new Error("gone"), { code: "ENOENT" }));
+    await reconcileLibrary(library, new Map(), dir);
+    expect(library.getVersion()).toBe(0);
+  });
+
+  it("retains the index when a readable but empty mount replaces the original", async () => {
+    const listed = await fixture();
+    const library = fakeLibrary([listed]);
+    await reconcileLibrary(library, new Map(), dir);
+    const original = dir + "-offline";
+    await fs.rename(dir, original);
+    try {
+      await fs.mkdir(dir);
+      for (let i = 0; i < 2; i++) {
+        const r = await reconcileLibrary(library, new Map(), dir);
+        expect(r.prunedMissing).toBe(0);
+        expect(library.all()).toEqual([listed]);
+      }
+    } finally {
+      await fs.rmdir(dir);
+      await fs.rename(original, dir);
+    }
+    await reconcileLibrary(library, new Map(), dir);
+    expect(library.getVersion()).toBe(0);
+  });
+
+  it("keeps a cold index intact on an empty share even if all probes would return ENOENT", async () => {
+    const listed = await fixture();
+    await fs.unlink(listed.filePath);
+    const tracks = [listed, track({ id: "b", filePath: path.join(dir, "other.mp3") })];
+    const library = fakeLibrary(tracks);
+    await reconcileLibrary(library, new Map(), dir);
+    expect(library.all()).toEqual(tracks);
+  });
+
+  it("skips physical duplicate cleanup if a path now points at a replacement", async () => {
+    const listed = await fixture();
+    const dup = path.join(dir, "other.mp3");
+    await fs.writeFile(dup, "different audio");
+    const library = fakeLibrary([listed, track({ id: "b", filePath: dup, fileSize: 5 })]);
+    const r = await reconcileLibrary(library, new Map(), dir);
+    expect(r.deletedFiles).toBe(0);
+    expect(library.getVersion()).toBe(0);
+    await expect(fs.readFile(dup, "utf8")).resolves.toBe("different audio");
+  });
+
+  it("still cleans a genuine downloaded duplicate found by the directory scan", async () => {
+    const listed = await fixture();
+    const dup = path.join(dir, "other.mp3");
+    await fs.writeFile(dup, "audio");
+    const library = fakeLibrary([listed, track({ id: "b", filePath: dup, fileSize: 5 })]);
+    const r = await reconcileLibrary(library, new Map(), dir);
+    expect(r.deletedFiles).toBe(1);
+    expect(library.all()).toEqual([listed]);
+    await expect(fs.readFile(dup)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(fs.readFile(listed.filePath, "utf8")).resolves.toBe("audio");
+  });
+
+  it("never unlinks an alias of the retained file", async () => {
+    const listed = await fixture();
+    const dup = path.join(dir, "linked.mp3");
+    await fs.link(listed.filePath, dup);
+    const library = fakeLibrary([listed, track({ id: "b", filePath: dup, fileSize: 5 })]);
+    const r = await reconcileLibrary(library, new Map(), dir);
+    expect(r.deletedFiles).toBe(0);
+    expect(library.getVersion()).toBe(0);
+    await expect(fs.readFile(dup, "utf8")).resolves.toBe("audio");
+  });
+
+  it("never removes a duplicate path shared with another title", async () => {
+    const listed = await fixture();
+    const dup = path.join(dir, "other.mp3");
+    await fs.writeFile(dup, "audio");
+    const library = fakeLibrary([listed, track({ id: "b", filePath: dup }),
+      track({ id: "c", title: "Other", filePath: dup })]);
+    const r = await reconcileLibrary(library, new Map(), dir);
+    expect(r.deletedFiles).toBe(0);
+    expect(library.all()).toHaveLength(3);
+    await expect(fs.readFile(dup, "utf8")).resolves.toBe("audio");
+  });
+
+  it("leaves a concurrent replacement alone when a stale path is missing", async () => {
+    const listed = await fixture();
+    const stale = { ...listed, filePath: path.join(dir, "old.mp3") };
+    const library = fakeLibrary([stale]);
+    vi.spyOn(fs, "access").mockImplementationOnce(async () => {
+      await library.upsert(listed);
+      throw Object.assign(new Error("gone"), { code: "ENOENT" });
+    });
+    await reconcileLibrary(library, new Map(), dir);
+    expect(library.all()).toEqual([listed]);
+    expect(library.getVersion()).toBe(1);
   });
 });
