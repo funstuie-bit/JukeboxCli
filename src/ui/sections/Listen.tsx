@@ -1,3 +1,4 @@
+import { replaceRequest } from "../replace-request";
 import { playbackActions } from "../components/PlaybackActions";
 import { MouseRow } from "../components/MouseRow";
 import { useEffect, useRef, useState } from "react";
@@ -5,7 +6,6 @@ import { Box, Text } from "ink";
 import { useActionInput as useInput } from "../hooks/useActionInput";
 import { useStore } from "../store";
 import { TextField } from "../components/TextField";
-import { COLOR } from "../theme";
 import { cleanText } from "../../util/format";
 import { discoverFeeds } from "../../player/feeds";
 import { listRadioFacets, QUICK_RADIO_CHANNELS, searchRadioDirectory, type RadioFacet, type RadioFacetKind } from "../../player/radio-browser";
@@ -51,8 +51,7 @@ export function Listen() {
   const start = Math.max(0, Math.min(selected - Math.floor(rows / 2), entries.length - rows));
   const fail = (error: unknown) => setNotice(error instanceof Error ? error.message : "Action failed. Please try again.");
   const submitUrl = async (value: string) => {
-    request.current?.abort();
-    const controller = new AbortController(); request.current = controller;
+    const controller = replaceRequest(request);
     const radio = mode === "radio";
     setFinding("feed"); setMode("finding"); setNotice("Identifying feeds… esc cancels");
     try {
@@ -73,8 +72,7 @@ export function Listen() {
     }
   };
   const submitDirectory = async (value: string) => {
-    request.current?.abort();
-    const controller = new AbortController(); request.current = controller;
+    const controller = replaceRequest(request);
     setFinding("directory"); setMode("finding"); setNotice("Searching Radio Browser… esc cancels");
     try {
       const result = await searchRadioDirectory(value, controller.signal);
@@ -87,8 +85,7 @@ export function Listen() {
     }
   };
   const browseDirectory = async (kind: RadioFacetKind) => {
-    request.current?.abort();
-    const controller = new AbortController(); request.current = controller;
+    const controller = replaceRequest(request);
     setFinding(kind); setMode("finding"); setNotice(`Loading ${kind}… esc cancels`);
     try {
       const result = await listRadioFacets(kind, controller.signal);
@@ -99,18 +96,18 @@ export function Listen() {
       if (!controller.signal.aborted) { setMode("list"); fail(e); }
     }
   };
+  const visible = mode === "browse" ? facets.filter(f => !facetFilter || f.name.toLowerCase().includes(facetFilter.toLowerCase())) : [];
+  const picked = Math.min(facetCursor, Math.max(0, visible.length - 1));
   useInput((input, key) => {
     if (mode !== "list") {
       if (key.escape) { request.current?.abort(); setMode("list"); setNotice(""); }
       else if (mode === "browse") {
-        const visible = facets.filter(f => !facetFilter || f.name.toLowerCase().includes(facetFilter.toLowerCase()));
-        const picked = visible[Math.min(facetCursor, Math.max(0, visible.length - 1))];
         if (input === "/") setMode("browseFilter");
         else if (key.upArrow) setFacetCursor(i => Math.max(0, i - 1));
         else if (key.downArrow) setFacetCursor(i => Math.min(Math.max(0, visible.length - 1), i + 1));
         else if (key.pageUp) setFacetCursor(i => Math.max(0, i - rows));
         else if (key.pageDown) setFacetCursor(i => Math.min(Math.max(0, visible.length - 1), i + rows));
-        else if (key.return && picked) void submitDirectory(picked.query);
+        else if (key.return && visible[picked]) void submitDirectory(visible[picked].query);
       }
       else if (mode === "remove" && input === "y" && target) {
         try { setStations(removeStation(target.streamUrl)); setNotice("Favourite removed. Playback and queue unchanged."); setMode("list"); }
@@ -166,8 +163,6 @@ export function Listen() {
     </> : mode === "browse" ? <>
       <Text color={COLOR.accent}>{facetKind === "quick" ? "Quick channels" : facetKind === "tags" ? "Genres & tags" : "Countries"} · / filter · enter opens stations</Text>
       {(() => {
-        const visible = facets.filter(f => !facetFilter || f.name.toLowerCase().includes(facetFilter.toLowerCase()));
-        const picked = Math.min(facetCursor, Math.max(0, visible.length - 1));
         const from = Math.max(0, Math.min(picked - Math.floor(rows / 2), visible.length - rows));
         return visible.length ? visible.slice(from, from + rows).map((facet, i) => <MouseRow key={facet.query} active={focused} width={contentWidth} onClick={() => { setFacetCursor(from + i); void submitDirectory(facet.query); }}><Text wrap="truncate-end"
           color={focused && picked === from + i ? COLOR.selectedText : COLOR.text}

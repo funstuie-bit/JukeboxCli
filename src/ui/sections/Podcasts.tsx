@@ -1,3 +1,4 @@
+import { replaceRequest } from "../replace-request";
 import { useEffect, useRef, useState } from "react";
 import { Box, Text } from "ink";
 import { useActionInput as useInput } from "../hooks/useActionInput";
@@ -37,9 +38,9 @@ export function Podcasts() {
   const rows = Math.max(1, listRows - 6);
   const start = Math.max(0, Math.min(selected - Math.floor(rows / 2), list.length - rows));
 
+  const parent = activeShow ? "episodes" : "shows";
   const openShow = async (show: PodcastShow) => {
-    ctrl.current?.abort();
-    const ac = new AbortController(); ctrl.current = ac;
+    const ac = replaceRequest(ctrl);
     setMode("loading"); setNotice(`Loading ${show.title}… esc cancels`);
     try {
       const parsed = await fetchPodcastFeed(show.feedUrl, ac.signal);
@@ -50,23 +51,22 @@ export function Podcasts() {
       setMode("episodes");
       setNotice(`${parsed.episodes.length} episodes · Enter plays · R resumes · d downloads`);
     } catch (e) {
-      if (!ac.signal.aborted) { setMode("shows"); setNotice(e instanceof Error ? e.message : "Could not load podcast feed."); }
+      if (!ac.signal.aborted) { setMode(parent); setNotice(e instanceof Error ? e.message : "Could not load podcast feed."); }
     }
   };
 
   const runSearch = async (query: string) => {
-    ctrl.current?.abort();
-    const ac = new AbortController(); ctrl.current = ac;
+    const ac = replaceRequest(ctrl);
     setMode("loading"); setNotice("Searching Apple Podcasts directory… esc cancels");
     try {
       const found = await searchApplePodcasts(query, ac.signal);
       if (ac.signal.aborted) return;
       const subUrls = new Set(shows.map(s => s.feedUrl));
       setSearchResults(found.filter(s => !subUrls.has(s.feedUrl)));
-      setCursor(0); setMode("shows");
+      setActiveShow(null); setCursor(0); setMode("shows");
       setNotice(found.length ? `Found ${found.length} podcasts · Enter opens · f subscribes` : "No podcasts found.");
     } catch (e) {
-      if (!ac.signal.aborted) { setMode("shows"); setNotice(e instanceof Error ? e.message : "Search failed."); }
+      if (!ac.signal.aborted) { setMode(parent); setNotice(e instanceof Error ? e.message : "Search failed."); }
     }
   };
 
@@ -77,9 +77,22 @@ export function Podcasts() {
     );
   };
 
+  const playEpisode = (show: PodcastShow, ep: PodcastEpisode) => {
+    const track = episodeToTrack(show, ep);
+    const prog = history.progress(track.id);
+    if (prog && !prog.completed && prog.position >= 10) void playback.resumeTrack(track, prog.position);
+    else void playback.selectTrack(track, [track]);
+    setNotice(`Playing ${ep.title} · use ^E for playback speed`);
+  };
+
+  const subscribe = (show: PodcastShow) => {
+    podcasts?.subscribe(show);
+    setSearchResults(results => results.filter(item => item.feedUrl !== show.feedUrl));
+  };
+
   useInput((input, key) => {
-    if (mode === "search" || mode === "rss") { if (key.escape) setMode("shows"); return; }
-    if (mode === "loading") { if (key.escape) { ctrl.current?.abort(); setMode("shows"); setNotice("Cancelled"); } return; }
+    if (mode === "search" || mode === "rss") { if (key.escape) setMode(parent); return; }
+    if (mode === "loading") { if (key.escape) { ctrl.current?.abort(); setMode(parent); setNotice("Cancelled"); } return; }
     if (key.escape && mode === "episodes") { setMode("shows"); setActiveShow(null); setCursor(0); return; }
     if (input === "/") { setMode("search"); setNotice(""); return; }
     if (input === "o" || input === "R") {
@@ -101,27 +114,23 @@ export function Podcasts() {
       if (key.return) void openShow(show);
       else if (input === "f" && podcasts) {
         if (podcasts.isSubscribed(show.feedUrl)) { podcasts.unsubscribe(show.feedUrl); confirmSubscription(`Unsubscribed from ${show.title}`); }
-        else { podcasts.subscribe(show); setSearchResults(r => r.filter(x => x.feedUrl !== show.feedUrl)); confirmSubscription(`Subscribed to ${show.title} (no auto-downloads)`); }
+        else { subscribe(show); confirmSubscription(`Subscribed to ${show.title} (no auto-downloads)`); }
       } else if ((input === "x" || input === "d") && podcasts?.isSubscribed(show.feedUrl)) {
         podcasts.unsubscribe(show.feedUrl); confirmSubscription(`Removed ${show.title}`);
       }
     } else if (mode === "episodes" && activeShow) {
       const ep = episodes[selected];
       if (!ep) return;
-      const track = episodeToTrack(activeShow, ep);
       if (key.return) {
-        const prog = history.progress(track.id);
-        if (prog && !prog.completed && prog.position >= 10) void playback.resumeTrack(track, prog.position);
-        else void playback.selectTrack(track, [track]);
-        setNotice(`Playing ${ep.title} · use ^E for playback speed`);
+        playEpisode(activeShow, ep);
       } else if (input === "A" || input === "P") {
-        playback.enqueue(track, input === "P");
+        playback.enqueue(episodeToTrack(activeShow, ep), input === "P");
         setNotice(input === "P" ? "Episode queued next" : "Episode added to queue");
       } else if (input === "d") {
         setPendingAdd(ep.audioUrl); setSection("download");
       } else if (input === "f" && podcasts) {
         if (podcasts.isSubscribed(activeShow.feedUrl)) { podcasts.unsubscribe(activeShow.feedUrl); confirmSubscription("Unsubscribed"); }
-        else { podcasts.subscribe(activeShow); confirmSubscription(`Subscribed to ${activeShow.title}`); }
+        else { subscribe(activeShow); confirmSubscription(`Subscribed to ${activeShow.title}`); }
       }
     }
   }, { isActive: focused });
@@ -140,7 +149,7 @@ export function Podcasts() {
         const track = episodeToTrack(activeShow, ep);
         const prog = history.progress(track.id);
         const badge = prog?.completed ? "[played] " : prog && prog.position >= 10 ? `[${formatDuration(prog.position)}] ` : "";
-        return <MouseRow key={ep.guid} active={focused} width={contentWidth} onClick={() => { setCursor(start + i); void playback.selectTrack(track, [track]); }}>
+        return <MouseRow key={ep.guid} active={focused} width={contentWidth} onClick={() => { setCursor(start + i); playEpisode(activeShow, ep); }}>
           <Text wrap="truncate-end" color={selected === start + i ? C.selectedText : C.text} backgroundColor={selected === start + i ? C.selection : undefined}>
             {selected === start + i ? "› " : "  "}{badge}{cleanText(ep.title)}{ep.durationSec ? ` · ${formatDuration(ep.durationSec)}` : ""}
           </Text>
