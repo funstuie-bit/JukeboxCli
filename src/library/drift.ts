@@ -113,13 +113,16 @@ export const AUDIO_EXTS = new Set([
  */
 export async function indexAudioByBasename(
   dir: string,
+  options: { requireComplete?: boolean } = {},
 ): Promise<Map<string, string[]>> {
   const byBasename = new Map<string, string[]>();
   const walk = async (d: string): Promise<void> => {
     let entries: Dirent[];
     try {
       entries = await fs.readdir(d, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      // Reconciliation must distinguish a failed scan from an empty folder.
+      if (options.requireComplete) throw error;
       return;
     }
     for (const e of entries) {
