@@ -74,6 +74,7 @@ it("bounds the queue status and small theme editor without hiding the selected a
   const state = store.playback.getState();
   store.playback.getState = () => ({ ...state, continuationStatus: "Playlist continuation ready" });
   const queue = await renderReady(<StoreContext.Provider value={store}><ListeningQueue active framed height={12} width={80} /></StoreContext.Provider>);
+  expect(queue.lastFrame()).toContain("Playlist continuation ready");
   expect(queue.lastFrame()!.split("\n").length).toBeLessThanOrEqual(12); queue.unmount();
   const view = await renderReady(<StoreContext.Provider value={store}><ThemeEditor focused onBack={() => {}} /></StoreContext.Provider>);
   for (let i = 0; i < 4; i++) await press(view, "\x1b[B"); await press(view, "#");

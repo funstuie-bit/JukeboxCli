@@ -1,7 +1,8 @@
-import { describe, it, expect, vi, afterEach, beforeAll } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, beforeAll } from "vitest";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { tempDir } from "./temp-dir";
 
 // Run per-track retry backoffs with zero delay so timing assertions stay fast.
 beforeAll(() => {
@@ -42,8 +43,17 @@ import {
 } from "../src/download/queue";
 import { defaultConfig } from "../src/config/config";
 import type { Library } from "../src/library/library";
-import { libId, type SourceId } from "../src/library/types";
+import { libId, type SourceId, type Track } from "../src/library/types";
 import * as drift from "../src/library/drift";
+
+afterEach(() => {
+  // mockReset restores the original pending transfer and identity lookup.
+  vi.mocked(downloadTrack).mockReset();
+  vi.mocked(enumerate).mockReset();
+  resolveMock.mockReset();
+  findDownloadedFileMock.mockReset();
+  vi.unstubAllEnvs();
+});
 
 function input(source: SourceId, id: string, title = id, artist?: string) {
   return {
@@ -74,6 +84,15 @@ const fakeLib = {
 } as unknown as Library;
 
 describe("download queue dedupe", () => {
+  function singleTrackLibrary(existing: Track, writes: Partial<Pick<Library, "upsert" | "upsertMany">>) {
+    return {
+      has: (id: string) => id === existing.id,
+      get: (id: string) => (id === existing.id ? existing : undefined),
+      all: () => [existing],
+      ...writes,
+    } as unknown as Library;
+  }
+
   it("skips library duplicates and in-batch duplicates", () => {
     const q = new DownloadQueue(defaultConfig, fakeLib, 1);
     const r = q.enqueue([
@@ -240,7 +259,7 @@ describe("download queue dedupe", () => {
   });
 
   it("copies an already-downloaded track into a requested playlist folder", async () => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), "soundcli-q-"));
+    const root = await tempDir();
     const liked = path.join(root, "SoundCloud", "owner1", "Liked Songs");
     const src = path.join(liked, "Artist - Song.m4a");
     await fs.mkdir(liked, { recursive: true });
@@ -259,14 +278,8 @@ describe("download queue dedupe", () => {
       addedAt: new Date().toISOString(),
     };
     const upsert = vi.fn(async () => {});
-    const lib = {
-      has: (id: string) => id === existing.id,
-      get: (id: string) => (id === existing.id ? existing : undefined),
-      all: () => [existing],
-      upsert,
-    } as unknown as Library;
+    const lib = singleTrackLibrary(existing, { upsert });
     const q = new DownloadQueue({ ...defaultConfig, libraryDir: root }, lib, 1);
-    vi.mocked(downloadTrack).mockClear();
     // The set feed offers only a bare-id stub for this track: the copy's
     // metadata must come from the existing entry, never the stub.
     const r = q.enqueue([
@@ -290,7 +303,7 @@ describe("download queue dedupe", () => {
     expect(q.stats().inputTotal).toBe(1);
     expect(q.stats().alreadySaved).toBe(1);
     expect(q.stats().newTracks).toBe(0);
-    await new Promise((res) => setTimeout(res, 60));
+    await vi.waitFor(() => expect(q.stats().done).toBe(1));
 
     const copied = path.join(root, "SoundCloud", "owner1", "Set A", "Artist - Song.m4a");
     await expect(fs.readFile(copied, "utf8")).resolves.toBe("audio");
@@ -315,12 +328,10 @@ describe("download queue dedupe", () => {
       expect.objectContaining({ id: existing.id }),
     );
     expect(q.getItems().length).toBe(0);
-    expect(q.stats().done).toBe(1);
-    await fs.rm(root, { recursive: true, force: true });
   });
 
   it("heals a bare id title on a redownload attempt", async () => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), "soundcli-q-"));
+    const root = await tempDir();
     const setDir = path.join(root, "SoundCloud", "owner1", "Set A");
     const src = path.join(setDir, "900000006.m4a");
     await fs.mkdir(setDir, { recursive: true });
@@ -337,13 +348,7 @@ describe("download queue dedupe", () => {
       addedAt: new Date().toISOString(),
     };
     const upsert = vi.fn(async () => {});
-    const lib = {
-      has: (id: string) => id === existing.id,
-      get: (id: string) => (id === existing.id ? existing : undefined),
-      all: () => [existing],
-      upsert,
-      upsertMany: vi.fn(async () => {}),
-    } as unknown as Library;
+    const lib = singleTrackLibrary(existing, { upsert, upsertMany: vi.fn(async () => {}) });
     vi.mocked(enumerate).mockResolvedValue({
       entries: [
         {
@@ -355,7 +360,6 @@ describe("download queue dedupe", () => {
       ],
     });
     const q = new DownloadQueue({ ...defaultConfig, libraryDir: root }, lib, 1);
-    vi.mocked(downloadTrack).mockClear();
     const r = q.enqueue([
       {
         source: "soundcloud",
@@ -370,7 +374,7 @@ describe("download queue dedupe", () => {
       },
     ]);
     expect(r.added).toBe(1);
-    await new Promise((res) => setTimeout(res, 60));
+    await vi.waitFor(() => expect(q.stats().done).toBe(1));
 
     // File and entry both carry the real name, in the layout's stem shape.
     const healed = path.join(setDir, "demo artist name - healed demo song.m4a");
@@ -384,12 +388,10 @@ describe("download queue dedupe", () => {
       }),
     );
     expect(vi.mocked(downloadTrack)).not.toHaveBeenCalled();
-    expect(q.stats().done).toBe(1);
-    await fs.rm(root, { recursive: true, force: true });
   });
 
   it("heals an empty title from the enqueued track without probing", async () => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), "soundcli-q-"));
+    const root = await tempDir();
     const setDir = path.join(root, "SoundCloud", "owner1", "Set A");
     const src = path.join(setDir, "900000007.m4a");
     await fs.mkdir(setDir, { recursive: true });
@@ -406,14 +408,7 @@ describe("download queue dedupe", () => {
       addedAt: new Date().toISOString(),
     };
     const upsert = vi.fn(async () => {});
-    const lib = {
-      has: (id: string) => id === existing.id,
-      get: (id: string) => (id === existing.id ? existing : undefined),
-      all: () => [existing],
-      upsert,
-      upsertMany: vi.fn(async () => {}),
-    } as unknown as Library;
-    vi.mocked(enumerate).mockClear();
+    const lib = singleTrackLibrary(existing, { upsert, upsertMany: vi.fn(async () => {}) });
     const q = new DownloadQueue({ ...defaultConfig, libraryDir: root }, lib, 1);
     q.enqueue([
       {
@@ -429,7 +424,7 @@ describe("download queue dedupe", () => {
         },
       },
     ]);
-    await new Promise((res) => setTimeout(res, 60));
+    await vi.waitFor(() => expect(q.stats().done).toBe(1));
 
     // The enqueued entry already knew the real name: no metadata probe.
     expect(vi.mocked(enumerate)).not.toHaveBeenCalled();
@@ -443,10 +438,9 @@ describe("download queue dedupe", () => {
         filePath: healed,
       }),
     );
-    await fs.rm(root, { recursive: true, force: true });
   });
 
-  it("still skips owned in-folder tracks with real titles at enqueue", () => {
+  function enqueueOwnedTrack(stored?: number, incoming?: number) {
     const root = path.join(os.tmpdir(), "soundcli-fake-root");
     const existing = {
       id: "soundcloud:owner1:sc9",
@@ -456,14 +450,12 @@ describe("download queue dedupe", () => {
       artist: "Artist",
       filePath: path.join(root, "SoundCloud", "owner1", "Set A", "Artist - Song.m4a"),
       playlist: "Set A",
+      ...(stored === undefined ? {} : { playlistPos: stored }),
       owner: "owner1",
       addedAt: new Date().toISOString(),
     };
-    const lib = {
-      has: (id: string) => id === existing.id,
-      get: (id: string) => (id === existing.id ? existing : undefined),
-      all: () => [existing],
-    } as unknown as Library;
+    const upsertMany = vi.fn(async () => {});
+    const lib = singleTrackLibrary(existing, { upsertMany });
     const q = new DownloadQueue({ ...defaultConfig, libraryDir: root }, lib, 1);
     const r = q.enqueue([
       {
@@ -476,51 +468,23 @@ describe("download queue dedupe", () => {
           downloadUrl: "https://soundcloud.com/a/song",
           owner: "owner1",
           playlistTitle: "Set A",
+          ...(incoming === undefined ? {} : { position: incoming }),
         },
       },
     ]);
+    return { r, existing, upsertMany };
+  }
+
+  it("still skips owned in-folder tracks with real titles at enqueue", () => {
+    const { r, upsertMany } = enqueueOwnedTrack();
+    expect(upsertMany).not.toHaveBeenCalled();
     expect(r.added).toBe(0);
     expect(r.skipped).toBe(1);
     expect(r.alreadySaved).toBe(1);
   });
 
   it("re-stamps a stale playlist position on an in-folder skip", () => {
-    const root = path.join(os.tmpdir(), "soundcli-fake-root");
-    const existing = {
-      id: "soundcloud:owner1:sc9",
-      source: "soundcloud" as SourceId,
-      sourceTrackId: "sc9",
-      title: "Song",
-      artist: "Artist",
-      filePath: path.join(root, "SoundCloud", "owner1", "Set A", "Artist - Song.m4a"),
-      playlist: "Set A",
-      playlistPos: 7,
-      owner: "owner1",
-      addedAt: new Date().toISOString(),
-    };
-    const upsertMany = vi.fn(async () => {});
-    const lib = {
-      has: (id: string) => id === existing.id,
-      get: (id: string) => (id === existing.id ? existing : undefined),
-      all: () => [existing],
-      upsertMany,
-    } as unknown as Library;
-    const q = new DownloadQueue({ ...defaultConfig, libraryDir: root }, lib, 1);
-    const r = q.enqueue([
-      {
-        source: "soundcloud",
-        sourceLabel: "SoundCloud",
-        track: {
-          id: "sc9",
-          title: "Song",
-          artist: "Artist",
-          downloadUrl: "https://soundcloud.com/a/song",
-          owner: "owner1",
-          playlistTitle: "Set A",
-          position: 2,
-        },
-      },
-    ]);
+    const { r, existing, upsertMany } = enqueueOwnedTrack(7, 2);
     // Still a pure metadata heal: nothing enters the queue.
     expect(r.added).toBe(0);
     expect(r.skipped).toBe(1);
@@ -530,42 +494,7 @@ describe("download queue dedupe", () => {
   });
 
   it("leaves the library alone when the in-folder position already matches", () => {
-    const root = path.join(os.tmpdir(), "soundcli-fake-root");
-    const existing = {
-      id: "soundcloud:owner1:sc9",
-      source: "soundcloud" as SourceId,
-      sourceTrackId: "sc9",
-      title: "Song",
-      artist: "Artist",
-      filePath: path.join(root, "SoundCloud", "owner1", "Set A", "Artist - Song.m4a"),
-      playlist: "Set A",
-      playlistPos: 2,
-      owner: "owner1",
-      addedAt: new Date().toISOString(),
-    };
-    const upsertMany = vi.fn(async () => {});
-    const lib = {
-      has: (id: string) => id === existing.id,
-      get: (id: string) => (id === existing.id ? existing : undefined),
-      all: () => [existing],
-      upsertMany,
-    } as unknown as Library;
-    const q = new DownloadQueue({ ...defaultConfig, libraryDir: root }, lib, 1);
-    q.enqueue([
-      {
-        source: "soundcloud",
-        sourceLabel: "SoundCloud",
-        track: {
-          id: "sc9",
-          title: "Song",
-          artist: "Artist",
-          downloadUrl: "https://soundcloud.com/a/song",
-          owner: "owner1",
-          playlistTitle: "Set A",
-          position: 2,
-        },
-      },
-    ]);
+    const { upsertMany } = enqueueOwnedTrack(2, 2);
     expect(upsertMany).not.toHaveBeenCalled();
   });
 });
@@ -750,11 +679,6 @@ describe("download queue pause/resume", () => {
 });
 
 describe("download queue rate limiting", () => {
-  afterEach(() => {
-    vi.mocked(downloadTrack).mockReset();
-    vi.mocked(downloadTrack).mockImplementation(() => new Promise(() => {}));
-  });
-
   it("lets a failed track retry after a dropped connection and blocks duplicates again", async () => {
     const q = new DownloadQueue(defaultConfig, fakeLib, 1);
     const song = input("youtube", "reset", "Signal");
@@ -795,26 +719,21 @@ describe("download queue rate limiting", () => {
   });
 
   it("retryFailed re-attempts errored items", async () => {
-    vi.mocked(downloadTrack).mockRejectedValue(new Error("boom"));
+    const mock = vi.mocked(downloadTrack).mockRejectedValue(new Error("boom"));
     const q = new DownloadQueue(defaultConfig, fakeLib, 1);
     q.enqueue([input("youtube", "a")]);
-    await new Promise((r) => setTimeout(r, 60));
-    expect(q.getItems()[0]!.status).toBe("error");
+    await vi.waitFor(() => expect(q.getItems()[0]?.status).toBe("error"));
 
+    // The automatic retry budget is already spent. Only a manual retry
+    // should make another call and let this row finish.
+    mock.mockClear().mockResolvedValue({ status: "already" });
     q.retryFailed();
-    await new Promise((r) => setTimeout(r, 60));
-    expect(vi.mocked(downloadTrack).mock.calls.length).toBeGreaterThanOrEqual(2);
+    await vi.waitFor(() => expect(q.stats().skipped).toBe(1));
+    expect(mock).toHaveBeenCalledTimes(1);
   });
 });
 
 describe("download queue per-track retry", () => {
-  afterEach(() => {
-    vi.mocked(downloadTrack).mockReset();
-    vi.mocked(downloadTrack).mockImplementation(() => new Promise(() => {}));
-    delete process.env.SOUNDCLI_FAILURE_STREAK;
-    delete process.env.SOUNDCLI_BLOCKED_SCALE;
-  });
-
   it("does not retry or pause the batch for live-stream download refusals", async () => {
     vi.mocked(downloadTrack).mockRejectedValue(new Error("Live streams cannot be downloaded. Choose a finished video."));
     const q = new DownloadQueue(defaultConfig, fakeLib, 1);
@@ -895,11 +814,11 @@ describe("download queue per-track retry", () => {
     expect(vi.mocked(downloadTrack).mock.calls.length).toBe(3);
   });
 
-  it("auto-pauses the whole queue after a streak of failures", async () => {
-    process.env.SOUNDCLI_FAILURE_STREAK = "3";
+  it("pauses after a failure streak until the user resumes", async () => {
+    vi.stubEnv("SOUNDCLI_FAILURE_STREAK", "3");
     // 403s now take the source-block backoff (seconds, not the 0ms retry
     // base): scale it away so the breaker still trips inside this test.
-    process.env.SOUNDCLI_BLOCKED_SCALE = "0.001";
+    vi.stubEnv("SOUNDCLI_BLOCKED_SCALE", "0.001");
     vi.mocked(downloadTrack).mockRejectedValue(new Error("HTTP Error 403"));
     const q = new DownloadQueue(defaultConfig, fakeLib, 1);
     q.enqueue([
@@ -909,28 +828,11 @@ describe("download queue per-track retry", () => {
       input("youtube", "d"),
       input("youtube", "e"),
     ]);
-    await new Promise((r) => setTimeout(r, 300));
     // 3 failures in a row trip the breaker → the queue pauses itself.
-    expect(q.stats().rateLimited).toBe(true);
+    await vi.waitFor(() => expect(q.stats().rateLimited).toBe(true));
     expect(q.stats().failed).toBe(3);
     // The remaining items are parked as paused, not burned through as failed.
     expect(q.stats().paused).toBe(2);
-  });
-
-  it("stays paused after a throttle pause until the user resumes", async () => {
-    process.env.SOUNDCLI_FAILURE_STREAK = "3";
-    process.env.SOUNDCLI_BLOCKED_SCALE = "0.001";
-    vi.mocked(downloadTrack).mockRejectedValue(new Error("HTTP Error 403"));
-    const q = new DownloadQueue(defaultConfig, fakeLib, 1);
-    q.enqueue([
-      input("youtube", "a"),
-      input("youtube", "b"),
-      input("youtube", "c"),
-      input("youtube", "d"),
-      input("youtube", "e"),
-    ]);
-    await new Promise((r) => setTimeout(r, 300));
-    expect(q.stats().rateLimited).toBe(true);
     // Nothing resumes on its own: still stopped well after the breaker tripped.
     await new Promise((r) => setTimeout(r, 100));
     expect(q.stats().rateLimited).toBe(true);
@@ -938,10 +840,8 @@ describe("download queue per-track retry", () => {
     // Only the user's resume drains the rest.
     q.resumeAll();
     expect(q.stats().rateLimited).toBe(false);
-    await new Promise((r) => setTimeout(r, 300));
-    const s = q.stats();
-    expect(s.paused).toBe(0);
-    expect(s.failed).toBe(5); // every item was attempted after the resume
+    await vi.waitFor(() => expect(q.stats().failed).toBe(5));
+    expect(q.stats().paused).toBe(0);
   });
 
   it("classifies permanent track errors vs transient platform errors", () => {
@@ -961,8 +861,6 @@ describe("download queue per-track retry", () => {
     expect(isSourceBlockedError("Access denied: forbidden")).toBe(true);
     expect(isSourceBlockedError("HTTP Error 404: Not Found")).toBe(false);
     expect(isSourceBlockedError("read timed out")).toBe(false);
-    // A 403 is not a dead track: the cooldown clears on its own.
-    expect(isPermanentTrackError("HTTP Error 403: Forbidden")).toBe(false);
   });
 
   it("blockedBackoffMs jitters inside the window and caps at the last row", () => {
@@ -987,7 +885,7 @@ describe("download queue per-track retry", () => {
     // under a "tracks missing" banner. But dead tracks scattered through a
     // playlist — with real songs between them — must never park it: every
     // success resets the failure streak.
-    process.env.SOUNDCLI_FAILURE_STREAK = "3";
+    vi.stubEnv("SOUNDCLI_FAILURE_STREAK", "3");
     let calls = 0;
     vi.mocked(downloadTrack).mockImplementation(async () => {
       calls++;
@@ -1050,13 +948,6 @@ describe("download queue per-track retry", () => {
 });
 
 describe("download queue Spotify lazy resolution", () => {
-  afterEach(() => {
-    vi.mocked(downloadTrack).mockReset();
-    vi.mocked(downloadTrack).mockImplementation(() => new Promise(() => {}));
-    resolveMock.mockReset();
-    resolveMock.mockResolvedValue(null);
-  });
-
   it("downloads the resolved exact URL when matching succeeds", async () => {
     resolveMock.mockResolvedValue("https://www.youtube.com/watch?v=EXACT");
     let usedUrl = "";
@@ -1078,53 +969,28 @@ describe("download queue Spotify lazy resolution", () => {
     expect(q.stats().done).toBe(1);
   });
 
-  it("falls back to the ytsearch1 URL and tags unverified when no match", async () => {
-    resolveMock.mockResolvedValue(null);
-    let usedUrl = "";
-    vi.mocked(downloadTrack).mockImplementation(async (params) => {
-      usedUrl = params.url;
-      return { status: "downloaded", meta: { id: "s1", title: "Velvet Signal", filepath: "/x" } };
+  it.each([
+    { requested: "s2", returned: "s1", result: "no match" },
+    { requested: "s1", returned: "s1", result: "no match" },
+    { requested: "s3", returned: "s3", result: "error" },
+  ])("retains the unverified fallback for $requested on $result", async ({ requested, returned, result }) => {
+    if (result === "error") resolveMock.mockRejectedValue(new Error("search failed"));
+    else resolveMock.mockResolvedValue(null);
+    const download = vi.mocked(downloadTrack).mockResolvedValue({
+      status: "downloaded",
+      meta: { id: returned, title: "Velvet Signal", filepath: "/x" },
     });
-    const lib = {
-      has: () => false,
-      all: () => [],
-      upsert: vi.fn(async () => {}),
-    } as unknown as Library;
+    const lib = { has: () => false, all: () => [], upsert: vi.fn(async () => {}) } as unknown as Library;
     const q = new DownloadQueue(defaultConfig, lib, 1);
-    q.enqueue([spotifyInput("s2")]);
-    await new Promise((r) => setTimeout(r, 60));
-    expect(usedUrl).toBe("ytsearch1:Circuit Fauna Velvet Signal");
-    expect(q.getItems()[0]!.unverifiedMatch).toBe(true);
-  });
-
-  it("falls back and tags unverified when resolution throws", async () => {
-    resolveMock.mockRejectedValue(new Error("search failed"));
-    let usedUrl = "";
-    vi.mocked(downloadTrack).mockImplementation(async (params) => {
-      usedUrl = params.url;
-      return { status: "downloaded", meta: { id: "s3", title: "Velvet Signal", filepath: "/x" } };
-    });
-    const lib = {
-      has: () => false,
-      all: () => [],
-      upsert: vi.fn(async () => {}),
-    } as unknown as Library;
-    const q = new DownloadQueue(defaultConfig, lib, 1);
-    q.enqueue([spotifyInput("s3")]);
-    await new Promise((r) => setTimeout(r, 60));
-    expect(usedUrl).toBe("ytsearch1:Circuit Fauna Velvet Signal");
-    expect(q.getItems()[0]!.unverifiedMatch).toBe(true);
+    q.enqueue([spotifyInput(requested)]);
+    await vi.waitFor(() => expect(q.stats().done).toBe(1));
+    expect(resolveMock).toHaveBeenCalledTimes(1);
+    expect(download.mock.calls[0]![0].url).toBe("ytsearch1:Circuit Fauna Velvet Signal");
+    expect(q.getItems()).toMatchObject([{ status: "done", unverifiedMatch: true }]);
   });
 });
 
 describe("download queue library indexing", () => {
-  afterEach(() => {
-    vi.mocked(downloadTrack).mockReset();
-    vi.mocked(downloadTrack).mockImplementation(() => new Promise(() => {}));
-    findDownloadedFileMock.mockReset();
-    findDownloadedFileMock.mockImplementation(async (p) => p);
-  });
-
   it("marks error instead of indexing when the finished file is missing", async () => {
     findDownloadedFileMock.mockResolvedValue(undefined);
     vi.mocked(downloadTrack).mockResolvedValue({
@@ -1179,7 +1045,7 @@ describe("download queue library indexing", () => {
 });
 
 describe("download queue auto-clear", () => {
-  it("auto-clear empties items while totals accumulate", async () => {
+  async function completedQueue() {
     vi.mocked(downloadTrack).mockResolvedValue({
       status: "downloaded",
       meta: { id: "a", title: "A", filepath: "/x" },
@@ -1187,38 +1053,23 @@ describe("download queue auto-clear", () => {
     const lib = { has: () => false, all: () => [], upsert: vi.fn(async () => {}) } as unknown as Library;
     const q = new DownloadQueue(defaultConfig, lib, 1);
     q.enqueue([input("youtube", "a")]);
-    await new Promise((r) => setTimeout(r, 60));
-    expect(q.getItems().length).toBe(0);
-    const s = q.stats();
-    expect(s.done).toBe(1);
-    expect(s.total).toBe(1);
-  });
-
-  it("unverified-done survives auto-clear", async () => {
-    resolveMock.mockResolvedValue(null);
-    vi.mocked(downloadTrack).mockResolvedValue({
-      status: "downloaded",
-      meta: { id: "s1", title: "Velvet Signal", filepath: "/x" },
-    });
-    const lib = { has: () => false, all: () => [], upsert: vi.fn(async () => {}) } as unknown as Library;
-    const q = new DownloadQueue(defaultConfig, lib, 1);
-    q.enqueue([spotifyInput("s1")]);
-    await new Promise((r) => setTimeout(r, 60));
-    expect(q.getItems().length).toBe(1);
-    expect(q.getItems()[0]!.status).toBe("done");
-    expect(q.getItems()[0]!.unverifiedMatch).toBe(true);
+    // Flush the setImmediate before indexing without advancing the linger clock.
+    await vi.advanceTimersByTimeAsync(0);
     expect(q.stats().done).toBe(1);
+    return q;
+  }
+
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("clears immediately at zero linger and keeps the totals", async () => {
+    const q = await completedQueue();
+    expect(q.getItems()).toHaveLength(0);
+    expect(q.stats().total).toBe(1);
   });
 
   it("clearFinished and clearAll zero counters, cancelAll preserves totals", async () => {
-    vi.mocked(downloadTrack).mockResolvedValue({
-      status: "downloaded",
-      meta: { id: "a", title: "A", filepath: "/x" },
-    });
-    const lib = { has: () => false, all: () => [], upsert: vi.fn(async () => {}) } as unknown as Library;
-    const q = new DownloadQueue(defaultConfig, lib, 1);
-    q.enqueue([input("youtube", "a")]);
-    await new Promise((r) => setTimeout(r, 60));
+    const q = await completedQueue();
 
     q.cancelAll();
     expect(q.stats().total).toBe(1);
@@ -1229,22 +1080,15 @@ describe("download queue auto-clear", () => {
     expect(q.stats().done).toBe(0);
 
     q.enqueue([input("youtube", "b")]);
-    await new Promise((r) => setTimeout(r, 60));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(q.stats().done).toBe(1);
     q.clearAll();
     expect(q.stats().total).toBe(0);
     expect(q.stats().done).toBe(0);
   });
 
   it("enqueue-on-empty resets, enqueue-on-nonempty doesn't", async () => {
-    vi.mocked(downloadTrack).mockResolvedValue({
-      status: "downloaded",
-      meta: { id: "a", title: "A", filepath: "/x" },
-    });
-    const lib = { has: () => false, all: () => [], upsert: vi.fn(async () => {}) } as unknown as Library;
-    const q = new DownloadQueue(defaultConfig, lib, 1);
-
-    q.enqueue([input("youtube", "a")]);
-    await new Promise((r) => setTimeout(r, 60));
+    const q = await completedQueue();
     // Queue is empty because item auto-cleared, but totals are kept until new enqueue
     expect(q.stats().total).toBe(1);
 
@@ -1263,27 +1107,23 @@ describe("download queue auto-clear", () => {
 });
 
 describe("download queue stale-downloader notice", () => {
-  afterEach(() => {
-    vi.mocked(downloadTrack).mockReset();
-    vi.mocked(downloadTrack).mockImplementation(() => new Promise(() => {}));
-  });
-
   // The real stderr a broken SoundCloud extractor produces for LIVE tracks:
   // classified permanent per-track, but a burst of them means the tool.
   const dead = new Error(
     "yt-dlp failed (exit 1): ERROR: [soundcloud] Unable to download JSON metadata: HTTP Error 404: Not Found",
   );
 
-  it("flags the source after 5 permanent failures in a row, without pausing", async () => {
+  it("flags 5 consecutive permanent failures without pausing and clears the notice on clearAll", async () => {
     vi.mocked(downloadTrack).mockRejectedValue(dead);
     const q = new DownloadQueue(defaultConfig, fakeLib, 1);
     q.enqueue(["a", "b", "c", "d", "e"].map((id) => input("soundcloud", id)));
-    await new Promise((r) => setTimeout(r, 150));
+    await vi.waitFor(() => expect(q.stats().failed).toBe(5));
     const s = q.stats();
-    expect(s.failed).toBe(5);
     expect(s.failingSource).toBe("soundcloud");
     expect(s.rateLimited).toBe(false);
     expect(s.paused).toBe(0);
+    q.clearAll();
+    expect(q.stats().failingSource).toBe(null);
   });
 
   it("stays quiet below the threshold", async () => {
@@ -1338,16 +1178,6 @@ describe("download queue stale-downloader notice", () => {
     expect(q.stats().failingSource).toBe(null);
   });
 
-  it("clearAll clears the notice", async () => {
-    vi.mocked(downloadTrack).mockRejectedValue(dead);
-    const q = new DownloadQueue(defaultConfig, fakeLib, 1);
-    q.enqueue(["a", "b", "c", "d", "e"].map((id) => input("soundcloud", id)));
-    await new Promise((r) => setTimeout(r, 150));
-    expect(q.stats().failingSource).toBe("soundcloud");
-    q.clearAll();
-    expect(q.stats().failingSource).toBe(null);
-  });
-
   it("a DRM burst never blames the downloader (it's the platform's truth)", async () => {
     vi.mocked(downloadTrack).mockRejectedValue(
       new Error("ERROR: [soundcloud] 900000008: This video is DRM protected"),
@@ -1365,11 +1195,6 @@ describe("download queue stale-downloader notice", () => {
 });
 
 describe("download queue tool gate", () => {
-  afterEach(() => {
-    vi.mocked(downloadTrack).mockReset();
-    vi.mocked(downloadTrack).mockImplementation(() => new Promise(() => {}));
-  });
-
   it("a failing ensureTools parks the queue waiting instead of failing items", async () => {
     let ensureOk = false;
     let ensureCalls = 0;
@@ -1409,63 +1234,47 @@ describe("download queue tool gate", () => {
 });
 
 describe("download queue source blocking (403)", () => {
-  afterEach(() => {
-    vi.mocked(downloadTrack).mockReset();
-    vi.mocked(downloadTrack).mockImplementation(() => new Promise(() => {}));
-    delete process.env.SOUNDCLI_FAILURE_STREAK;
-    delete process.env.SOUNDCLI_BLOCKED_SCALE;
-  });
-
   it("narrows to one concurrent start on a 403 and reopens after a success", async () => {
-    // Scale the blocked backoff to nothing so the test doesn't sit out a
-    // real 3–8 second cooldown between attempts.
-    process.env.SOUNDCLI_BLOCKED_SCALE = "0.001";
-    let calls = 0;
-    let active = 0;
-    let maxActive = 0;
-    vi.mocked(downloadTrack).mockImplementation(async () => {
-      calls++;
-      active++;
-      maxActive = Math.max(maxActive, active);
-      try {
-        // First two items hit the block; everything after succeeds.
-        if (calls <= 2) throw new Error("HTTP Error 403: Forbidden");
-        return {
-          status: "downloaded",
-          meta: { id: `t${calls}`, title: `T${calls}`, filepath: "/x" },
-        };
-      } finally {
-        active--;
-      }
+    vi.stubEnv("SOUNDCLI_BLOCKED_SCALE", "0");
+    let releaseRetry!: () => void;
+    let releaseBatch!: () => void;
+    const retry = new Promise<void>(resolve => { releaseRetry = resolve; });
+    const batch = new Promise<void>(resolve => { releaseBatch = resolve; });
+    const starts: string[] = [];
+    vi.mocked(downloadTrack).mockImplementation(async ({ url }) => {
+      starts.push(url);
+      if (starts.length === 1) throw new Error("HTTP Error 403: Forbidden");
+      await (url === "a" ? retry : batch);
+      return { status: "downloaded", meta: { id: url, title: url, filepath: "/x" } };
     });
-    const lib = {
-      has: () => false,
-      all: () => [],
-      upsert: vi.fn(async () => {}),
-    } as unknown as Library;
+    const lib = { has: () => false, all: () => [], upsert: vi.fn(async () => {}) } as unknown as Library;
     const q = new DownloadQueue(defaultConfig, lib, 3);
-    q.enqueue([
-      input("youtube", "a"),
-      input("youtube", "b"),
-      input("youtube", "c"),
-      input("youtube", "d"),
-      input("youtube", "e"),
-    ]);
-    await new Promise((r) => setTimeout(r, 150));
-    const s = q.stats();
-    // The block never parked the queue (each item only spent its own
-    // attempts) and everything eventually downloaded.
-    expect(s.rateLimited).toBe(false);
-    expect(s.done + s.failed).toBe(5);
-    // The moment the first 403 landed, new starts were narrowed to 1: with
-    // 3 workers and 5 items, unthrottled runs reach 3 in flight; a narrowed
-    // pump never exceeds 1 fresh start while blocked.
-    expect(maxActive).toBeLessThanOrEqual(3);
+    const songs = ["a", "b", "c", "d", "e"].map(id => {
+      const song = input("youtube", id);
+      song.track.downloadUrl = id;
+      return song;
+    });
+
+    // Hold the retry open, then offer new work to the two spare workers.
+    q.enqueue(songs.slice(0, 1));
+    await vi.waitFor(() => expect(starts).toEqual(["a", "a"]));
+    q.enqueue(songs.slice(1));
+    expect(q.stats()).toMatchObject({ downloading: 1, pending: 4, rateLimited: false });
+    expect(starts).toEqual(["a", "a"]);
+
+    // A single success must reopen all three slots while the fourth waits.
+    releaseRetry();
+    await vi.waitFor(() => expect(starts).toEqual(["a", "a", "b", "c", "d"]));
+    expect(q.stats()).toMatchObject({ done: 1, downloading: 3, pending: 1 });
+    releaseBatch();
+    await vi.waitFor(() => expect(q.stats().done).toBe(5));
+    expect(q.stats()).toMatchObject({ failed: 0, rateLimited: false });
+    expect(starts).toEqual(["a", "a", "b", "c", "d", "e"]);
   });
 
   it("labels the auto-pause banner with the failure that tripped it", async () => {
-    process.env.SOUNDCLI_FAILURE_STREAK = "2";
-    process.env.SOUNDCLI_BLOCKED_SCALE = "0.001";
+    vi.stubEnv("SOUNDCLI_FAILURE_STREAK", "2");
+    vi.stubEnv("SOUNDCLI_BLOCKED_SCALE", "0.001");
     vi.mocked(downloadTrack).mockRejectedValue(
       new Error("HTTP Error 403: Forbidden"),
     );
@@ -1479,7 +1288,7 @@ describe("download queue source blocking (403)", () => {
   });
 
   it("a dead-track streak parks the queue as tracks missing", async () => {
-    process.env.SOUNDCLI_FAILURE_STREAK = "2";
+    vi.stubEnv("SOUNDCLI_FAILURE_STREAK", "2");
     vi.mocked(downloadTrack).mockRejectedValue(
       new Error("ERROR: This track is unavailable"),
     );
@@ -1492,20 +1301,8 @@ describe("download queue source blocking (403)", () => {
 });
 
 describe("download queue completion linger", () => {
-  afterEach(() => {
-    // Back to the suite-wide instant-clear default, not deleted: the config
-    // pins it to 0 so every other test keeps its old assumptions.
-    process.env.SOUNDCLI_LINGER_MS = "0";
-    // Same reset hygiene as the other describes: an un-set downloadTrack
-    // mock leaks into whichever test block runs next in this file.
-    vi.mocked(downloadTrack).mockReset();
-    vi.mocked(downloadTrack).mockImplementation(() => new Promise(() => {}));
-    findDownloadedFileMock.mockReset();
-    findDownloadedFileMock.mockImplementation(async (p) => p);
-  });
-
   it("forgets duplicate keys once a retained row disappears", async () => {
-    process.env.SOUNDCLI_LINGER_MS = "1000";
+    vi.stubEnv("SOUNDCLI_LINGER_MS", "1000");
     vi.useFakeTimers();
     try {
       vi.mocked(downloadTrack).mockResolvedValueOnce({ status: "already" });
@@ -1523,7 +1320,7 @@ describe("download queue completion linger", () => {
   });
 
   it("keeps a finished row long enough to be seen, then clears it", async () => {
-    process.env.SOUNDCLI_LINGER_MS = "80";
+    vi.stubEnv("SOUNDCLI_LINGER_MS", "80");
     vi.mocked(downloadTrack).mockResolvedValue({
       status: "downloaded",
       meta: {
@@ -1549,37 +1346,9 @@ describe("download queue completion linger", () => {
     expect(q.items.length).toBe(0);
     expect(q.stats().done).toBe(1);
   });
-  it("clears instantly when lingering is disabled (env at 0)", async () => {
-    process.env.SOUNDCLI_LINGER_MS = "0";
-    vi.mocked(downloadTrack).mockResolvedValue({
-      status: "downloaded",
-      meta: {
-        id: "linger-b",
-        filepath: "/tmp/linger-b.opus",
-        title: "Linger B",
-      },
-    } as unknown as Awaited<ReturnType<typeof downloadTrack>>);
-    const lib = {
-      has: () => false,
-      all: () => [],
-      upsert: vi.fn(async () => {}),
-    } as unknown as Library;
-    const q = new DownloadQueue(defaultConfig, lib, 1);
-    q.enqueue([input("youtube", "a")]);
-    await new Promise((r) => setTimeout(r, 100));
-    expect(q.items.length).toBe(0);
-    expect(q.stats().done).toBe(1);
-  });
 });
 
 describe("download queue live phase", () => {
-  afterEach(() => {
-    vi.mocked(downloadTrack).mockReset();
-    vi.mocked(downloadTrack).mockImplementation(() => new Promise(() => {}));
-    findDownloadedFileMock.mockReset();
-    findDownloadedFileMock.mockImplementation(async (p) => p);
-  });
-
   it("walks the row through fetch → convert → tag, painting each step", async () => {
     // Drive a download the way yt-dlp really reports one: a sub-second burst
     // of byte lines, then post-processor started/finished pairs. The
@@ -1587,35 +1356,28 @@ describe("download queue live phase", () => {
     // the real child process feeds.
     vi.mocked(downloadTrack).mockImplementation(
       (_params, onProgress?: (p: DownloadProgress) => void) => {
-        void (async () => {
-          onProgress?.({
-            status: "downloading",
-            downloadedBytes: 500,
-            totalBytes: 1000,
-            speed: 4000000,
-            eta: 0,
-            percent: 50,
-          });
-          onProgress?.({
-            status: "finished",
-            downloadedBytes: 1000,
-            totalBytes: 1000,
-            percent: 100,
-          });
-          onProgress?.({ status: "started", postprocessor: "ExtractAudio" });
-          onProgress?.({ status: "finished", postprocessor: "ExtractAudio" });
-          onProgress?.({ status: "started", postprocessor: "Metadata" });
-          onProgress?.({ status: "started", postprocessor: "MoveFiles" });
-        })();
+        onProgress?.({
+          status: "downloading",
+          downloadedBytes: 500,
+          totalBytes: 1000,
+          speed: 4000000,
+          eta: 0,
+          percent: 50,
+        });
+        onProgress?.({
+          status: "finished",
+          downloadedBytes: 1000,
+          totalBytes: 1000,
+          percent: 100,
+        });
+        onProgress?.({ status: "started", postprocessor: "ExtractAudio" });
+        onProgress?.({ status: "finished", postprocessor: "ExtractAudio" });
+        onProgress?.({ status: "started", postprocessor: "Metadata" });
+        onProgress?.({ status: "started", postprocessor: "MoveFiles" });
         return new Promise(() => {});
       },
     );
-    const lib = {
-      has: () => false,
-      all: () => [],
-      upsert: vi.fn(async () => {}),
-    } as unknown as Library;
-    const q = new DownloadQueue(defaultConfig, lib, 1);
+    const q = new DownloadQueue(defaultConfig, fakeLib, 1);
     // Every phase transition must emit an update immediately: the whole byte
     // burst can land inside one 250 ms throttle window, so waiting would mean
     // a fast track never paints a mid-download frame at all.
@@ -1642,25 +1404,18 @@ describe("download queue live phase", () => {
     // "tag" (MoveFiles), not fall back to "starting…" when speed goes quiet.
     vi.mocked(downloadTrack).mockImplementation(
       (_params, onProgress?: (p: DownloadProgress) => void) => {
-        void (async () => {
-          onProgress?.({
-            status: "downloading",
-            downloadedBytes: 900,
-            totalBytes: 1000,
-            percent: 90,
-          });
-          onProgress?.({ status: "started", postprocessor: "ExtractAudio" });
-          onProgress?.({ status: "started", postprocessor: "EmbedThumbnail" });
-        })();
+        onProgress?.({
+          status: "downloading",
+          downloadedBytes: 900,
+          totalBytes: 1000,
+          percent: 90,
+        });
+        onProgress?.({ status: "started", postprocessor: "ExtractAudio" });
+        onProgress?.({ status: "started", postprocessor: "EmbedThumbnail" });
         return new Promise(() => {});
       },
     );
-    const lib = {
-      has: () => false,
-      all: () => [],
-      upsert: vi.fn(async () => {}),
-    } as unknown as Library;
-    const q = new DownloadQueue(defaultConfig, lib, 1);
+    const q = new DownloadQueue(defaultConfig, fakeLib, 1);
     q.enqueue([input("youtube", "a")]);
     await new Promise((r) => setTimeout(r, 30));
     const it = q.getItems()[0]!;

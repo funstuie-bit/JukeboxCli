@@ -46,10 +46,26 @@ it("deduplicates requests and repeated pages, and retries failures only explicit
   const d = new QueueContinuation(repeat, [track("a")], append, status);
   await d.load(); expect(d.available).toBe(false); await d.load(); expect(repeat).toHaveBeenCalledTimes(1);
 });
-it("continues next at the page boundary without dropping queued extras", async () => {
+it("continues next at the page boundary", async () => {
   const p = new Playback(null, () => {}); await p.play(track("a")); p.setContinuationEnabled(true);
   p.setContinuation(async () => ({ tracks: [track("b")] }));
   await p.next(); expect(p.getState().track?.id).toBe("b"); p.quit();
+});
+it("keeps a queued extra ahead of the page when next is already waiting", async () => {
+  const p = new Playback(null, () => {});
+  await p.play(track("a"));
+  p.setContinuationEnabled(true);
+  let resolve!: (page: QueuePage) => void;
+  p.setContinuation(() => new Promise(r => { resolve = r; }));
+  const next = p.next();
+  p.enqueue(track("manual"), true);
+  resolve({ tracks: [track("b")] });
+  await next;
+  expect(p.getState().list.map(t => t.id)).toEqual(["a", "manual", "b"]);
+  expect(p.getState().track?.id).toBe("manual");
+  await p.next();
+  expect(p.getState().track?.id).toBe("b");
+  p.quit();
 });
 it("keeps shuffle order and avoids automatic requests during repeat-one", async () => {
   const p = new Playback(null, () => {});

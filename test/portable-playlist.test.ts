@@ -99,8 +99,13 @@ it("checks the playlist file before inspecting any local tracks", async () => {
   await fs.mkdir(paths.temp, { recursive: true });
   const file = path.join(paths.temp, "original.m3u");
   const link = path.join(paths.temp, "linked.m3u");
-  await writePlaylist(file, [], paths.temp);
+  const local = track(paths.temp);
+  await writePlaylist(file, [local], paths.temp);
   await fs.symlink(file, link);
-  await expect(readPlaylist(link, [], paths.temp)).rejects.toThrow();
-  await expect(readPlaylist(paths.temp, [], paths.temp)).rejects.toThrow();
+  const inspect = vi.fn(() => local.filePath);
+  const library = [{ ...local, get filePath() { return inspect(); } }];
+  await expect(readPlaylist(link, library, paths.temp)).rejects.toThrow();
+  expect(inspect).not.toHaveBeenCalled();
+  await expect(readPlaylist(paths.temp, library, paths.temp)).rejects.toThrow();
+  expect(inspect).not.toHaveBeenCalled();
 });

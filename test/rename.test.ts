@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { promises as fs } from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { tempDir } from "./temp-dir";
 import { renamePlaylist, renameTrack } from "../src/library/rename";
 import type { Track } from "../src/library/types";
 
@@ -35,7 +35,7 @@ const exists = (p: string) =>
   );
 
 async function makeSet(): Promise<{ root: string; dir: string }> {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "soundcli-ren-"));
+  const root = await tempDir();
   const dir = path.join(root, "SoundCloud", "lumen", "Old Mix");
   await fs.mkdir(dir, { recursive: true });
   await fs.writeFile(path.join(dir, "Lumen - First.m4a"), "1");
@@ -44,13 +44,14 @@ async function makeSet(): Promise<{ root: string; dir: string }> {
 }
 
 describe("renameTrack", () => {
-  it("moves the file, keeps the Artist - Title shape, and updates the index", async () => {
+  async function firstTrack(artist?: string) {
     const { dir } = await makeSet();
-    const lib = new FakeLibrary();
-    const t = track("sc:1", path.join(dir, "Lumen - First.m4a"), {
-      title: "First",
-      artist: "Lumen",
-    });
+    const t = track("sc:1", path.join(dir, "Lumen - First.m4a"), { title: "First", artist });
+    return { dir, t, lib: new FakeLibrary() };
+  }
+
+  it("moves the file, keeps the Artist - Title shape, and updates the index", async () => {
+    const { dir, lib, t } = await firstTrack("Lumen");
     expect(await renameTrack(lib, t, "Opening Song")).toBe("renamed");
     const moved = path.join(dir, "Lumen - Opening Song.m4a");
     expect(await exists(moved)).toBe(true);
@@ -62,11 +63,7 @@ describe("renameTrack", () => {
   });
 
   it("sanitizes characters that are illegal in filenames", async () => {
-    const { dir } = await makeSet();
-    const lib = new FakeLibrary();
-    const t = track("sc:1", path.join(dir, "Lumen - First.m4a"), {
-      title: "First",
-    });
+    const { dir, lib, t } = await firstTrack();
     expect(await renameTrack(lib, t, 'Say: "why?" <now>')).toBe("renamed");
     const moved = path.join(dir, "Say_ _why__ _now_.m4a");
     expect(await exists(moved)).toBe(true);
@@ -75,12 +72,7 @@ describe("renameTrack", () => {
   });
 
   it("refuses to overwrite another track's file on collision", async () => {
-    const { dir } = await makeSet();
-    const lib = new FakeLibrary();
-    const t = track("sc:1", path.join(dir, "Lumen - First.m4a"), {
-      title: "First",
-      artist: "Lumen",
-    });
+    const { dir, lib, t } = await firstTrack("Lumen");
     expect(await renameTrack(lib, t, "Second")).toBe("collision");
     // Both files intact, nothing written to the index.
     expect(await exists(path.join(dir, "Lumen - First.m4a"))).toBe(true);
@@ -102,11 +94,7 @@ describe("renameTrack", () => {
   });
 
   it("is a noop for an empty or unchanged title", async () => {
-    const { dir } = await makeSet();
-    const lib = new FakeLibrary();
-    const t = track("sc:1", path.join(dir, "Lumen - First.m4a"), {
-      title: "First",
-    });
+    const { lib, t } = await firstTrack();
     expect(await renameTrack(lib, t, "   ")).toBe("noop");
     expect(await renameTrack(lib, t, "First")).toBe("noop");
     expect(lib.upserted).toEqual([]);
