@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { coverArtFilter } from "../src/player/art";
-import { loadCoverArt, loadSixelImage } from "../src/player/art";
+import { coverArtFilter, loadCoverArt, loadSixelImage } from "../src/player/art";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import os from "node:os";
