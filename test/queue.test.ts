@@ -1077,8 +1077,11 @@ describe("download queue auto-clear", () => {
     return q;
   }
 
-  beforeEach(() => { vi.useFakeTimers(); });
-  afterEach(() => { vi.useRealTimers(); });
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.spyOn(drift, "fileSizeOf").mockResolvedValue(7);
+  });
+  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
   it("clears immediately at zero linger and keeps the totals", async () => {
     const q = await completedQueue();
