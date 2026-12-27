@@ -12,6 +12,9 @@ import type { StreamTrack } from "../../player/media";
 
 type ViewMode = "servers" | "browse" | "artist-albums" | "tracks" | "add-url" | "add-user" | "add-secret" | "search" | "loading";
 
+const TAB_LIFETIME_MS = 30_000;
+type TabPage = { list: RemoteCollection[]; expires: number };
+
 const TAB_LABELS: Record<ServerBrowseTab, string> = {
   recent: "recent",
   "by-artist": "albums by artist",
@@ -42,10 +45,24 @@ export function Servers() {
   const [notice, setNotice] = useState("");
   const ctrl = useRef<AbortController | null>(null);
 
+  // At most one page per browse tab for this visit. No tokens, searches or
+  // playback URLs. Reopening the server always starts a new visit.
+  const pages = useRef(new Map<ServerBrowseTab, TabPage>());
+  const leaveServer = () => {
+    ctrl.current?.abort();
+    pages.current.clear();
+    setActiveServer(null); setCollections([]); setTracks([]);
+    setActiveArtist(null); setArtistAlbums([]); setHeading("");
+    setCursor(0); setMode("servers"); setNotice("");
+  };
+
   useEffect(() => {
-    if (!mediaServers) return;
-    setServers(mediaServers.all());
-    return mediaServers.onChange(() => setServers(mediaServers.all()));
+    const sync = () => {
+      leaveServer(); // A server can be removed or reauthenticated under the same ID.
+      setServers(mediaServers?.all() ?? []);
+    };
+    sync();
+    return mediaServers?.onChange(sync);
   }, [mediaServers]);
   useEffect(() => () => ctrl.current?.abort(), []);
   useEffect(() => {
@@ -63,6 +80,14 @@ export function Servers() {
     const ac = new AbortController(); ctrl.current = ac;
     setActiveServer(srv); setTab(nextTab); setActiveArtist(null); setArtistAlbums([]);
     if (remember && config.serverBrowseTab !== nextTab) setConfig({ ...config, serverBrowseTab: nextTab });
+    const show = (list: RemoteCollection[]) => {
+      setCollections(list); setCursor(0); setBrowseCursor(0); setMode("browse");
+      setNotice(`${list.length} ${TAB_LABELS[nextTab]} · [ ] switch view (saved) · / search · Enter opens`);
+    };
+    if (!remember || activeServer !== srv) pages.current.clear();
+    const page = pages.current.get(nextTab);
+    if (page && page.expires > Date.now()) return show(page.list);
+    pages.current.delete(nextTab);
     setLoadingReturn("servers");
     setMode("loading"); setNotice(`Loading ${TAB_LABELS[nextTab]} from ${srv.name}…`);
     try {
@@ -72,10 +97,13 @@ export function Servers() {
           : nextTab === "artists" ? await client.listArtists(ac.signal)
             : await client.listPlaylists(ac.signal);
       if (ac.signal.aborted) return;
-      setCollections(list); setCursor(0); setBrowseCursor(0); setMode("browse");
-      setNotice(`${list.length} ${TAB_LABELS[nextTab]} · [ ] switch view (saved) · / search · Enter opens`);
+      // An empty page can also represent a provider error sent with HTTP 200.
+      if (list.length > 0 && list.length <= 10_000) {
+        pages.current.set(nextTab, { list, expires: Date.now() + TAB_LIFETIME_MS });
+      }
+      show(list);
     } catch (e) {
-      if (!ac.signal.aborted) { setMode("servers"); setNotice(e instanceof Error ? e.message : "Could not reach server."); }
+      if (!ac.signal.aborted) { leaveServer(); setNotice(e instanceof Error ? e.message : "Could not reach server."); }
     }
   };
 
@@ -160,7 +188,11 @@ export function Servers() {
       return;
     }
     if (mode === "loading") {
-      if (key.escape) { ctrl.current?.abort(); setMode(loadingReturn); setNotice("Cancelled"); }
+      if (key.escape) {
+        if (loadingReturn === "servers") leaveServer();
+        else { ctrl.current?.abort(); setMode(loadingReturn); }
+        setNotice("Cancelled");
+      }
       return;
     }
     if (key.escape) {
@@ -170,7 +202,7 @@ export function Servers() {
         return;
       }
       if (mode === "artist-albums") { setMode("browse"); setActiveArtist(null); setCursor(browseCursor); return; }
-      if (mode === "browse") { setMode("servers"); setActiveServer(null); setCursor(0); return; }
+      if (mode === "browse") { leaveServer(); return; }
     }
     if (mode === "servers" && input === "a") { setDraftUrl(""); setDraftUser(""); setMode("add-url"); setNotice(""); return; }
     if ((mode === "browse" || mode === "artist-albums") && input === "/") { setMode("search"); setNotice(""); return; }
