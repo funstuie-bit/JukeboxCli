@@ -1,3 +1,4 @@
+import { boundedText } from "../util/response";
 import { trackFromUrl, playbackUrl } from "./url";
 import type { StreamTrack } from "./media";
 import { cleanText } from "../util/format";
@@ -62,7 +63,7 @@ export function feedsFromHtml(html: string, pageUrl: string): StreamTrack[] {
 
 /** PLS/M3U entry lists; HLS stays one feed, never expose its segments as stations. */
 export function feedsFromPlaylist(text: string, url: string): StreamTrack[] {
-  if (/#EXT-X-(?:TARGETDURATION|STREAM-INF|MEDIA-SEQUENCE)/i.test(text)) return [named(url, new URL(url).hostname)];
+  if (/#EXT-X-(?:TARGETDURATION|STREAM-INF|MEDIA-SEQUENCE)/i.test(text)) return [{ ...trackFromUrl(url, true, { verifiedHls: true }), title: new URL(url).hostname }];
   const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
   const entries: { url: string; name?: string }[] = [];
   if (/^\s*\[playlist\]/im.test(text)) {
@@ -100,20 +101,6 @@ async function request(url: string, signal: AbortSignal, fetcher: Fetcher): Prom
     return { response, url };
   }
   throw Error("Too many station redirects. Try a direct audio URL.");
-}
-async function readText(response: Response): Promise<string> {
-  if (Number(response.headers.get("content-length")) > MAX_BYTES) { await response.body?.cancel(); throw Error("Station page is too large to inspect safely."); }
-  const reader = response.body?.getReader(); if (!reader) return "";
-  const chunks: Uint8Array[] = []; let bytes = 0;
-  try {
-    while (true) {
-      const part = await reader.read(); if (part.done) break;
-      bytes += part.value.byteLength;
-      if (bytes > MAX_BYTES) throw Error("Station page is too large to inspect safely.");
-      chunks.push(part.value);
-    }
-    return Buffer.concat(chunks).toString("utf8");
-  } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
 }
 
 // Explicit compatibility entries for supported broadcaster sites, verified
@@ -154,7 +141,7 @@ export async function discoverFeeds(input: string, radio: boolean, signal: Abort
       track.title = cleanText(response.headers.get("icy-name") || track.title).slice(0, 120);
       return { tracks: [track], note: "Audio feed identified · nothing downloaded" };
     }
-    const text = await readText(response);
+    const text = await boundedText(response, MAX_BYTES, "Station page is too large to inspect safely.");
     const tracks = playlist || /^\s*(?:#EXTM3U|\[playlist\])/i.test(text)
       ? feedsFromPlaylist(text, url) : feedsFromHtml(text, url);
     if (!tracks.length) throw Error("No public audio feeds found. The site may need JavaScript/login; paste its direct stream instead.");
