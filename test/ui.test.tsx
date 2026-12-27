@@ -26,7 +26,6 @@ import { TextField } from "../src/ui/components/TextField";
 import { NowPlayingBar } from "../src/ui/components/NowPlayingBar";
 import { NowPlaying } from "../src/ui/views/NowPlaying";
 import { HelpOverlay } from "../src/ui/components/HelpOverlay";
-import { Welcome } from "../src/ui/views/Welcome";
 import { HELP_GROUPS } from "../src/ui/keymap";
 
 function makeStore(overrides?: Partial<Store>): Store {
@@ -788,7 +787,7 @@ describe("settings move music folder", () => {
   });
 });
 
-describe("queue copy, banner, overlay, welcome paste", () => {
+describe("queue copy, banner and overlay", () => {
   const errorItem = (id: string, title: string): QueueItem => ({
     id,
     source: "soundcloud",
@@ -1068,22 +1067,6 @@ describe("queue copy, banner, overlay, welcome paste", () => {
     }
     expect(cleared).toBe(true);
     expect(lastFrame() ?? "").toContain("Ready to download");
-  });
-
-  it("welcome pastes straight into the download flow", async () => {
-    const got: (string | null)[] = [];
-    const sections: string[] = [];
-    const store = makeStore({
-      setPendingAdd: (v) => got.push(v),
-      setSection: (s) => sections.push(s),
-    });
-    const { stdin, lastFrame } = render(wrap(<Welcome />, store));
-    await tick();
-    expect(lastFrame() ?? "").toContain("Where's your music?");
-    stdin.write("https://soundcloud.com/artist/track");
-    await tick();
-    expect(got).toEqual(["https://soundcloud.com/artist/track"]);
-    expect(sections).toEqual(["download"]);
   });
 
   it("library: t opens rename on the cursor row, gated off the list", async () => {

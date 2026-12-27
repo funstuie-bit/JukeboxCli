@@ -162,7 +162,6 @@ interface CacheEntry {
 }
 
 const cache = new Map<string, CacheEntry>();
-const inflight = new Map<string, Promise<void>>();
 
 function entryFor(filePath: string): CacheEntry {
   let e = cache.get(filePath);
@@ -171,14 +170,6 @@ function entryFor(filePath: string): CacheEntry {
     cache.set(filePath, e);
   }
   return e;
-}
-
-/** Drop an entry (the file changed or was deleted). */
-export function forgetArt(filePath: string): void {
-  for (const key of images.keys()) if (key.startsWith(`${filePath}:`) ||
-      key.startsWith(`sixel:cover:${filePath}:`) || key.startsWith(`sixel:contain:${filePath}:`)) images.delete(key);
-  cache.delete(filePath);
-  inflight.delete(filePath);
 }
 
 /** Hard cap the cache so a very long session doesn't grow it forever. */
@@ -343,30 +334,4 @@ export async function loadWaveform(
   } catch {
     return null;
   }
-}
-
-/**
- * Load both art and waveform for a track once; concurrent callers share one
- * run. Fires-and-forget usage is fine — every getter caches.
- */
-export function ensureTrackVisuals(
-  filePath: string,
-  cols: number,
-  rows: number,
-  buckets: number,
-): Promise<void> {
-  const key = `${filePath}:${cols}x${rows}:${buckets}`;
-  let p = inflight.get(key);
-  if (!p) {
-    p = (async () => {
-      await Promise.all([
-        loadCoverArt(filePath, cols, rows),
-        loadWaveform(filePath, buckets),
-      ]);
-    })().finally(() => {
-      inflight.delete(key);
-    });
-    inflight.set(key, p);
-  }
-  return p;
 }
