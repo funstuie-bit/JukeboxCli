@@ -36,7 +36,10 @@ try {
   while (p.getState().position < 1 && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
   assert(p.getState().position >= 1, "Audio position did not advance");
   await p.togglePause();
-  assert(!JSON.stringify(p.session()).includes("googlevideo.com"));
+  const snapshot = p.session();
+  assert.equal(snapshot.ids[snapshot.index], track.id);
+  assert.equal(snapshot.streams?.[track.id]?.streamUrl, track.streamUrl);
+  assert(!JSON.stringify(snapshot).includes("googlevideo.com"));
   console.log("PASS: live service resolution, enriched metadata, muted paused load, audio progress, pause and stable session URL");
   console.log(`Isolated fixture: ${profile}`);
 } finally { p.quit(); }

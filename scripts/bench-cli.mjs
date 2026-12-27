@@ -56,7 +56,10 @@ try {
   delay = 120;
   await measure("120 ms delay", ["--bar"], check);
   drop = true;
-  await measure("truncated reply", ["--bar"], r => assert.match(r.stderr, /Control socket/), 3);
+  await measure("truncated reply", ["--bar"], r => {
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /Control socket/);
+  }, 3);
 } finally {
   server.close();
   await rm(home, { recursive: true, force: true });
