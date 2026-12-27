@@ -16,7 +16,7 @@ export function playbackUrl(input: string): URL {
 const youtubeHosts = new Set(["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be", "www.youtu.be"]);
 
 /** No network lookup until playback. Never store tracking/signed YouTube links. */
-export function trackFromUrl(input: string, radio = false): StreamTrack {
+export function trackFromUrl(input: string, radio = false, options: { verifiedHls?: boolean } = {}): StreamTrack {
   const url = playbackUrl(input);
   if (youtubeHosts.has(url.hostname.toLowerCase())) {
     const id = url.hostname.endsWith("youtu.be") ? url.pathname.slice(1)
@@ -31,7 +31,7 @@ export function trackFromUrl(input: string, radio = false): StreamTrack {
   // Radio needs an actual endpoint, not a station homepage. mpv determines
   // whether it can decode the response. Never send unrelated browser cookies.
   const streamUrl = url.href;
-  if (/\.(pls|m3u)$/i.test(url.pathname)) throw new Error("Use the station's direct audio or HLS (.m3u8) endpoint, not a PLS/M3U station list.");
+  if (!options.verifiedHls && /\.(pls|m3u)$/i.test(url.pathname)) throw new Error("Use the station's direct audio or HLS (.m3u8) endpoint, not a PLS/M3U station list.");
   const type = radio ? "radio" : "direct";
   const id = createHash("sha256").update(streamUrl).digest("hex");
   return { kind: "stream", id: `stream:${type}:${id}`, source: "link", sourceTrackId: id,
