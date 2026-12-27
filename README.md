@@ -239,6 +239,11 @@ This is a text preview, so it also works in terminals without image support.
 
 ### Main controls
 
+Use `jukeboxcli --bar` for a status bar or `jukeboxcli --ctl status --json`
+for scripts. These commands skip loading the dashboard and report an interrupted
+reply as soon as the player closes the connection. After a build, run
+`node scripts/bench-cli.mjs` to measure startup with a local test socket.
+
 **Mouse clicks are opt-in.** Press **u on Home → Mouse clicks**, or open **9 Settings → Keyboard and mouse → Mouse**
 and choose **click** for left-click play/open and right-click actions. The default
 **wheel** setting scrolls only; **off** disables mouse input. Shift-drag selects

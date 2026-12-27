@@ -1,3 +1,4 @@
+import { isImportedPack } from "./preset-names";
 import { promises as fs, constants, createWriteStream } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -12,7 +13,6 @@ const accepted = /\.(milk|png|jpe?g|dds|tga|bmp|dib)$/i;
 const notice = /^(license|copying|readme|notice)([._ -].*)?$/i;
 export interface ImportedPack { id: `import:${string}`; name: string; presets: number; textures: number; bytes: number }
 export interface PackPreview extends ImportedPack { stage: string; names: string[] }
-export const isImportedPack = (value: unknown): value is ImportedPack["id"] => typeof value === "string" && /^import:[a-f0-9-]{36}$/.test(value);
 export async function listImportedPacks(base = importedRoot): Promise<ImportedPack[]> {
   const names = await fs.readdir(base).catch(() => []);
   const packs: ImportedPack[] = [];

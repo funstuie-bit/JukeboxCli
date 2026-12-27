@@ -4,7 +4,9 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
 export default defineConfig({
-  entry: { app: "src/index.tsx" },
+  // Keep one explicit lazy boundary without splitting every dynamic import.
+  entry: { app: "src/index.tsx", application: "src/application.tsx" },
+  external: ["./application.js"],
   format: ["esm"],
   target: "node22",
   platform: "node",
