@@ -3,8 +3,14 @@ import { render, cleanup } from "ink-testing-library";
 import { StoreContext } from "../src/ui/store";
 import { makeStore } from "../scripts/fake-data";
 import { Home } from "../src/ui/sections/Home";
-import { ASCII_COMPACT_JUKEBOX, ASCII_JUKEBOX, COMPACT_JUKEBOX, JUKEBOX_MARK } from "../src/ui/components/JukeboxMark";
+import { ASCII_COMPACT_JUKEBOX, ASCII_JUKEBOX, JukeboxMark } from "../src/ui/components/JukeboxMark";
 afterEach(cleanup);
+// Ink trims trailing spaces. Check the actual painted bounds before restoring the margin.
+function renderedMark(compact = false) {
+  const rows = render(<JukeboxMark compact={compact} />).lastFrame()!.split("\n");
+  expect(rows.map(row => row.length)).toEqual(compact ? [14,16,17,17,17,17] : [18,21,22,23,23,23,23,23,23,23]);
+  return rows.map(row => row.padEnd(compact ? 17 : 25)).join("\n");
+}
 const tick = () => new Promise(r => setTimeout(r, 30));
 describe("listening-first Home", () => {
   it("shows a protocol-independent jukebox on roomy first launch; no implicit download", async () => {
@@ -38,10 +44,10 @@ describe("listening-first Home", () => {
   });
   it("offers an ASCII-only alternative without any escape sequences", () => {
     expect(ASCII_JUKEBOX).toMatch(/^[\x20-\x7e\n]+$/);
-    expect(JUKEBOX_MARK).not.toContain("\x1b");
+    expect(renderedMark()).not.toContain("\x1b");
   });
   it("aligns both cabinet walls with the bottom corners in both marks", () => {
-    for (const mark of [JUKEBOX_MARK, ASCII_JUKEBOX]) {
+    for (const mark of [renderedMark(), ASCII_JUKEBOX]) {
       const lines = mark.split("\n");
       const bottom = lines.at(-1)!;
       const leftCorner = bottom.search(/\S/);
@@ -53,19 +59,19 @@ describe("listening-first Home", () => {
     }
   });
   it("centres the speaker grille under the selection buttons in both marks", () => {
-    for (const mark of [JUKEBOX_MARK, ASCII_JUKEBOX]) {
+    for (const mark of [renderedMark(), ASCII_JUKEBOX]) {
       const lines = mark.split("\n");
       const buttons = lines[6]!;
       const centre = (buttons.indexOf("[") + buttons.indexOf("]")) / 2;
       for (const row of lines.slice(7, 9)) {
-        const innerLeft = row.indexOf(mark === JUKEBOX_MARK ? "┃ " : "| ") + 2;
-        const innerRight = row.lastIndexOf(mark === JUKEBOX_MARK ? " ┃" : " |") - 1;
+        const innerLeft = row.indexOf(mark !== ASCII_JUKEBOX ? "┃ " : "| ") + 2;
+        const innerRight = row.lastIndexOf(mark !== ASCII_JUKEBOX ? " ┃" : " |") - 1;
         expect((innerLeft + innerRight) / 2).toBe(centre);
       }
     }
   });
   it("centres the arch, CLI buttons and grille on the cabinet axis", () => {
-    for (const mark of [JUKEBOX_MARK, ASCII_JUKEBOX]) {
+    for (const mark of [renderedMark(), ASCII_JUKEBOX]) {
       const lines = mark.split("\n");
       expect(lines.every(row => row.length === 25)).toBe(true);
       for (const row of lines) {
@@ -76,7 +82,7 @@ describe("listening-first Home", () => {
     }
   });
   it("centres the arched compact jukebox and restores the full mark on laptop heights", () => {
-    for (const mark of [COMPACT_JUKEBOX, ASCII_COMPACT_JUKEBOX]) {
+    for (const mark of [renderedMark(true), ASCII_COMPACT_JUKEBOX]) {
       const lines = mark.split("\n");
       expect(lines.length).toBe(6);
       expect(lines.every(row => row.length === 17)).toBe(true);

@@ -364,10 +364,11 @@ export function Settings() {
     mode === "cookies-file" || mode === "cookies-browser" ||
     writingFiles ||
     mode === "pacing" || mode === "theme-editor" || mode === "shortcuts" || (mode === "visualizer-install" && visualizerBusy);
+  const capture = !inSubPage ? "none" : mode === "moving" ? "busy" : isTextPage ? "text" : "picker";
   useEffect(() => {
-    setCaptureMode(!inSubPage ? "none" : isTextPage ? "text" : "picker");
+    setCaptureMode(capture);
     return () => setCaptureMode("none");
-  }, [inSubPage, isTextPage, setCaptureMode]);
+  }, [capture, setCaptureMode]);
 
   useInput(
     (_input, key) => {

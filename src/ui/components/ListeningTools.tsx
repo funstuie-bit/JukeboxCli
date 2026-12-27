@@ -15,12 +15,13 @@ export function ListeningTools({ close }: { close: () => void }) {
   const speed = validPlaybackSpeed(s.config.playbackSpeed ?? st.speed ?? 1);
   const replayGain = validReplayGain(s.config.replayGain ?? st.replayGain);
   const loudnessNorm = s.config.loudnessNorm === true;
+  const sponsor = validSponsorBlock(s.config.sponsorBlock);
   const sleepFade = s.config.sleepFade !== false;
   const timer = (mode: "minutes" | "track" | "album" | "off") => { s.playback.setSleepTimer(mode, minutes); setError(""); };
   const applySpeed = async (next: number) => {
     const clamped = validPlaybackSpeed(next);
     await s.playback.setSpeed(clamped);
-    s.setConfig({ ...s.config, playbackSpeed: clamped });
+    s.setConfig(current => ({ ...current, playbackSpeed: clamped }));
     setError(`Playback speed: ${clamped.toFixed(2).replace(/\.00$/, "")}×`);
   };
   const choices = [
@@ -31,12 +32,12 @@ export function ListeningTools({ close }: { close: () => void }) {
     { label: "Cancel sleep timer", run: () => timer("off") },
     { label: `Sleep timer fade-out: ${sleepFade ? "ON (10s)" : "off"}`, run: () => { const next = !sleepFade; s.playback.setSleepFade(next); s.setConfig({ ...s.config, sleepFade: next }); } },
     { label: `Playback speed: ${speed.toFixed(2).replace(/\.00$/, "")}× · ←/→ adjust · Enter resets 1×`, run: () => applySpeed(1) },
-    { label: `ReplayGain (local tags): ${replayGain}`, run: async () => { const next = nextReplayGain(replayGain); await s.playback.setReplayGain(next); s.setConfig({ ...s.config, replayGain: next }); setError(`ReplayGain: ${next}`); } },
-    { label: `Loudness normalisation (mixed sources): ${loudnessNorm ? "ON" : "bypassed"}`, run: async () => { const next = !loudnessNorm; await s.playback.setLoudnessNorm(next); s.setConfig({ ...s.config, loudnessNorm: next }); setError(`Loudness normalisation: ${next ? "ON" : "bypassed"}`); } },
+    { label: `ReplayGain (local tags): ${replayGain}`, run: async () => { const next = nextReplayGain(replayGain); await s.playback.setReplayGain(next); s.setConfig(current => ({ ...current, replayGain: next })); setError(`ReplayGain: ${next}`); } },
+    { label: `Loudness normalisation (mixed sources): ${loudnessNorm ? "ON" : "bypassed"}`, run: async () => { const next = !loudnessNorm; await s.playback.setLoudnessNorm(next); s.setConfig(current => ({ ...current, loudnessNorm: next })); setError(`Loudness normalisation: ${next ? "ON" : "bypassed"}`); } },
     { label: `EQ: ${eq.enabled ? "ON" : "bypassed"} · unsaved draft`, run: () => setEq(v => ({ ...v, enabled: !v.enabled })) },
     ...presets.map(([name, gains]) => ({ label: `Preset: ${name}`, run: () => setEq({ enabled: name !== "Flat", gains: [...gains] }) })),
     ...EQ_BANDS.map((hz, i) => ({ label: `${hz >= 1000 ? `${hz / 1000}k` : hz} Hz: ${eq.gains[i]} dB · ←/→`, run: () => {} })),
-    { label: "Save EQ (Flat bypasses all EQ filters)", run: async () => { await s.playback.setEqualizer(eq); s.setConfig({ ...s.config, equalizer: eq }); setError("Saved equaliser"); } },
+    { label: "Save EQ (Flat bypasses all EQ filters)", run: async () => { await s.playback.setEqualizer(eq); s.setConfig(current => ({ ...current, equalizer: eq })); setError("Saved equaliser"); } },
     { label: `Low-power visuals: ${s.config.lowPower ? "ON" : "off"}`, run: () => s.setConfig({ ...s.config, lowPower: !s.config.lowPower }) },
     { label: `Desktop track notifications: ${s.config.desktopNotifications ? "ON" : "off"}`, run: () => s.setConfig({ ...s.config, desktopNotifications: !s.config.desktopNotifications }) },
     { label: `Pause for system sleep: ${s.config.lifecycle === false ? "off" : "ON"}`, run: () => s.setConfig({ ...s.config, lifecycle: s.config.lifecycle === false }) },
@@ -47,20 +48,18 @@ export function ListeningTools({ close }: { close: () => void }) {
       s.playback.setAutoplayEnabled(next);
       s.setConfig({ ...s.config, autoplaySimilar: next });
     } },
-    { label: `SponsorBlock auto-skip (YouTube): ${validSponsorBlock(s.config.sponsorBlock).enabled ? "ON" : "off"}`, run: () => {
-      const cur = validSponsorBlock(s.config.sponsorBlock);
-      const next = { ...cur, enabled: !cur.enabled };
+    { label: `SponsorBlock auto-skip (YouTube): ${sponsor.enabled ? "ON" : "off"}`, run: () => {
+      const next = { ...sponsor, enabled: !sponsor.enabled };
       s.playback.setSponsorBlock(next);
       s.setConfig({ ...s.config, sponsorBlock: next });
     } },
     ...SPONSORBLOCK_CATEGORIES.map((cat: SponsorBlockCategory) => {
-      const cur = validSponsorBlock(s.config.sponsorBlock);
-      const on = cur.categories.includes(cat);
+      const on = sponsor.categories.includes(cat);
       return {
         label: `  SponsorBlock category · ${cat}: ${on ? "ON" : "off"}`,
         run: () => {
-          const categories = on ? cur.categories.filter(c => c !== cat) : [...cur.categories, cat];
-          const next = validSponsorBlock({ ...cur, categories: categories.length ? categories : cur.categories });
+          const categories = on ? sponsor.categories.filter(c => c !== cat) : [...sponsor.categories, cat];
+          const next = validSponsorBlock({ ...sponsor, categories: categories.length ? categories : sponsor.categories });
           s.playback.setSponsorBlock(next);
           s.setConfig({ ...s.config, sponsorBlock: next });
         },
@@ -72,10 +71,17 @@ export function ListeningTools({ close }: { close: () => void }) {
   ];
   const speedRow = 5 + timerPresets.length;
   const eqBandStart = speedRow + 4 + presets.length;
-  const run = (i: number) => { setRow(i); void Promise.resolve().then(() => choices[i]?.run()).catch(e => setError(e instanceof Error ? e.message : "Action failed")); };
+  const run = (i: number) => {
+    if (i !== row) setConfirmClear(false);
+    setRow(i);
+    void Promise.resolve().then(() => choices[i]?.run()).catch(e => setError(e instanceof Error ? e.message : "Action failed"));
+  };
   useInput((input, key) => {
     if (key.escape) { if (confirmClear) setConfirmClear(false); else close(); return; }
-    if (key.upArrow || key.downArrow) setRow(i => Math.max(0, Math.min(choices.length - 1, i + (key.upArrow ? -1 : 1))));
+    if (key.upArrow || key.downArrow) {
+      setConfirmClear(false);
+      setRow(i => Math.max(0, Math.min(choices.length - 1, i + (key.upArrow ? -1 : 1))));
+    }
     if (key.return) run(row);
     if (key.leftArrow || key.rightArrow) {
       const delta = key.rightArrow ? 1 : -1;

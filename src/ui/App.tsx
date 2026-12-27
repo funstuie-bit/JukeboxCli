@@ -264,7 +264,7 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
   useEffect(() => { if (!sidebarVisible && region === "sidebar") setRegion("content"); }, [sidebarVisible,region]);
   const [captureMode, setCaptureMode] = useState<CaptureMode>("none");
   // Overlays own input without destroying the underlying section's text mode.
-  const uiCaptureMode = commands || listeningTools ? "menu" : miniVisible ? "none" : captureMode;
+  const uiCaptureMode = commands || listeningTools ? "menu" : miniVisible || captureMode === "lyrics" ? "none" : captureMode;
   useMouseWheel(uiCaptureMode === "text" && config?.mouseMode !== "click" ? "off" : config?.mouseMode ?? "off", uiCaptureMode === "text");
   const [showHelp, setShowHelp] = useState(false);
   // Full-screen Now Playing view, toggled with `m` from any section. The
@@ -544,7 +544,9 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
         return;
       }
       // A TextField owns the whole keyboard while the user is typing.
-      if (uiCaptureMode === "text" || uiCaptureMode === "menu") return;
+      if (uiCaptureMode === "text" || uiCaptureMode === "menu" || uiCaptureMode === "busy") return;
+      // Claim only the physical lyrics save key. Rebound shuffle still works.
+      if (captureMode === "lyrics" && input === "s" && !key.ctrl && !key.meta) return;
       const userBindings = Object.values(config?.keybindings ?? {});
       if (key.ctrl && input === "k" && !userBindings.includes("ctrl+k")) { setCommands(true); return; }
       if (key.ctrl && input === "e" && !userBindings.includes("ctrl+e")) { setListeningTools(true); return; }
@@ -718,11 +720,15 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
   );
 
   const setConfig = useCallback(
-    (c: Config) => {
+    (next: Config | ((current: Config) => Config)) => {
+      // ConfigSession updates its effective snapshot synchronously before queuing disk writes.
+      const session = configSession.current;
+      if (!session) return;
+      const c = typeof next === "function" ? next(session.get()) : next;
       setConfigState(c);
       boot?.queue.updateConfig(c);
       boot?.playback.setContinuationEnabled(c.queueContinuation === true);
-      void configSession.current?.save(c).catch(() => setMpvStatus("Could not save settings; changes apply to this launch only."));
+      void session.save(c).catch(() => setMpvStatus("Could not save settings; changes apply to this launch only."));
     },
     [boot],
   );

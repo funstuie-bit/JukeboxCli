@@ -4,7 +4,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import stringWidth from "string-width";
 import { Home } from "../src/ui/sections/Home";
 import { StoreContext, type Store } from "../src/ui/store";
-import { JukeboxMark, JUKEBOX_MARK } from "../src/ui/components/JukeboxMark";
+import { JukeboxMark } from "../src/ui/components/JukeboxMark";
 import { defaultConfig, type Config } from "../src/config/config";
 import { makeStore, makeFakePlayback } from "../scripts/fake-data";
 import { renderReady, press, act } from "./ink-input";
@@ -110,7 +110,7 @@ it("decorates only the cabinet grille when motion is enabled and stops its timer
     const v=await renderReady(<JukeboxMark animate/>);
     const initial=v.lastFrame();await act(async()=>{vi.advanceTimersByTime(900);});
     expect(v.lastFrame()).not.toBe(initial);expect(v.lastFrame()).toContain("[ C L I ]");
-    expect(v.lastFrame()!.split("\n").map(row=>row.length)).toEqual(JUKEBOX_MARK.split("\n").map(row=>row.trimEnd().length));
+    expect(v.lastFrame()!.split("\n").map(row=>row.length)).toEqual(initial!.split("\n").map(row=>row.trimEnd().length));
     const timer=interval.mock.results[interval.mock.calls.findIndex(call=>call[1]===900)]!.value;
     await act(async()=>v.unmount());expect(clear).toHaveBeenCalledWith(timer);
   } finally {interval.mockRestore();clear.mockRestore();vi.useRealTimers();}

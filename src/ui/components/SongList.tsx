@@ -53,7 +53,6 @@ interface SongListProps {
   preview?: (value: string | undefined) => ReactNode;
   /** A positive width puts details alongside the list; otherwise below it. */
   previewWidth?: number;
-  previewRows?: number;
   freezePreview?: boolean;
   selectionKey?: string;
 }
@@ -70,7 +69,6 @@ type Row =
  * (a header simply scrolls off the top when the cursor moves past it).
  */
 function scrollStart(rows: Row[], cursorRow: number, height: number): number {
-  if (cursorRow < 0 || rows.length === 0) return 0;
   const maxStart = Math.max(0, rows.length - height);
   return Math.min(Math.max(0, cursorRow - Math.floor(height / 2)), maxStart);
 }
@@ -102,7 +100,6 @@ export function SongList({
   onQueueMany,
   preview,
   previewWidth = 0,
-  previewRows = 3,
   freezePreview = false,
   selectionKey,
 }: SongListProps) {
@@ -119,12 +116,14 @@ export function SongList({
   // of thousands of rows.
   const { rows, selectableCount, numWidth, values, rowOfIdx } = useMemo(() => {
     const rows: Row[] = [];
+    const values: string[] = [];
     // Row position of each selectable idx, so cursor lookups stay O(1).
     const rowOfIdx: number[] = [];
     let idx = 0;
     let no = 0;
     if (action) {
       rowOfIdx.push(rows.length);
+      values.push(action.value);
       rows.push({ kind: "action", value: action.value, label: action.label, idx });
       idx++;
     }
@@ -134,16 +133,11 @@ export function SongList({
       for (const item of g.items) {
         no++;
         rowOfIdx.push(rows.length);
+        values.push(item.value);
         rows.push({ kind: "item", item, idx, no });
         idx++;
       }
     }
-    const values: string[] = rows
-      .filter(
-        (r): r is Extract<Row, { idx: number }> =>
-          r.kind === "action" || r.kind === "item",
-      )
-      .map((r) => (r.kind === "action" ? r.value : r.item.value));
     // Width of the widest track number, so the index column stays aligned.
     return { rows, selectableCount: idx, numWidth: String(no).length, values, rowOfIdx };
   }, [groups, action]);
@@ -156,6 +150,7 @@ export function SongList({
   const availableRows = Math.max(1, listRows - reserveRows);
   const showMarks = !!onQueueMany && availableRows >= 2;
   const showNotice = !!notice && availableRows - (showMarks ? 1 : 0) >= 2;
+  const previewRows = 3;
   const extraRows = (showMarks ? 1 : 0) + (preview && !previewWidth ? previewRows : 0);
 
   // A page-jump moves by roughly a visible screenful.
@@ -163,6 +158,7 @@ export function SongList({
 
   useInput(
     (input, key) => {
+      const row = rows[rowOfIdx[clamped] ?? -1];
       // Single steps wrap around the edges; page jumps still clamp.
       if (key.upArrow) setCursor(wrapStep(clamped, -1, selectableCount));
       else if (key.downArrow)
@@ -176,7 +172,6 @@ export function SongList({
         const v = values[clamped];
         if (v) onSelect(v);
       } else if (input === "x" && onQueueMany) {
-        const row = rows[rowOfIdx[clamped] ?? -1];
         if (row?.kind === "item") {
           setMarked(previous => {
             const result = new Set(previous);
@@ -194,7 +189,6 @@ export function SongList({
         setNotice(`${selected.length} tracks ${input === "P" ? "queued next" : "added to queue"} · 6 Queue`);
         setMarked(new Set());
       } else if ((input === "A" || input === "P") && onQueue) {
-        const row = rows[rowOfIdx[clamped] ?? -1];
         if (row?.kind === "item") {
           const already = playback.getState().list.some(t => t.id === row.item.value);
           onQueue(row.item.value, input === "P");
@@ -206,11 +200,9 @@ export function SongList({
         if (deleteTargetsPlaying && playingId) {
           onDelete(playingId);
         } else {
-          const row = rows[rowOfIdx[clamped] ?? -1];
           if (row?.kind === "item") onDelete(row.item.value);
         }
       } else if (input === "t" && onRename) {
-        const row = rows[rowOfIdx[clamped] ?? -1];
         if (row?.kind === "item") onRename(row.item.value);
       }
     },

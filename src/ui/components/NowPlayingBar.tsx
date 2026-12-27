@@ -4,7 +4,7 @@ import { useStore, usePlayback } from "../store";
 import { mpvInstallHint } from "../../player/playback";
 import { cleanText, formatDuration, truncate } from "../../util/format";
 import { GradientBar } from "./GradientBar";
-import { COLOR, ICON } from "../theme";
+import { ICON } from "../theme";
 import { isLive } from "../../player/media";
 import { MouseRow } from "./MouseRow";
 
@@ -42,7 +42,7 @@ export function NowPlayingBar() {
   }
 
   const t = st.track;
-  if (st.notice) return <Text color={COLOR.warn} wrap="truncate-end">{st.paused ? "Ⅱ" : "▶"} {st.notice}{st.paused && st.engine === "mpv" ? " · space resumes" : ""}</Text>;
+  if (st.notice && !st.error) return <Text color={COLOR.warn} wrap="truncate-end">{st.paused ? "Ⅱ" : "▶"} {st.notice}{st.paused && st.engine === "mpv" ? " · space resumes" : ""}</Text>;
   if (st.error) return <Box width={Math.max(10, cols - 2)}>
     <Box flexGrow={1} minWidth={0}><Text color={COLOR.warn} wrap="truncate-end">{st.error}</Text></Box>
     {st.cookieRetryAvailable ? <MouseRow active={captureMode === "none" && !st.loading} onClick={() => { void playback.retryWithoutCookies(); }}>
@@ -77,32 +77,11 @@ export function NowPlayingBar() {
     </Box>
   );
 
-  // No mpv: we can't track position, so keep it honest and minimal.
-  if (st.engine === "external") {
-    return (
-      <Box>
-        {left}
-        <Box marginLeft={2} flexShrink={0}>
-          <Text dimColor>Playing in your default app</Text>
-        </Box>
-      </Box>
-    );
-  }
-
-  if (st.loading) {
-    return (
-      <Box>
-        {left}
-        <Box marginLeft={2} flexShrink={0}>
-          <Text dimColor>loading…</Text>
-        </Box>
-      </Box>
-    );
-  }
-
-  if (isLive(t)) return <Box>{left}<Box marginLeft={2} flexShrink={0}>
-    <Text color={COLOR.alt}>LIVE · {st.paused ? "disconnected" : "on air"} · {st.volume}%</Text>
-  </Box></Box>;
+  const status = st.engine === "external" ? <Text dimColor>Playing in your default app</Text>
+    : st.loading ? <Text dimColor>loading…</Text>
+    : isLive(t) ? <Text color={COLOR.alt}>LIVE · {st.paused ? "disconnected" : "on air"} · {st.volume}%</Text>
+    : null;
+  if (status) return <Box>{left}<Box marginLeft={2} flexShrink={0}>{status}</Box></Box>;
 
   // Quantize progress to whole bar cells before it reaches GradientBar: its
   // React.memo then skips the per-second ticks that land on the same cell.
