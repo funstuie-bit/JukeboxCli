@@ -239,7 +239,7 @@ it("keeps header, search input, suggestions and status on separate rows when sea
 
 it("keeps the submitted query through a cancelled draft, then invalidates a pending page on Watch Later", async () => {
   const { WatchLaterStore } = await import("../src/player/saved-lists");
-  const watchLater = WatchLaterStore.empty();
+  const watchLater = await WatchLaterStore.load();
   const pending = Promise.withResolvers<import("../src/sources/music").MusicPage>();
   const more = vi.fn(() => pending.promise);
   fixture.more.mockResolvedValueOnce({ title: "Results", items: [{ id: "two", title: "Second album", kind: "album" }], more });
