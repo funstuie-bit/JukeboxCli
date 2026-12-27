@@ -9,18 +9,18 @@ vi.mock("../src/config/cookies", async original => ({
   ...await original<typeof import("../src/config/cookies")>(), detectBrowserProfiles: vi.fn(),
 }));
 beforeEach(() => { vi.mocked(detectBrowserProfiles).mockResolvedValue([]); });
-async function open() {
+async function open(cookiesFromBrowser?: string, readyLabel = "Firefox · automatic profile") {
   const save = vi.fn();
   function Harness() {
     const [store] = useState(() => makeStore({region:"content",listRows:30}));
-    const [config,setConfig] = useState(store.config);
+    const [config,setConfig] = useState<typeof store.config>(() => ({ ...store.config, cookiesFromBrowser }));
     const [captureMode,setCaptureMode] = useState<CaptureMode>("none");
     return <StoreContext.Provider value={{...store,config,captureMode,setCaptureMode,setConfig:next=>{ save(next); setConfig(next); }}}><Settings /></StoreContext.Provider>;
   }
   const view = await renderReady(<Harness />);
   for (let i=0;i<4;i++) await press(view,"\x1b[B");
   await press(view,"\r");
-  await vi.waitFor(()=>expect(view.lastFrame()).toContain("Firefox · automatic profile"));
+  await vi.waitFor(()=>expect(view.lastFrame()).toContain(readyLabel));
   return {view,save};
 }
 it("still lets users choose a browser when no profiles are detected", async () => {
@@ -61,17 +61,7 @@ it("shows Clear cookies immediately on the first row when a browser profile is c
   vi.mocked(detectBrowserProfiles).mockResolvedValue([
     { browser: "chromium", profileName: "Default", label: "Chromium · Default", profilePath: "/tmp/chromium/Default", keyring: "gnomekeyring" },
   ]);
-  const save = vi.fn();
-  function Harness() {
-    const [store] = useState(() => makeStore({ region: "content", listRows: 30 }));
-    const [config, setConfig] = useState(() => ({ ...store.config, cookiesFromBrowser: "chromium+gnomekeyring:Default" }));
-    const [captureMode, setCaptureMode] = useState<CaptureMode>("none");
-    return <StoreContext.Provider value={{ ...store, config, captureMode, setCaptureMode, setConfig: next => { save(next); setConfig(next); } }}><Settings /></StoreContext.Provider>;
-  }
-  const view = await renderReady(<Harness />);
-  for (let i = 0; i < 4; i++) await press(view, "\x1b[B");
-  await press(view, "\r");
-  await vi.waitFor(() => expect(view.lastFrame()).toContain("Clear cookies"));
+  const { view, save } = await open("chromium+gnomekeyring:Default", "Clear cookies");
   expect(view.lastFrame()).toContain("↓ 1 more");
   await press(view, "\r");
   expect(save).toHaveBeenCalledWith(expect.objectContaining({ cookiesFromBrowser: undefined, cookiesFile: undefined }));

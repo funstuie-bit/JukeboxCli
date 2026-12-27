@@ -32,7 +32,7 @@ it("only auto-fetches with opt-in and stops at an empty continuation", async () 
 });
 it("retains manual L pagination by default", async () => {
   fixture.more.mockClear().mockResolvedValue({ title: "Results", items: [{ id: "2", title: "Second album", kind: "album" }] });
-  const store = makeStore({ region: "content" }); store.config.autoLoadMore = false;
+  const store = makeStore({ region: "content" });
   const view = await renderReady(<StoreContext.Provider value={store}><Discover /></StoreContext.Provider>);
   await press(view, "/"); await press(view, "test"); await press(view, "\r");
   await vi.waitFor(() => expect(view.lastFrame()).toContain("First album"));

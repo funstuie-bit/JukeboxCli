@@ -26,6 +26,9 @@ describe("trackSignature", () => {
     expect(trackSignature(a)).toBe(trackSignature(b));
   });
   it("strips emoji/symbols so decorated titles still match", () => {
+    expect(trackSignature({ artist: "Artist", title: "🔥 Song" })).toBe(
+      trackSignature({ artist: "Artist", title: "Song" }),
+    );
     expect(trackSignature({ artist: "Lumen", title: "Ember 🔥" })).toBe(
       trackSignature({ artist: "Lumen", title: "Ember" }),
     );
@@ -49,10 +52,11 @@ describe("findDuplicates", () => {
   });
 });
 
-describe("playlistFromPath", () => {
-  const lib = path.join(os.tmpdir(), "lib");
-  const p = (...segs: string[]) => path.join(lib, ...segs);
+const lib = path.join(os.tmpdir(), "lib");
+const p = (...segs: string[]) => path.join(lib, ...segs);
+const at = (...segs: string[]) => track({ filePath: p(...segs) });
 
+describe("playlistFromPath", () => {
   it("uses the immediate parent folder", () => {
     expect(playlistFromPath(p("My Mix", "song.mp3"), lib)).toBe("My Mix");
     expect(playlistFromPath(p("a", "Deep", "song.mp3"), lib)).toBe("Deep");
@@ -78,10 +82,6 @@ describe("playlistFromPath", () => {
 });
 
 describe("displaySource", () => {
-  const lib = path.join(os.tmpdir(), "lib");
-  const at = (...segs: string[]) =>
-    track({ filePath: path.join(lib, ...segs) });
-
   it("follows the top-level folder, not download provenance", () => {
     expect(displaySource(at("YouTube", "Chill", "s.mp3"), lib)).toBe("youtube");
     // A youtube download moved under SoundCloud/ re-tabs as soundcloud.
@@ -102,9 +102,6 @@ describe("displaySource", () => {
 });
 
 describe("ownerFolderOf", () => {
-  const lib = path.join(os.tmpdir(), "lib");
-  const p = (...segs: string[]) => path.join(lib, ...segs);
-
   it("names the segment the download layout reserves for the owner", () => {
     expect(ownerFolderOf(p("SoundCloud", "lumen", "Liked Songs", "s.m4a"), lib)).toBe("lumen");
     expect(ownerFolderOf(p("SoundCloud", "lumen", "s.m4a"), lib)).toBe("lumen");
@@ -120,18 +117,15 @@ describe("ownerFolderOf", () => {
 });
 
 describe("setFolderKey", () => {
-  const lib = path.join(os.tmpdir(), "lib");
-  const at = (...segs: string[]) =>
-    track({ filePath: path.join(lib, ...segs) });
-
   it("groups by the containing folder, ignoring metadata", () => {
     const a = track({
-      filePath: path.join(lib, "SoundCloud", "lumen", "Liked Songs", "a.m4a"),
+      filePath: p("SoundCloud", "lumen", "Liked Songs", "a.m4a"),
+      source: "soundcloud",
       owner: "lumen",
     });
     const b = track({
       // Same folder, no owner, other source: still the same set.
-      filePath: path.join(lib, "SoundCloud", "lumen", "Liked Songs", "b.opus"),
+      filePath: p("SoundCloud", "lumen", "Liked Songs", "b.opus"),
       source: "youtube",
     });
     expect(setFolderKey(a, lib)).toBe(setFolderKey(b, lib));

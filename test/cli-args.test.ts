@@ -42,60 +42,16 @@ describe("parseCliArgs", () => {
     expect(parseCliArgs(["--unknown-flag"])).toEqual({ kind: "invalid", arg: "--unknown-flag" });
   });
 
-  it("parses --format flag", () => {
-    expect(parseCliArgs(["--format", "mp3"])).toEqual({
-      kind: "run",
-      initialAdd: undefined,
-      overrides: { audioFormat: "mp3" },
-    });
-  });
-
-  it("parses --format=flac inline", () => {
-    expect(parseCliArgs(["--format=flac"])).toEqual({
-      kind: "run",
-      initialAdd: undefined,
-      overrides: { audioFormat: "flac" },
-    });
-  });
-
-  it("parses --cookies flag", () => {
-    expect(parseCliArgs(["--cookies", "~/cookies.txt"])).toEqual({
-      kind: "run",
-      initialAdd: undefined,
-      overrides: { cookiesFile: "~/cookies.txt" },
-    });
-  });
-
-  it("parses --output-dir flag", () => {
-    expect(parseCliArgs(["--output-dir", "~/Music/MyLibrary"])).toEqual({
-      kind: "run",
-      initialAdd: undefined,
-      overrides: { libraryDir: "~/Music/MyLibrary" },
-    });
-  });
-
-  it("parses --quality flag", () => {
-    expect(parseCliArgs(["--quality", "5"])).toEqual({
-      kind: "run",
-      initialAdd: undefined,
-      overrides: { audioQuality: "5" },
-    });
-  });
-
-  it("parses --sleep and --max-sleep flags", () => {
-    expect(parseCliArgs(["--sleep", "2", "--max-sleep", "10"])).toEqual({
-      kind: "run",
-      initialAdd: undefined,
-      overrides: { sleepInterval: 2, maxSleepInterval: 10 },
-    });
-  });
-
-  it("parses --output-template flag", () => {
-    expect(parseCliArgs(["--output-template", "~/Music/%(title)s.%(ext)s"])).toEqual({
-      kind: "run",
-      initialAdd: undefined,
-      overrides: { outputTemplate: "~/Music/%(title)s.%(ext)s" },
-    });
+  it.each([
+    [["--format", "mp3"], { audioFormat: "mp3" }],
+    [["--format=flac"], { audioFormat: "flac" }],
+    [["--cookies", "~/cookies.txt"], { cookiesFile: "~/cookies.txt" }],
+    [["--output-dir", "~/Music/MyLibrary"], { libraryDir: "~/Music/MyLibrary" }],
+    [["--quality", "5"], { audioQuality: "5" }],
+    [["--sleep", "2", "--max-sleep", "10"], { sleepInterval: 2, maxSleepInterval: 10 }],
+    [["--output-template", "~/Music/%(title)s.%(ext)s"], { outputTemplate: "~/Music/%(title)s.%(ext)s" }],
+  ] as const)("parses %j", (args, overrides) => {
+    expect(parseCliArgs([...args])).toEqual({ kind: "run", initialAdd: undefined, overrides });
   });
 
   it("combines flags with a link argument", () => {
