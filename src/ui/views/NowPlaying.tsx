@@ -76,8 +76,7 @@ export function NowPlaying({ embedded = false, onDownload = () => {} }: { embedd
   const cleanLeft = clean && baseLayout.split ? Math.min(64, Math.max(38, Math.floor(width * .43))) : baseLayout.left;
   const layout = { ...baseLayout, left: cleanLeft, right: width - cleanLeft - 1 };
   const inner = layout.left - 4;
-  const file = st.track?.filePath;
-  const source = st.track && isStream(st.track) ? st.track.thumbnailUrl : file;
+  const source = st.track && isStream(st.track) ? st.track.thumbnailUrl : st.track?.filePath;
   const COLOR = useArtworkPalette(store.config.playerTheme, store.config.artworkColours, source, store.config.appearance);
   const [menuAnchor, setMenuAnchor] = useState<{ x: number; y: number }>();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -127,6 +126,10 @@ export function NowPlaying({ embedded = false, onDownload = () => {} }: { embedd
       void launchFullscreenVisualizer(store.playback.mpvProcessId).then(result => setFullscreenStatus(result.message));
     }
   }, "player", active);
+  // FFmpeg decodes the entire file for a static waveform. The live spectrum
+  // has its own data source, and compact layouts have no waveform panel.
+  const file = !visualizer && (layout.split || layout.showcase) && !isLive(st.track)
+    ? st.track?.filePath : undefined;
   useEffect(() => {
     if (!file) return;
     let cancelled = false;

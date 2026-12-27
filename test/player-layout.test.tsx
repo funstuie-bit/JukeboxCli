@@ -25,6 +25,39 @@ describe("responsive listening layout", () => {
     expect(rows.filter(row => row.includes("FILE"))[1]).toContain("8:29");
     expect(track.durationSec).toBe(509);
   });
+  it("skips waveform work for the live spectrum, including track changes", async () => {
+    vi.stubEnv("JUKEBOXCLI_VISUALIZER", "1");
+    const store = makeStore({ cols: 140, listRows: 30 });
+    const node = () => <StoreContext.Provider value={store}><NowPlaying /></StoreContext.Provider>;
+    vi.mocked(loadWaveform).mockClear();
+    const view = render(node());
+    const state = store.playback.getState();
+    for (const [index, track] of state.list.slice(0, 3).entries()) {
+      Object.assign(state, { index, track });
+      view.rerender(node());
+      await new Promise(r => setTimeout(r, 20));
+      expect(view.lastFrame()).toContain("LIVE SPECTRUM");
+    }
+    expect(loadWaveform).not.toHaveBeenCalled();
+  });
+  it("starts static waveform work when resizing into a layout that can show it", async () => {
+    vi.stubEnv("JUKEBOXCLI_VISUALIZER", "0");
+    const store = makeStore({ cols: 60 });
+    const node = (listRows: number) =>
+      <StoreContext.Provider value={{ ...store, listRows }}><NowPlaying /></StoreContext.Provider>;
+    vi.mocked(loadWaveform).mockClear().mockResolvedValueOnce({ samples: Array(54).fill(0.5) });
+    const view = render(node(10));
+    await new Promise(r => setTimeout(r, 20));
+    expect(loadWaveform).not.toHaveBeenCalled();
+    // Same column count, only the available height changes.
+    view.rerender(node(22));
+    await vi.waitFor(() => expect(view.lastFrame()).toContain("TRACK WAVEFORM"));
+    expect(loadWaveform).toHaveBeenCalledExactlyOnceWith(store.playback.getState().track!.filePath, 54);
+    view.rerender(node(10));
+    await new Promise(r => setTimeout(r, 20));
+    expect(view.lastFrame()).not.toContain("TRACK WAVEFORM");
+    expect(loadWaveform).toHaveBeenCalledTimes(1);
+  });
   it("keeps both bottom borders visible with a loaded waveform at short split heights", async () => {
     vi.stubEnv("JUKEBOXCLI_VISUALIZER", "0");
     vi.mocked(loadWaveform).mockResolvedValue({ samples: Array(50).fill(0.5) } as Awaited<ReturnType<typeof loadWaveform>>);

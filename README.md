@@ -382,7 +382,8 @@ paths and troubleshooting.
 Foot uses sharp Sixel artwork automatically. The live visualiser is on by default
 on Linux; press `v` in Now Playing to cycle Classic Peak, Smooth, Bass Mirror,
 Outline, Bricks and Mosaic. Use `JUKEBOXCLI_VISUALIZER=0 jukeboxcli` if you prefer
-the static waveform.
+the static waveform. Now Playing only asks FFmpeg to analyse the whole track for
+that waveform when the live visualiser is off and the panel fits.
 
 </details>
 
