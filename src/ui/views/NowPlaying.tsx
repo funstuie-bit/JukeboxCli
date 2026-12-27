@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { Box, Text } from "ink";
 import { audioDetailsLabel } from "../../player/audio-tools";
+import type { Playback } from "../../player/playback";
 import { usePlayback, useStore } from "../store";
 import { loadWaveform, type Waveform } from "../../player/art";
 import { cleanText, formatDuration, trackDisplayTitle } from "../../util/format";
@@ -55,9 +56,16 @@ const WaveformPanel = memo(function WaveformPanel({ samples, width, height, frac
   </Text>)}</Box>;
 });
 
-const SpectrumPanel = memo(function SpectrumPanel({ levels, width, height, paused, palette, mode }: {
-  levels?: number[]; width: number; height: number; paused: boolean; palette: PlayerPalette; mode: SpectrumMode;
+// Keep the 20 Hz meter local so each frame leaves the queue and lyrics alone.
+const SpectrumPanel = memo(function SpectrumPanel({ playback, width, height, paused, palette, mode }: {
+  playback?: Playback; width: number; height: number; paused: boolean; palette: PlayerPalette; mode: SpectrumMode;
 }) {
+  const [levels, setLevels] = useState<number[]>();
+  useEffect(() => {
+    if (!playback) return;
+    playback.on("spectrum", setLevels);
+    return () => { playback.off("spectrum", setLevels); };
+  }, [playback]);
   const dynamics = useRef(new SpectrumDynamics());
   const frame = dynamics.current.update(levels ?? BANDS.map(() => -120), paused);
   const rows = spectrumRows(frame.body, width, height, frame.peaks, mode);
@@ -100,7 +108,6 @@ export function NowPlaying({ embedded = false, onDownload = () => {} }: { embedd
     store.setPendingPlayerAction?.(undefined);
   }, [store.pendingPlayerAction]);
   const [wave, setWave] = useState<{ file: string; data: Waveform | null }>();
-  const [spectrum, setSpectrum] = useState<number[]>();
   const [fullscreenStatus, setFullscreenStatus] = useState("");
   const visualizer = visualizerEnabled();
   const visualizerMode = store.config.visualizerMode ?? "classic";
@@ -133,12 +140,6 @@ export function NowPlaying({ embedded = false, onDownload = () => {} }: { embedd
     void loadWaveform(file, inner).then(data => { if (!cancelled) setWave({ file, data }); });
     return () => { cancelled = true; };
   }, [file, inner]);
-  useEffect(() => {
-    if (!visualizer || store.powerSaving || !active) return;
-    const onSpectrum = (levels: number[]) => setSpectrum(levels);
-    store.playback.on("spectrum", onSpectrum);
-    return () => { store.playback.off("spectrum", onSpectrum); };
-  }, [store.playback, visualizer, store.powerSaving, active]);
   const samples = wave?.file === file ? wave?.data?.samples : undefined;
   const canTrack = st.engine === "mpv" && !st.loading;
   const fraction = canTrack && st.duration > 0 ? Math.max(0, Math.min(1, st.position / st.duration)) : 0;
@@ -158,7 +159,7 @@ export function NowPlaying({ embedded = false, onDownload = () => {} }: { embedd
   const details = <Box flexDirection="column" width={inner}>
     {(layout.split || layout.showcase) && (visualizer || (!live && samples)) ? <Box flexDirection="column">
       {!clean ? <Text color={COLOR.muted}>{visualizer ? `LIVE SPECTRUM · ${spectrumModeLabel(visualizerMode).toUpperCase()} · ${shortcutLabel("v", store.config.keybindings, "player")}` : "TRACK WAVEFORM"}</Text> : null}
-      {visualizer ? <SpectrumPanel levels={spectrum} width={inner} height={layout.waveRows} paused={st.paused || Boolean(st.loading)} palette={COLOR} mode={visualizerMode} />
+      {visualizer ? <SpectrumPanel playback={active && !store.powerSaving ? store.playback : undefined} width={inner} height={layout.waveRows} paused={st.paused || Boolean(st.loading)} palette={COLOR} mode={visualizerMode} />
         : <WaveformPanel samples={samples} width={inner} height={layout.waveRows} fraction={fraction} palette={COLOR} />}
     </Box> : null}
     {live ? <Text color={COLOR.accent} wrap="truncate-end">LIVE · no seeking or restart</Text> : <MouseRow width={progressWidth} active={clickable && canTrack && st.seekable !== false && st.duration > 0} onClick={f => { void store.playback.seekTo(f * st.duration); }} onDrag={f => { void store.playback.seekTo(f * st.duration); }}><Text color={RULE}>{"─".repeat(at)}<Text color={COLOR.accent}>●</Text>{"─".repeat(progressWidth - at - 1)}</Text></MouseRow>}
