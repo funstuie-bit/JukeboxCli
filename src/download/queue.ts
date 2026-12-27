@@ -303,6 +303,11 @@ export class DownloadQueue extends EventEmitter {
   private librarySignatures: Set<string> | null = null;
   private librarySignaturesVersion = -1;
 
+  // Each arriving playlist extends these sets. Discard them when a row leaves
+  // the queue, changes identity or starts/stops blocking duplicates. Rebuilding
+  // lazily also covers multiple rows with the same key after pause + re-add.
+  private queuedKeys?: { blocked: Set<string>; signatures: Set<string> };
+
   constructor(
     private config: Config,
     private library: Library,
@@ -428,6 +433,7 @@ export class DownloadQueue extends EventEmitter {
   }
 
   private clearIfFinished(item: QueueItem): void {
+    this.queuedKeys = undefined;
     if (item.status === "skipped" || (item.status === "done" && !item.unverifiedMatch)) {
       const idx = this.items.indexOf(item);
       if (idx !== -1) {
@@ -445,6 +451,7 @@ export class DownloadQueue extends EventEmitter {
             const i = this.items.indexOf(item);
             if (i !== -1) {
               this.items.splice(i, 1);
+              this.queuedKeys = undefined;
               if (item.status === "done") this.clearedDone++;
               else this.clearedSkipped++;
             }
@@ -502,6 +509,7 @@ export class DownloadQueue extends EventEmitter {
   }
 
   clearFinished(): void {
+    this.queuedKeys = undefined;
     this.items = this.items.filter(
       (i) =>
         i.status === "pending" ||
@@ -531,6 +539,7 @@ export class DownloadQueue extends EventEmitter {
     this.controllers.clear();
     this.pausing.clear();
     this.items = [];
+    this.queuedKeys = undefined;
     this.clearedDone = 0;
     this.clearedSkipped = 0;
     this.clearedFailed = 0;
@@ -557,6 +566,7 @@ export class DownloadQueue extends EventEmitter {
       this.pausing.add(id);
       this.controllers.get(id)?.abort();
     } else if (item.status === "pending") {
+      this.queuedKeys = undefined;
       item.status = "paused";
       item.percent = 0;
       this.emit("update");
@@ -568,6 +578,7 @@ export class DownloadQueue extends EventEmitter {
   resume(id: string): void {
     const item = this.items.find((i) => i.id === id);
     if (!item || item.status !== "paused") return;
+    this.queuedKeys = undefined;
     item.status = "pending";
     item.error = undefined;
     this.stopped = false;
@@ -592,6 +603,7 @@ export class DownloadQueue extends EventEmitter {
       }
     }
     if (!any) return;
+    this.queuedKeys = undefined;
     this.stopped = false;
     this.rateLimited = false;
     this.rateLimitReason = "";
@@ -609,6 +621,7 @@ export class DownloadQueue extends EventEmitter {
    * whenever they're ready.
    */
   private onRateLimited(reason: string): void {
+    this.queuedKeys = undefined;
     this.rateLimited = true;
     this.rateLimitReason = reason;
     this.stopped = true;
@@ -760,6 +773,7 @@ export class DownloadQueue extends EventEmitter {
       // Carry the healed name onto the item so a materialize copy that
       // follows indexes it too (and the queue row reads human).
       item.track = { ...item.track, title, artist: item.track.artist ?? artist };
+      this.queuedKeys = undefined;
     } catch {
       // offline or unresolvable: keep the id title, heal on a later attempt
     }
@@ -780,6 +794,7 @@ export class DownloadQueue extends EventEmitter {
 
   /** Restore a persisted queue from a previous session. */
   restore(persisted: PersistedItem[]): void {
+    this.queuedKeys = undefined;
     for (const p of restorableItems(persisted, this.library)) {
       this.items.push({
         id: `q${++counter}`,
@@ -811,6 +826,7 @@ export class DownloadQueue extends EventEmitter {
 
   /** Abort everything in flight and drop anything still pending. */
   cancelAll(): void {
+    this.queuedKeys = undefined;
     this.stopped = true;
     // Stop the UI's in-flight playlist enumeration from re-feeding the queue.
     this.gatherController?.abort();
@@ -835,6 +851,7 @@ export class DownloadQueue extends EventEmitter {
     if (!item) return;
     if (item.status === "pending" || item.status === "paused") {
       item.status = "canceled";
+      this.queuedKeys = undefined;
       this.emit("update");
       this.scheduleSave();
     } else {
@@ -873,6 +890,24 @@ export class DownloadQueue extends EventEmitter {
     }
     return this.librarySignatures;
   }
+
+  private buildQueuedKeys() {
+    const blocked = new Set<string>();
+    const signatures = new Set<string>();
+    for (const i of this.items) {
+      if (
+        i.status === "pending" ||
+        i.status === "downloading" ||
+        i.status === "done" ||
+        i.status === "skipped"
+      ) {
+        blocked.add(libId(i.source, i.track.id, i.track.owner));
+        signatures.add(trackSignature({ ...i.track, source: i.source }));
+      }
+    }
+    return { blocked, signatures };
+  }
+
   /**
    * Add tracks to the queue while de-duping against the library, current
    * queue, and same-title/artist matches from other sources. The return tells UI
@@ -898,25 +933,8 @@ export class DownloadQueue extends EventEmitter {
     this.stopped = false;
     this.rateLimited = false;
     this.rateLimitReason = "";
-    const blocked = new Set<string>();
-    // Signatures of songs we already own or have queued, so the *same song*
-    // never downloads twice even under a different id or from another source.
-    // The library-derived set is cached per library version (a multi-playlist
-    // gather calls enqueue once per playlist); queue items and this call's
-    // own additions layer into the separate per-call set.
     const ownedSignatures = this.ownedSignatureSet();
-    const signatures = new Set<string>();
-    for (const i of this.items) {
-      if (
-        i.status === "pending" ||
-        i.status === "downloading" ||
-        i.status === "done" ||
-        i.status === "skipped"
-      ) {
-        blocked.add(libId(i.source, i.track.id, i.track.owner));
-        signatures.add(trackSignature({ ...i.track, source: i.source }));
-      }
-    }
+    const { blocked, signatures } = this.queuedKeys ??= this.buildQueuedKeys();
 
     let added = 0;
     let skipped = 0;
