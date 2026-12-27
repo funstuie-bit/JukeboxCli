@@ -3,6 +3,26 @@
 Release notes describe what changed in each build. For what works now and the
 remaining limits, see [feature status](FEATURES.md).
 
+## 2.0.3 — Performance & responsiveness across startup, playback, large queues & servers
+
+- **Startup & CLI (`#7`, `#10`, `#16`):** split `dist/application.js` lazily so
+  `--version`, `--help`, `--bar`, and `--ctl` load only a 9.12 KB `dist/app.js`
+  and detect incomplete socket replies; cache unchanged native system `yt-dlp`
+  startup probes for 2 minutes; check saved local queue files asynchronously in
+  bounded parallel batches during session restore.
+- **Playback & UI CPU (`#3`, `#11`, `#12`, `#15`):** isolate 20 Hz spectrum
+  updates inside `SpectrumPanel`, skip full-track FFmpeg waveform decodes when
+  the live visualiser is active or compact layout hides the panel, reuse wrapped
+  lyrics between playback position ticks, and speed up wide-text row formatting
+  in Queue and Discover.
+- **Large libraries, queues & servers (`#4`, `#5`, `#6`, `#8`, `#9`, `#13`, `#14`):**
+  write atomic `.progress` checkpoints for queues ≥256 tracks instead of rewriting
+  full session JSON every second, reuse Music Servers tabs during a visit with
+  `R` refresh, reuse directory listings and defer cleanup on I/O errors during
+  library rescans, check portable playlist files in bounded batches without unused
+  local path indexing, and speed up playlist download duplicate checks, bulk
+  pause/resume, and `Download all` matching.
+
 ## 2.0.2 — Music Servers artist sorting, saved default view & Artist → Albums drill-down
 
 - **Music Servers (`J`) artist sorting & drill-down:** add an **`albums by artist`**

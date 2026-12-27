@@ -3,7 +3,17 @@
 These features are in the app now. That doesn't mean every station, terminal
 or online service will cooperate. The limits are listed below.
 
-## Current release — 2.0.2
+## Current release — 2.0.3
+
+- **Performance & responsiveness:** lazy UI bundle split (`dist/app.js` 9 KB for
+  `--bar`/`--ctl`/`--version`), cached native system `yt-dlp` probe, async parallel
+  saved-queue restore, isolated 20 Hz `SpectrumPanel` updates, skipped unused
+  FFmpeg waveform decodes, cached wrapped lyrics, faster wide-text row formatting,
+  atomic `.progress` checkpoints for queues ≥256 tracks, visited-tab caching with
+  `R` refresh in Music Servers, reused directory listings + I/O-safe deferral in
+  library rescans, and single-pass bulk download / playlist operations.
+
+## Also included from 2.0.2
 
 - **Music Servers (`J`) artist sorting & drill-down:** `albums by artist` view
   (`alphabeticalByArtist` on Navidrome/Subsonic, `AlbumArtist,SortName` on Jellyfin),
