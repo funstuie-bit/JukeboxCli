@@ -25,15 +25,10 @@ export function Footer({ hints }: { hints: Hint[] }) {
 export function SplitFooter({ left, right, leftHints, rightHints }: {
   left: number; right: number; leftHints: Hint[]; rightHints: Hint[];
 }) {
-  const { playback } = useStore();
-  const live = isLive(usePlayback(playback).track);
-  const visible = (hints: Hint[]) => live
-    ? hints.filter(h => h.label !== "Seek").map(h => h.label === "Pause" ? { ...h, label: "Reconnect/pause" } : h)
-    : hints;
   return <Box width={left + right + 1}>
-    <Box width={left} flexShrink={0}><HintLine hints={visible(leftHints)} /></Box>
+    <Box width={left} flexShrink={0}><HintLine hints={leftHints} /></Box>
     <Text color={RULE}>│</Text>
-    <Box width={right} paddingLeft={1}><HintLine hints={visible(rightHints)} /></Box>
+    <Box width={right} paddingLeft={1}><HintLine hints={rightHints} /></Box>
   </Box>;
 }
 

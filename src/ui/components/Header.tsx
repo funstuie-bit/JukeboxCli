@@ -1,6 +1,5 @@
 import { Box, Text } from "ink";
 import { usePalette } from "../palette";
-import { COLOR } from "../theme";
 
 interface HeaderProps {
   title: string;
