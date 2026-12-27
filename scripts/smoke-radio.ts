@@ -1,3 +1,4 @@
+import { polling } from "./smoke-wait";
 // Real mpv, real HTTP/ICY metadata, synthetic silent MP3. No user data/network.
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -46,10 +47,7 @@ const direct = trackFromUrl(`${base}/audio`);
 const resolver = createStreamResolver(async () => { throw Error("Direct/radio must not read cookies/config"); });
 const p = new Playback("mpv", () => { throw Error("Unexpected external app"); }, resolver);
 const q = new Playback("mpv", () => { throw Error("Unexpected external app"); }, resolver);
-const waitFor = async (predicate: () => boolean, timeout = 8000) => {
-  const until = Date.now() + timeout;
-  while (!predicate()) { if (Date.now() > until) throw Error(`Timed out: ${p.getState().error ?? "no state change"}`); await new Promise(r => setTimeout(r, 25)); }
-};
+const waitFor = polling(8000, 25, () => p.getState().error ?? "No radio state change");
 try {
   await p.setVolume(0);
   await p.setEqualizer({enabled:true,gains:[2,1,0,0,0,0,0,0,0,0]});

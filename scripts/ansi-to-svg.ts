@@ -1,3 +1,6 @@
+import stringWidth from "string-width";
+import { fitCells } from "../src/ui/cells";
+
 // Turn an ANSI-colored terminal frame (what ink renders) into a single
 // self-contained SVG that looks like a tidy terminal window. Pure string
 // work: no DOM, no external resources, safe for GitHub's README sanitizer.
@@ -13,8 +16,6 @@ export interface AnsiToSvgOptions {
   bg?: string;
   /** Optional window title, drawn dim and centered in the titlebar. */
   title?: string;
-  /** Cap rendered width (px); scales down on narrow viewports, never stretches wider. */
-  maxWidth?: number;
 }
 
 interface Style {
@@ -139,19 +140,14 @@ function parseLine(line: string, state: { style: Style }, cols: number): Run[] {
       state.style = applySgr(state.style, params);
       continue;
     }
-    const text = Array.from(part); // code points, one cell each in our glyph set
-    if (text.length === 0) continue;
+    if (col >= cols) continue;
+    const text = fitCells(part, cols - col, {});
     const last = runs[runs.length - 1];
-    if (last && sameStyle(last.style, state.style) && last.col + Array.from(last.text).length === col) {
-      last.text += part;
-    } else {
-      runs.push({ col, text: part, style: { ...state.style } });
+    if (text) {
+      if (last && sameStyle(last.style, state.style)) last.text += text;
+      else runs.push({ col, text, style: { ...state.style } });
     }
-    col += text.length;
-  }
-  // Pad to the full width so inverse/bg runs at line end keep their footing.
-  if (col < cols) {
-    runs.push({ col, text: " ".repeat(cols - col), style: freshStyle() });
+    col += stringWidth(part);
   }
   return runs;
 }
@@ -163,19 +159,18 @@ function escapeXml(s: string): string {
 const fmt = (n: number): string => String(Math.round(n * 100) / 100);
 
 export function ansiToSvg(frame: string, opts: AnsiToSvgOptions): string {
-  const { cols, bg = BG, title, maxWidth } = opts;
+  const { cols, bg = BG, title } = opts;
   const lines = frame.replace(/\r/g, "").split("\n");
   // Drop a single trailing blank line (a frame ending in "\n" is common).
   if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
 
   const width = cols * CHAR_W + PAD * 2;
   const height = HEADER_H + lines.length * LINE_H + PAD * 2;
-  const cap = maxWidth ?? width;
 
   const out: string[] = [];
   out.push(`<?xml version="1.0" encoding="UTF-8"?>`);
   out.push(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${fmt(width)}" height="${fmt(height)}" viewBox="0 0 ${fmt(width)} ${fmt(height)}" style="max-width: ${fmt(cap)}px; width: 100%; height: auto;" role="img">`,
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${fmt(width)}" height="${fmt(height)}" viewBox="0 0 ${fmt(width)} ${fmt(height)}" style="max-width: ${fmt(width)}px; width: 100%; height: auto;" role="img">`,
   );
   out.push(`  <rect width="100%" height="100%" rx="${RADIUS}" fill="${bg}"/>`);
   out.push(
@@ -211,10 +206,17 @@ export function ansiToSvg(frame: string, opts: AnsiToSvgOptions): string {
         col += start;
         text = cells.slice(start, end).join("");
       }
-      const n = Array.from(text).length;
+      const n = stringWidth(text);
       const x = PAD + col * CHAR_W;
       const w = n * CHAR_W;
       const fg = st.fg ?? FG_DEFAULT;
+      const boxFill = st.inverse ? fg : st.bg;
+      if (boxFill) {
+        out.push(
+          `    <rect x="${fmt(x)}" y="${fmt(baseline - FONT_SIZE)}" width="${fmt(w)}" height="${LINE_H}" fill="${boxFill}"${st.dim ? ` fill-opacity="${DIM_OPACITY}"` : ""}/>`,
+        );
+      }
+      const fill = st.inverse ? st.bg ?? bg : fg;
       // Vertical box-drawing glyphs are shorter than the line cell, which
       // reads as a dashed rail. Draw them as full-height rects so borders
       // and dividers connect seamlessly across rows.
@@ -223,16 +225,10 @@ export function ansiToSvg(frame: string, opts: AnsiToSvgOptions): string {
         for (let k = 0; k < n; k++) {
           const cx = PAD + (col + k) * CHAR_W + (CHAR_W - barW) / 2;
           out.push(
-            `    <rect x="${fmt(cx)}" y="${fmt(baseline - FONT_SIZE)}" width="${fmt(barW)}" height="${LINE_H}" fill="${fg}"${st.dim ? ` fill-opacity="${DIM_OPACITY}"` : ""}/>`,
+            `    <rect x="${fmt(cx)}" y="${fmt(baseline - FONT_SIZE)}" width="${fmt(barW)}" height="${LINE_H}" fill="${fill}"${st.dim ? ` fill-opacity="${DIM_OPACITY}"` : ""}/>`,
           );
         }
         continue;
-      }
-      const boxFill = st.inverse ? fg : st.bg;
-      if (boxFill) {
-        out.push(
-          `    <rect x="${fmt(x)}" y="${fmt(baseline - FONT_SIZE)}" width="${fmt(w)}" height="${LINE_H}" fill="${boxFill}"${st.dim ? ` fill-opacity="${DIM_OPACITY}"` : ""}/>`,
-        );
       }
       if (text.trim() === "" && !st.inverse) continue;
       const attrs: string[] = [
@@ -242,7 +238,6 @@ export function ansiToSvg(frame: string, opts: AnsiToSvgOptions): string {
         `lengthAdjust="spacingAndGlyphs"`,
         `xml:space="preserve"`,
       ];
-      const fill = st.inverse ? bg : fg;
       if (fill !== FG_DEFAULT) attrs.push(`fill="${fill}"`);
       if (st.dim && !st.inverse) attrs.push(`fill-opacity="${DIM_OPACITY}"`);
       if (st.bold) attrs.push(`font-weight="600"`);

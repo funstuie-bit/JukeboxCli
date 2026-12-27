@@ -1,3 +1,4 @@
+import { polling } from "./smoke-wait";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -11,10 +12,7 @@ await execa("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=
 const tracks = [0, 1, 2].map(i => ({ id: `fixture:${i}`, source: "local" as const, sourceTrackId: String(i),
   title: `Fixture ${i}`, artist: "JukeboxCli test", filePath: file, addedAt: new Date().toISOString() }));
 const player = new Playback("mpv", () => { throw Error("Unexpected fallback"); });
-const until = async (fn: () => boolean) => {
-  const deadline = Date.now() + 6000;
-  while (!fn()) { if (Date.now() > deadline) throw Error("Media-key state timeout"); await new Promise(r => setTimeout(r, 30)); }
-};
+const until = polling(6000, 30, () => "Media-key state timeout");
 try {
   await player.setVolume(0); await player.play(tracks[0]!, tracks, 0, true);
   const mpv = (player as unknown as { mpv: import("../src/player/mpv").MpvPlayer }).mpv;
