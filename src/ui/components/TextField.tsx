@@ -1,8 +1,10 @@
+import stringWidth from "string-width";
 import { useState } from "react";
 import { Text, useInput, usePaste } from "ink";
 
 export interface TextFieldProps {
   isDisabled?: boolean;
+  mask?: boolean;
   defaultValue?: string;
   placeholder?: string;
   /** Viewport width in cells: the value scrolls horizontally to keep the
@@ -17,29 +19,35 @@ interface Edit {
   cursor: number;
 }
 
+// Cursor positions remain string offsets for slicing. Movement and deletion
+// use whole grapheme clusters, including joined emoji and combining marks.
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+function previous(value: string, cursor: number): number {
+  return graphemes.segment(value).containing(cursor - 1)?.index ?? 0;
+}
+function next(value: string, cursor: number): number {
+  const glyph = graphemes.segment(value).containing(cursor);
+  return glyph ? glyph.index + glyph.segment.length : value.length;
+}
+
 /** Delete the character before the cursor (Backspace). */
 export function deleteBefore(value: string, cursor: number): Edit {
-  if (cursor === 0) return { value, cursor };
-  return {
-    value: value.slice(0, cursor - 1) + value.slice(cursor),
-    cursor: cursor - 1,
-  };
+  const start = previous(value, cursor);
+  return { value: value.slice(0, start) + value.slice(cursor), cursor: start };
 }
 
 /** Delete the character under the cursor (Delete). */
 export function deleteAt(value: string, cursor: number): Edit {
   if (cursor === value.length) return { value, cursor };
   return {
-    value: value.slice(0, cursor) + value.slice(cursor + 1),
+    value: value.slice(0, cursor) + value.slice(next(value, cursor)),
     cursor,
   };
 }
 
 /** Delete the whitespace-delimited word before the cursor (Ctrl+W). */
 export function deleteWordBefore(value: string, cursor: number): Edit {
-  let i = cursor;
-  while (i > 0 && value[i - 1] === " ") i--; // eat trailing spaces
-  while (i > 0 && value[i - 1] !== " ") i--; // eat the word
+  const i = wordLeft(value, cursor);
   return { value: value.slice(0, i) + value.slice(cursor), cursor: i };
 }
 
@@ -93,6 +101,7 @@ const CURSOR = " ";
  */
 export function TextField({
   isDisabled = false,
+  mask = false,
   defaultValue = "",
   placeholder = "",
   width,
@@ -104,7 +113,9 @@ export function TextField({
 
   function apply(next: Edit): void {
     setValue(next.value);
-    setCursor(Math.max(0, Math.min(next.value.length, next.cursor)));
+    // Inserting a joiner or deleting a separator can combine adjacent glyphs.
+    const glyph = graphemes.segment(next.value).containing(next.cursor);
+    setCursor(glyph && glyph.index < next.cursor ? glyph.index + glyph.segment.length : next.cursor);
     if (next.value !== value) onChange?.(next.value);
   }
 
@@ -148,7 +159,7 @@ export function TextField({
           setCursor(wordLeft(value, cursor));
           return;
         }
-        setCursor(Math.max(0, cursor - 1));
+        setCursor(previous(value, cursor));
         return;
       }
       if (key.rightArrow) {
@@ -156,7 +167,7 @@ export function TextField({
           setCursor(wordRight(value, cursor));
           return;
         }
-        setCursor(Math.min(value.length, cursor + 1));
+        setCursor(next(value, cursor));
         return;
       }
       if (key.delete) {
@@ -204,7 +215,6 @@ export function TextField({
         }
         return;
       }
-      if (!input) return;
       // The app turns on mouse tracking (for wheel scroll), so the terminal
       // emits SGR sequences like "[<0;62;7M" on every click. Ink hands those
       // to us as input. Retain the fallback cleanup for terminals without
@@ -219,50 +229,39 @@ export function TextField({
     { isActive: !isDisabled },
   );
 
-  if (isDisabled) {
-    return value ? (
-      <Text>{value}</Text>
-    ) : (
-      <Text dimColor>{placeholder}</Text>
-    );
+  const source = value || placeholder;
+  const glyphs = graphemes.segment(source);
+  const display = (text: string) => mask && value ? "•" : text;
+  const viewWidth = width && width > 0 ? width : Infinity;
+  const at = isDisabled ? 0 : cursor;
+  const current = glyphs.containing(at)?.segment;
+  let highlighted = current ? display(current) : CURSOR;
+  if (stringWidth(highlighted) > viewWidth) highlighted = CURSOR;
+  let remaining = viewWidth - (isDisabled ? 0 : stringWidth(highlighted));
+  let before = "", after = "";
+  for (let i = at; i > 0;) {
+    const glyph = glyphs.containing(i - 1)!;
+    const shown = display(glyph.segment);
+    const size = stringWidth(shown);
+    if (size > remaining) break;
+    remaining -= size;
+    before = shown + before;
+    i = glyph.index;
   }
-
-  if (value.length === 0) {
-    if (placeholder) {
-      return (
-        <Text>
-          <Text inverse>{placeholder[0]}</Text>
-          <Text dimColor>{placeholder.slice(1)}</Text>
-        </Text>
-      );
-    }
-    return <Text inverse>{CURSOR}</Text>;
+  for (let i = isDisabled ? 0 : at + (current?.length ?? 0); i < source.length;) {
+    const glyph = glyphs.containing(i)!;
+    const shown = display(glyph.segment);
+    remaining -= stringWidth(shown);
+    if (remaining < 0) break;
+    after += shown;
+    i += glyph.segment.length;
   }
-
-  // Compute a viewport window that keeps the cursor visible.
-  // The cursor char itself always occupies 1 column inside the viewport.
-  const viewW = width && width > 0 ? width : Infinity;
-  let viewStart = 0;
-  if (value.length + 1 > viewW) {
-    // Ensure cursor position is visible: keep at least 1 char of context
-    // after the cursor when possible.
-    if (cursor >= viewW - 1) {
-      viewStart = cursor - viewW + 2;
-    }
-  }
-  const viewEnd = viewStart + viewW;
-
-  const before = value.slice(Math.max(viewStart, 0), cursor);
-  const atChar = value[cursor] ?? CURSOR;
-  const after =
-    cursor < value.length
-      ? value.slice(cursor + 1, Math.min(value.length, viewEnd))
-      : "";
+  if (isDisabled) return <Text dimColor={!value}>{after}</Text>;
   return (
     <Text>
       {before}
-      <Text inverse>{atChar}</Text>
-      {after}
+      <Text inverse>{highlighted}</Text>
+      <Text dimColor={!value}>{after}</Text>
     </Text>
   );
 }

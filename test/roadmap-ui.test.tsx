@@ -61,5 +61,7 @@ it("previews an imported stream and only queues it after A, once", async () => {
   expect(store.playback.enqueueMany).not.toHaveBeenCalled();
   await press(view, "A"); await press(view, "A");
   expect(store.playback.enqueueMany).toHaveBeenCalledTimes(1);
+  expect(view.lastFrame()).toContain("1 entries queued");
+  expect(view.lastFrame()).not.toContain("A Append");
   expect(store.playback.selectTrack).not.toHaveBeenCalled();
 });
