@@ -21,6 +21,14 @@ keeps the lot in one editable queue. Streams stay streams unless you choose to s
 them. There are lyrics, cover artwork and live visualisers too, with optional
 fullscreen MilkDrop effects on Mac and Linux.
 
+**New in 2.0.3:** major performance pass across startup, playback, and large
+libraries — lightweight 9 KB CLI fast-path (`--bar` / `--ctl` / `--version`),
+2-minute cached native system `yt-dlp` probes, async local session restore,
+isolated 20 Hz spectrum redraws, skipped unused FFmpeg waveform decodes, cached
+wrapped lyrics, faster wide-text row formatting, incremental `.progress`
+checkpoints for big queues, cached Music Servers tabs (`R` refresh), safer
+reused-listing library rescans, and single-pass bulk download controls.
+
 **New in 2.0.2:** **Music Servers (`J`)** now supports **`albums by artist`**
 sorting on Navidrome/Subsonic/Jellyfin, remembers your preferred server view
 (`recent` / `albums by artist` / `artists` / `playlists`), lifts the 200-artist
