@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { readFileSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { trackFromUrl } from "../src/player/url";
 import { readStations, saveStation, refreshStations, removeStation, stationsFile, stationTrack } from "../src/player/stations";
 import { createStreamResolver } from "../src/player/resolve";
@@ -69,10 +70,11 @@ describe("radio favourites", () => {
     removeStation(found.streamUrl);
   });
   it("does not overwrite a corrupt favourites file", () => {
-    writeFileSync(stationsFile, "broken");
-    expect(() => readStations()).toThrow(/invalid/);
-    expect(() => saveStation("Test", "https://example.com/live")).toThrow();
-    expect(() => refreshStations([])).toThrow();
-    expect(readFileSync(stationsFile, "utf8")).toBe("broken");
+    const file = join(process.env.JUKEBOXCLI_HOME!, "corrupt-stations.json");
+    writeFileSync(file, "broken");
+    expect(() => readStations(file)).toThrow(/invalid/);
+    expect(() => saveStation("Test", "https://example.com/live", file)).toThrow();
+    expect(() => refreshStations([], file)).toThrow();
+    expect(readFileSync(file, "utf8")).toBe("broken");
   });
 });
