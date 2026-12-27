@@ -4,6 +4,17 @@
 // org.mpris.MediaPlayer2.jukeboxcli (or .instance<pid>) only while parent
 // stdin stays open; exits cleanly on EOF without installing any daemon.
 import net from "node:net";
+import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+
+function machineId() {
+  for (const file of ["/var/lib/dbus/machine-id", "/etc/machine-id"]) {
+    try {
+      const id = readFileSync(file, "utf8").trim();
+      if (/^[0-9a-f]{32}$/.test(id)) return id;
+    } catch { /* Try the other system location. */ }
+  }
+}
 
 const BUS_PRIMARY = "org.mpris.MediaPlayer2.jukeboxcli";
 const OBJECT_PATH = "/org/mpris/MediaPlayer2";
@@ -242,9 +253,7 @@ function parseMessage(buf) {
     path: headers[1],
     iface: headers[2],
     member: headers[3],
-    errorName: headers[4],
     replySerial: headers[5],
-    destination: headers[6],
     sender: headers[7],
     signature: headers[8] ?? "",
     body: buf.subarray(paddedHeaderEnd, totalLen),
@@ -285,9 +294,10 @@ let state = {
 
 function writeMetadata(w) {
   w.array(8, () => {
-    const trackPath = state.status === "Stopped" || !state.title
+    // The internal ID may contain a local path. Expose only a D-Bus-safe identifier.
+    const trackPath = state.status === "Stopped"
       ? "/org/mpris/MediaPlayer2/TrackList/NoTrack"
-      : "/org/jukeboxcli/track/current";
+      : "/org/jukeboxcli/track/t" + createHash("sha256").update(state.trackId || state.title).digest("hex");
     w.dictEntry("mpris:trackid", "o", (wr) => wr.string(trackPath));
     if (state.lengthUs > 0) {
       w.dictEntry("mpris:length", "x", (wr) => wr.int64(state.lengthUs));
@@ -350,7 +360,7 @@ let nextSerial = 1;
 let socket = null;
 let authenticated = false;
 let busReady = false;
-let ownedName = null;
+let ownedName = BUS_PRIMARY;
 let helloSerial = 0;
 let requestSerial = 0;
 let fallbackSerial = 0;
@@ -433,8 +443,10 @@ function handleMethodCall(msg) {
   if (msg.iface === IFACE_PEER) {
     if (msg.member === "Ping") { sendReply(msg); return; }
     if (msg.member === "GetMachineId") {
+      const id = machineId();
+      if (!id) return sendError(msg, "org.freedesktop.DBus.Error.Failed", "No machine ID available");
       const w = new Writer();
-      w.string("jukeboxcli");
+      w.string(id);
       sendReply(msg, "s", w.toBuffer());
       return;
     }
@@ -513,22 +525,14 @@ function handleMessage(msg) {
   if (msg.type === 2) {
     if (msg.replySerial === helloSerial) {
       requestSerial = requestBusName(BUS_PRIMARY);
-    } else if (msg.replySerial === requestSerial) {
-      const code = msg.body.length >= 4 ? (msg.le ? msg.body.readUInt32LE(0) : msg.body.readUInt32BE(0)) : 0;
-      if (code === 1 || code === 4) {
-        busReady = true;
-        ownedName = BUS_PRIMARY;
-        emit({ type: "ready", name: ownedName });
-      } else {
-        const alt = `${BUS_PRIMARY}.instance${process.pid}`;
-        fallbackSerial = requestBusName(alt);
-        ownedName = alt;
-      }
-    } else if (msg.replySerial === fallbackSerial) {
+    } else if (msg.replySerial === requestSerial || msg.replySerial === fallbackSerial) {
       const code = msg.body.length >= 4 ? (msg.le ? msg.body.readUInt32LE(0) : msg.body.readUInt32BE(0)) : 0;
       if (code === 1 || code === 4) {
         busReady = true;
         emit({ type: "ready", name: ownedName });
+      } else if (msg.replySerial === requestSerial) {
+        ownedName = `${BUS_PRIMARY}.instance${process.pid}`;
+        fallbackSerial = requestBusName(ownedName);
       } else {
         emit({ type: "unavailable" });
       }
@@ -592,6 +596,7 @@ process.stdin.on("data", (chunk) => {
     try {
       const next = JSON.parse(line);
       const changed =
+        next.trackId !== state.trackId ||
         next.status !== state.status ||
         next.title !== state.title ||
         next.artist !== state.artist ||

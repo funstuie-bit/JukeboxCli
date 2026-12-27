@@ -1,6 +1,13 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
+export function platformHelper(name: string): string | undefined {
+  for (const dir of ["native/platform-events", "../../native/platform-events", "../../dist/native/platform-events"]) {
+    const file = path.resolve(import.meta.dirname, dir, name);
+    if (existsSync(file)) return file;
+  }
+}
+
 export type LifecycleEvent = "sleep" | "wake" | "output-disconnected" | "low-power" | "normal-power";
 export function lifecycleEvent(line: string): LifecycleEvent | undefined {
   try { const type = JSON.parse(line).type; return ["sleep", "wake", "output-disconnected", "low-power", "normal-power"].includes(type) ? type : undefined; } catch { return; }
@@ -8,12 +15,11 @@ export function lifecycleEvent(line: string): LifecycleEvent | undefined {
 /** No daemon, credential access, polling commands or implicit resume. */
 export function watchLifecycle(event: (event: LifecycleEvent) => void, status: (message: string) => void): () => void {
   if (process.env.NODE_ENV === "test" || process.env.JUKEBOXCLI_PLATFORM_EVENTS === "0") { status("Platform events disabled"); return () => {}; }
-  const roots = [path.join(import.meta.dirname, "native/platform-events"), path.resolve(import.meta.dirname, "../../native/platform-events"), path.resolve(import.meta.dirname, "../../dist/native/platform-events")];
-  const root = roots.find(root => existsSync(path.join(root, process.platform === "darwin" ? "watch" : "linux.mjs")));
-  if (!root || !["darwin", "linux"].includes(process.platform)) { status("Platform events unavailable in this build"); return () => {}; }
+  const helper = platformHelper(process.platform === "darwin" ? "watch" : "linux.mjs");
+  if (!helper || !["darwin", "linux"].includes(process.platform)) { status("Platform events unavailable in this build"); return () => {}; }
   let child: ChildProcess;
-  try { child = spawn(process.platform === "darwin" ? path.join(root, "watch") : process.execPath,
-    process.platform === "darwin" ? [] : [path.join(root, "linux.mjs")], { stdio: ["pipe", "pipe", "ignore"] }); }
+  try { child = spawn(process.platform === "darwin" ? helper : process.execPath,
+    process.platform === "darwin" ? [] : [helper], { stdio: ["pipe", "pipe", "ignore"] }); }
   catch { status("Platform events unavailable"); return () => {}; }
   let pending = "", stopped = false;
   const unavailable = () => { if (!stopped) status("Platform event monitor unavailable · controls still work"); };
