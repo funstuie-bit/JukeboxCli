@@ -252,8 +252,8 @@ export class DownloadQueue extends EventEmitter {
   private batchAlreadySaved = 0;
   private batchNewTracks = 0;
   private readonly controllers = new Map<string, AbortController>();
-  /** Item ids being paused (vs canceled) so run() knows the intent on abort. */
-  private readonly pausing = new Set<string>();
+  /** A resume can arrive before an in-flight pause finishes aborting. */
+  private readonly pausing = new Map<string, "paused" | "pending">();
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   /**
    * Items that just finished ("done"/"skipped") and are flashing their final
@@ -576,18 +576,24 @@ export class DownloadQueue extends EventEmitter {
   // progress when the abort settles, keeping partial files resumable.
   private pauseItems(items: readonly QueueItem[], bannerChanged = false): void {
     let changed = bannerChanged;
+    const aborts: AbortController[] = [];
     for (const item of items) {
       if (item.status === "downloading") {
-        this.pausing.add(item.id);
-        this.controllers.get(item.id)?.abort();
+        const controller = this.controllers.get(item.id);
+        if (!controller || (controller.signal.aborted && !this.pausing.has(item.id))) continue;
+        this.pausing.set(item.id, "paused");
+        aborts.push(controller);
       } else if (item.status === "pending") {
         item.status = "paused";
         item.percent = 0;
         changed = true;
       }
     }
+    // Abort listeners run synchronously and can enqueue more tracks. Finish
+    // the batch and release duplicate keys before handing control back.
+    if (changed) this.queuedKeys = undefined;
+    for (const controller of aborts) controller.abort();
     if (!changed) return;
-    this.queuedKeys = undefined;
     this.emit("update");
     this.scheduleSave();
   }
@@ -612,6 +618,10 @@ export class DownloadQueue extends EventEmitter {
   private requeueItems(items: readonly QueueItem[], from: "paused" | "error"): void {
     let any = false;
     for (const item of items) {
+      if (from === "paused" && item.status === "downloading" && this.pausing.get(item.id) === "paused") {
+        this.pausing.set(item.id, "pending");
+        continue; // still occupies a slot until the abort settles
+      }
       if (item.status !== from) continue;
       item.status = "pending";
       item.error = undefined;
@@ -830,6 +840,7 @@ export class DownloadQueue extends EventEmitter {
     // A gather abort listener can synchronously enqueue a batch. Invalidate
     // after marking rows canceled so that listener cannot leave stale keys.
     this.queuedKeys = undefined;
+    this.pausing.clear();
     for (const c of this.controllers.values()) c.abort();
     // Fold the freshly canceled rows into the counters right away: items that
     // never reached run() have no other path through clearIfFinished, and a
@@ -849,6 +860,7 @@ export class DownloadQueue extends EventEmitter {
       this.emit("update");
       this.scheduleSave();
     } else {
+      this.pausing.delete(id);
       this.controllers.get(id)?.abort();
     }
   }
@@ -1143,6 +1155,8 @@ export class DownloadQueue extends EventEmitter {
         (i) => i.status === "done",
       ).length;
     }
+    const controller = new AbortController();
+    this.controllers.set(item.id, controller);
     this.active++;
     item.status = "downloading";
     this.emit("update");
@@ -1154,20 +1168,28 @@ export class DownloadQueue extends EventEmitter {
     // the whole queue behind a waiting banner; resume re-enters run(), which
     // re-awaits a fresh ensure. (Marked "downloading" above first, so pump()
     // can't pick this item up a second time while we wait.)
+    const { signal } = controller;
+    let stopWaiting!: () => void;
+    const stopped = new Promise<void>(resolve => { stopWaiting = resolve; });
+    signal.addEventListener("abort", stopWaiting, { once: true });
     try {
-      await this.ensureTools();
+      // Stop waiting for shared setup without cancelling it for other jobs.
+      // An aborted signal falls through to the usual canceled result below.
+      if (!signal.aborted) await Promise.race([this.ensureTools(), stopped]);
     } catch {
-      this.active--;
-      item.status = "paused";
-      item.percent = 0;
-      this.pausing.delete(item.id);
-      this.onRateLimited(WAITING_FOR_TOOLS);
-      if (this.activeCount === 0) this.runStartedAt = null;
-      return;
+      if (!signal.aborted) {
+        this.controllers.delete(item.id);
+        this.active--;
+        item.status = "paused";
+        item.percent = 0;
+        this.onRateLimited(WAITING_FOR_TOOLS);
+        if (this.activeCount === 0) this.runStartedAt = null;
+        return;
+      }
+    } finally {
+      signal.removeEventListener("abort", stopWaiting);
     }
 
-    const controller = new AbortController();
-    this.controllers.set(item.id, controller);
     const downloadStarted = Date.now();
     const isSpotify = item.source === "spotify";
     let lastEmit = 0;
@@ -1249,8 +1271,8 @@ export class DownloadQueue extends EventEmitter {
         this.onRateLimited(RATE_LIMITED);
       } else if (res.status === "canceled") {
         // Distinguish a pause (keep it, resumable) from a real cancel.
-        item.status = this.pausing.has(item.id) ? "paused" : "canceled";
-        item.percent = item.status === "paused" ? item.percent : 0;
+        item.status = this.pausing.get(item.id) ?? "canceled";
+        if (item.status === "canceled") item.percent = 0;
         item.phase = undefined;
       } else if (res.status === "downloaded" && res.meta) {
         const m = res.meta;
