@@ -18,9 +18,11 @@ vi.mock("../src/ytdlp/ytdlp", () => ({
 
 // Control Spotify lazy URL resolution so we can assert the resolved URL is
 // used and the ytsearch1 fallback tags the item as an unverified match.
-const resolveMock = vi.fn(async () => null as string | null);
+const resolveMock = vi.hoisted(() =>
+  vi.fn<typeof import("../src/sources/spotify/resolve").resolveSpotifyDownloadUrl>(async () => null),
+);
 vi.mock("../src/sources/spotify/resolve", () => ({
-  resolveSpotifyDownloadUrl: (...args: unknown[]) => resolveMock(...args),
+  resolveSpotifyDownloadUrl: resolveMock,
 }));
 
 const findDownloadedFileMock = vi.fn(async (p: string) => p as string | undefined);
@@ -36,6 +38,7 @@ import { downloadTrack, enumerate } from "../src/ytdlp/ytdlp";
 import type { DownloadProgress } from "../src/ytdlp/progress";
 import {
   DownloadQueue,
+  type EnqueueInput,
   isPermanentTrackError,
   isSourceBlockedError,
   blockedBackoffMs,
@@ -55,7 +58,17 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-function input(source: SourceId, id: string, title = id, artist?: string) {
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+function input(source: SourceId, id: string, title = id, artist?: string): EnqueueInput {
   return {
     source,
     sourceLabel: source,
@@ -600,7 +613,7 @@ describe("download queue pause/resume", () => {
   });
 
   it("settles a pause while tools are pending and ignores late readiness", async () => {
-    const ready = Promise.withResolvers<void>();
+    const ready = deferred<void>();
     const q = new DownloadQueue(defaultConfig, fakeLib, 2, () => ready.promise);
     const batch = ["a", "b", "c"].map(id => input("youtube", id));
     const download = vi.mocked(downloadTrack).mockClear();
@@ -616,7 +629,7 @@ describe("download queue pause/resume", () => {
   });
 
   it("finishes the batch before synchronous abort listeners can enqueue another track", async () => {
-    const ready = Promise.withResolvers<void>();
+    const ready = deferred<void>();
     const q = new DownloadQueue(defaultConfig, fakeLib, 1);
     const pending = input("youtube", "b");
     let added = 0;
@@ -638,8 +651,8 @@ describe("download queue pause/resume", () => {
   });
 
   it("honours a fast resume only after the previous worker releases its slot", async () => {
-    const ready = Promise.withResolvers<void>();
-    const stopped = Promise.withResolvers<{ status: "canceled" }>();
+    const ready = deferred<void>();
+    const stopped = deferred<{ status: "canceled" }>();
     const download = vi.mocked(downloadTrack).mockClear().mockImplementationOnce(() => {
       ready.resolve();
       return stopped.promise;
@@ -656,7 +669,7 @@ describe("download queue pause/resume", () => {
   });
 
   it("keeps canceled work canceled when an outstanding tool check fails", async () => {
-    const gate = Promise.withResolvers<void>();
+    const gate = deferred<void>();
     const q = new DownloadQueue(defaultConfig, fakeLib, 2, () => gate.promise);
     q.enqueue(["a", "b", "c"].map(id => input("youtube", id)));
     q.pauseAll();
@@ -1257,15 +1270,13 @@ describe("download queue tool gate", () => {
 describe("download queue source blocking (403)", () => {
   it("narrows to one concurrent start on a 403 and reopens after a success", async () => {
     vi.stubEnv("SOUNDCLI_BLOCKED_SCALE", "0");
-    let releaseRetry!: () => void;
-    let releaseBatch!: () => void;
-    const retry = new Promise<void>(resolve => { releaseRetry = resolve; });
-    const batch = new Promise<void>(resolve => { releaseBatch = resolve; });
+    const retry = deferred<void>();
+    const batch = deferred<void>();
     const starts: string[] = [];
     vi.mocked(downloadTrack).mockImplementation(async ({ url }) => {
       starts.push(url);
       if (starts.length === 1) throw new Error("HTTP Error 403: Forbidden");
-      await (url === "a" ? retry : batch);
+      await (url === "a" ? retry : batch).promise;
       return { status: "downloaded", meta: { id: url, title: url, filepath: "/x" } };
     });
     const lib = { has: () => false, all: () => [], upsert: vi.fn(async () => {}) } as unknown as Library;
@@ -1284,10 +1295,10 @@ describe("download queue source blocking (403)", () => {
     expect(starts).toEqual(["a", "a"]);
 
     // A single success must reopen all three slots while the fourth waits.
-    releaseRetry();
+    retry.resolve();
     await vi.waitFor(() => expect(starts).toEqual(["a", "a", "b", "c", "d"]));
     expect(q.stats()).toMatchObject({ done: 1, downloading: 3, pending: 1 });
-    releaseBatch();
+    batch.resolve();
     await vi.waitFor(() => expect(q.stats().done).toBe(5));
     expect(q.stats()).toMatchObject({ failed: 0, rateLimited: false });
     expect(starts).toEqual(["a", "a", "b", "c", "d", "e"]);
@@ -1359,12 +1370,11 @@ describe("download queue completion linger", () => {
     q.enqueue([input("youtube", "a")]);
     await new Promise((r) => setTimeout(r, 30));
     // While the flash lasts the row is still listed, already marked done.
-    expect(q.items.length).toBe(1);
-    expect(q.items[0].status).toBe("done");
+    expect(q.getItems()).toMatchObject([{ status: "done" }]);
     expect(q.stats().done).toBe(1);
     await new Promise((r) => setTimeout(r, 120));
     // After the flash the row is gone and the counters still tell the truth.
-    expect(q.items.length).toBe(0);
+    expect(q.getItems()).toHaveLength(0);
     expect(q.stats().done).toBe(1);
   });
 });
