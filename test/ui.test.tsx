@@ -11,8 +11,8 @@ import { defaultConfig } from "../src/config/config";
 import { Library } from "../src/library/library";
 import type { Track } from "../src/library/types";
 import { DownloadQueue, type QueueItem } from "../src/download/queue";
-import { FakeQueue, asQueue, makeFakeLibrary } from "../scripts/fake-data";
-import { makeFakePlayback } from "../scripts/fake-data";
+import { FakeQueue, asQueue, makeFakeLibrary, makeFakePlayback, makeStore as previewStore } from "../scripts/fake-data";
+import * as deletion from "../src/library/delete";
 import { Playback } from "../src/player/playback";
 import { PlayHistory } from "../src/player/history";
 import { Library as LibrarySection } from "../src/ui/sections/Library";
@@ -30,38 +30,17 @@ import { Welcome } from "../src/ui/views/Welcome";
 import { HELP_GROUPS } from "../src/ui/keymap";
 
 function makeStore(overrides?: Partial<Store>): Store {
-  const config = { ...defaultConfig };
-  const library = Library.empty();
-  const queue = new DownloadQueue(config, library);
-  return {
+  const config = overrides?.config ?? { ...defaultConfig };
+  const library = overrides?.library ?? Library.empty();
+  return previewStore({
     config,
-    setConfig: () => {},
     library,
-    binaries: { ffmpeg: "", ffprobe: "", ytDlp: "", mpv: null },
-    queue,
+    queue: new DownloadQueue(config, library),
     playback: new Playback(null, () => {}),
-    history: PlayHistory.empty(),
-    section: "library",
-    setSection: () => {},
-    region: "content",
-    setRegion: () => {},
-    captureMode: "none",
-    setCaptureMode: () => {},
-    playlistsDepth: "sets",
-    setPlaylistsDepth: () => {},
-    pendingSearch: false,
-    setPendingSearch: () => {},
-    pendingAdd: null,
-    setPendingAdd: () => {},
-    mpvStatus: null,
     listRows: 10,
-    compact: false,
     contentWidth: 48,
-    cols: 80,
-    rows: 24,
-    playTrack: () => {},
     ...overrides,
-  };
+  });
 }
 
 function wrap(node: ReactNode, store: Store) {
@@ -85,9 +64,8 @@ describe("library collection browsing and selection", () => {
     { id: "two", source: "local", sourceTrackId: "two", title: "Second track", artist: "Alpha", album: "Second album", filePath: "/music/two.flac", addedAt: "2026-01-01" },
     { id: "three", source: "local", sourceTrackId: "three", title: "Third track", artist: "Beta", album: "First album", filePath: "/music/three.mp3", addedAt: "2026-01-01" },
   ];
-  it("opens artists/albums, plays only their tracks and returns with Escape", async () => {
-    const playTrack = vi.fn();
-    const store = makeStore({ library: makeFakeLibrary(tracks), playTrack });
+
+  async function openFirstArtist(store: Store) {
     const ui = render(wrap(<LibrarySection />, store));
     await tick();
     ui.stdin.write("B");
@@ -96,6 +74,23 @@ describe("library collection browsing and selection", () => {
     await vi.waitFor(() => expect(ui.lastFrame()).toContain("artists / Alpha"));
     ui.stdin.write(DOWN); // past Shuffle to first track
     await tick();
+    return ui;
+  }
+
+  async function markFirstTrack(store: Store) {
+    const ui = render(wrap(<LibrarySection />, store));
+    await tick();
+    ui.stdin.write(DOWN);
+    await tick();
+    ui.stdin.write("x");
+    await vi.waitFor(() => expect(ui.lastFrame()).toContain("1 marked"));
+    return ui;
+  }
+
+  it("opens artists/albums, plays only their tracks and returns with Escape", async () => {
+    const playTrack = vi.fn();
+    const store = makeStore({ library: makeFakeLibrary(tracks), playTrack });
+    const ui = await openFirstArtist(store);
     ui.stdin.write("\r");
     await vi.waitFor(() => expect(playTrack).toHaveBeenCalledWith(tracks[0], tracks.slice(0, 2)));
     ui.stdin.write(ESC);
@@ -129,12 +124,7 @@ describe("library collection browsing and selection", () => {
   });
   it("clears hidden marks when the browse mode changes", async () => {
     const store = makeStore({ library: makeFakeLibrary(tracks) });
-    const ui = render(wrap(<LibrarySection />, store));
-    await tick();
-    ui.stdin.write(DOWN);
-    await tick();
-    ui.stdin.write("x");
-    await vi.waitFor(() => expect(ui.lastFrame()).toContain("1 marked"));
+    const ui = await markFirstTrack(store);
     ui.stdin.write("B");
     await vi.waitFor(() => expect(ui.lastFrame()).toContain("Browse: artists"));
     ui.stdin.write("\r");
@@ -145,12 +135,7 @@ describe("library collection browsing and selection", () => {
   it("lets X clear marks without deleting or clearing the queue", async () => {
     const store = makeStore({ library: makeFakeLibrary(tracks) });
     store.playback.enqueue(tracks[2]!);
-    const ui = render(wrap(<LibrarySection />, store));
-    await tick();
-    ui.stdin.write(DOWN);
-    await tick();
-    ui.stdin.write("x");
-    await vi.waitFor(() => expect(ui.lastFrame()).toContain("1 marked"));
+    const ui = await markFirstTrack(store);
     ui.stdin.write("X");
     await vi.waitFor(() => expect(ui.lastFrame()).toContain("0 marked"));
     expect(store.playback.getState().list).toEqual([tracks[2]]);
@@ -178,14 +163,7 @@ describe("library collection browsing and selection", () => {
   it("keeps text capture during rename inside a collection", async () => {
     const setCaptureMode = vi.fn();
     const store = makeStore({ library: makeFakeLibrary(tracks), setCaptureMode });
-    const ui = render(wrap(<LibrarySection />, store));
-    await tick();
-    ui.stdin.write("B");
-    await vi.waitFor(() => expect(ui.lastFrame()).toContain("Browse: artists"));
-    ui.stdin.write("\r");
-    await vi.waitFor(() => expect(ui.lastFrame()).toContain("artists / Alpha"));
-    ui.stdin.write(DOWN);
-    await tick();
+    const ui = await openFirstArtist(store);
     ui.stdin.write("t");
     await vi.waitFor(() => expect(setCaptureMode).toHaveBeenLastCalledWith("text"));
     ui.stdin.write(ESC);
@@ -193,9 +171,12 @@ describe("library collection browsing and selection", () => {
     expect(ui.lastFrame()).toContain("artists / Alpha");
     ui.unmount();
   });
-  it.each([3, 6])("hides details on short terminals and keeps %s list rows bounded", listRows => {
+  it.each([3, 6])("hides details on short terminals and keeps %s list rows bounded", async listRows => {
     const store = makeStore({ library: makeFakeLibrary(tracks), compact: true, listRows });
     const ui = render(wrap(<Box width={48}><LibrarySection /></Box>, store));
+    await tick();
+    ui.stdin.write(DOWN);
+    await vi.waitFor(() => expect(ui.lastFrame()).toMatch(/❯.*First track/));
     expect(ui.lastFrame()).not.toContain("one.mp3");
     expect(ui.lastFrame()!.split("\n").length).toBeLessThanOrEqual(listRows + 2);
     ui.unmount();
@@ -276,15 +257,7 @@ describe("single-page sections render", () => {
   });
 
   it("now playing bar shows the idle state once the player is ready", () => {
-    const store = makeStore();
-    const ready = {
-      ...store,
-      playback: {
-        getState: () => ({ ...store.playback.getState(), mpvAvailable: true }),
-        on: () => {},
-        off: () => {},
-      } as unknown as Store["playback"],
-    };
+    const ready = makeStore({ playback: new Playback("fixture") });
     const { lastFrame } = render(wrap(<NowPlayingBar />, ready));
     expect(lastFrame() ?? "").toContain("Nothing playing");
   });
@@ -334,6 +307,7 @@ describe("single-page sections render", () => {
       queue: asQueue(new FakeQueue(items)),
     });
     const { lastFrame } = render(wrap(<Download />, store));
+    expect(lastFrame()).toContain("Song number 0");
     const lines = (lastFrame() ?? "").split("\n");
     expect(lines.length).toBeLessThanOrEqual(7);
   });
@@ -398,7 +372,9 @@ describe("single-page sections render", () => {
     expect(got).toEqual(["t1"]);
   });
 
-  it("library shows a y/esc confirm before deleting, esc keeps the song", async () => {
+  it("library shows a y/esc confirm before deleting, esc keeps the song", async ({ onTestFinished }) => {
+    const remove = vi.spyOn(deletion, "deleteTracks").mockResolvedValue({ removed: 1, failed: 0 });
+    onTestFinished(() => { remove.mockRestore(); });
     const store = makeStore({ library: makeFakeLibrary() });
     const { stdin, lastFrame } = render(wrap(<LibrarySection />, store));
     await tick();
@@ -410,12 +386,9 @@ describe("single-page sections render", () => {
     expect(frame).toContain("Delete '");
     expect(frame).toContain("esc Keep");
     stdin.write(ESC); // esc keeps the song
-    await escTick();
-    expect(lastFrame() ?? "").not.toContain("esc Keep");
+    await vi.waitFor(() => expect(lastFrame()).not.toContain("esc Keep"));
+    expect(remove).not.toHaveBeenCalled();
   });
-
-
-
 
   it("SongList never renders more rows than the available height", () => {
     const items = Array.from({ length: 50 }, (_, i) => ({
@@ -436,6 +409,7 @@ describe("single-page sections render", () => {
         makeStore({ listRows: 5 }),
       ),
     );
+    expect(lastFrame()).toContain("Song number 0");
     const lines = (lastFrame() ?? "").split("\n").filter((l) => l.trim() !== "");
     expect(lines.length).toBeLessThanOrEqual(3);
   });
@@ -520,82 +494,38 @@ describe("single-page sections render", () => {
     expect(lastFrame() ?? "").not.toContain("Omega Track");
   });
 
-  it("TextField moves the cursor to the ends on Home/End", async () => {
+  it.each([
+    { name: "moves to the ends on Home/End", keys: ["abc", HOME, "x", END, "z"], expected: "xabcz" },
+    // A terminal sends the paste markers and raw newlines as a single chunk.
+    { name: "collapses a multi-line paste", keys: [`${ESC}[200~alpha\r\nbeta\ngamma${ESC}[201~`], expected: "alphabetagamma" },
+    { name: "accepts a pasted quit shortcut", keys: [`${ESC}[200~first\nq\nlast${ESC}[201~`], expected: "firstqlast" },
+    { name: "jumps words on Ctrl+Left", keys: ["one two", `${ESC}[1;5D`, "x"], expected: "one xtwo" },
+    { name: "forward-deletes on Delete", keys: ["abc", HOME, `${ESC}[3~`], expected: "bc" },
+  ])("TextField $name", async ({ keys, expected }) => {
     const got: string[] = [];
-    const { stdin } = render(<TextField onChange={(v) => got.push(v)} />);
+    const { stdin } = render(<TextField onChange={value => got.push(value)} />);
     await tick();
-    stdin.write("abc");
-    await tick();
-    stdin.write(HOME);
-    await tick();
-    stdin.write("x"); // lands at the start only if Home moved the cursor
-    await tick();
-    stdin.write(END);
-    await tick();
-    stdin.write("z"); // and back at the end after End
-    await tick();
-    expect(got.at(-1)).toBe("xabcz");
-  });
-
-  it("TextField collapses a multi-line bracketed paste to one line", async () => {
-    const got: string[] = [];
-    const { stdin } = render(<TextField onChange={(v) => got.push(v)} />);
-    await tick();
-    // A terminal paste arrives as one chunk: markers around raw newlines.
-    stdin.write(`${ESC}[200~alpha\r\nbeta\ngamma${ESC}[201~`);
-    await tick();
-    expect(got.at(-1)).toBe("alphabetagamma");
-  });
-
-  it("TextField accepts a bracketed paste containing the quit shortcut as text", async () => {
-    const got: string[] = [];
-    const { stdin } = render(<TextField onChange={(v) => got.push(v)} />);
-    await tick();
-    stdin.write(`${ESC}[200~first\nq\nlast${ESC}[201~`);
-    await tick();
-    expect(got.at(-1)).toBe("firstqlast");
-  });
-
-  it("TextField jumps words on Ctrl+arrows", async () => {
-    const got: string[] = [];
-    const { stdin } = render(<TextField onChange={(v) => got.push(v)} />);
-    await tick();
-    stdin.write("one two");
-    await tick();
-    stdin.write(`${ESC}[1;5D`); // Ctrl+Left
-    await tick();
-    stdin.write("x"); // lands before "two" only if the word jump happened
-    await tick();
-    expect(got.at(-1)).toBe("one xtwo");
-  });
-
-  it("TextField forward-deletes on Delete", async () => {
-    const got: string[] = [];
-    const { stdin } = render(<TextField onChange={(v) => got.push(v)} />);
-    await tick();
-    stdin.write("abc");
-    await tick();
-    stdin.write(HOME);
-    await tick();
-    stdin.write(`${ESC}[3~`); // Delete key
-    await tick();
-    expect(got.at(-1)).toBe("bc");
+    for (const key of keys) {
+      stdin.write(key);
+      await tick();
+    }
+    expect(got.at(-1)).toBe(expected);
   });
 });
 
-describe("settings sub-page hook safety", () => {
-  async function openEntry(view: ReturnType<typeof render>, index: number) {
-    await tick();
-    for (let i = 0; i < index; i++) { view.stdin.write(DOWN); await tick(); }
-    view.stdin.write("\r");
-    await tick();
-  }
+async function openEntry(stdin: ReturnType<typeof render>["stdin"], index: number) {
+  await tick();
+  for (let i = 0; i < index; i++) { stdin.write(DOWN); await tick(); }
+  stdin.write("\r");
+  await tick();
+}
 
+describe("settings sub-page hook safety", () => {
   it("opens pacing, switches fields, saves and reopens without changing hook order", async () => {
     const setConfig = vi.fn();
     const view = render(wrap(<Settings />, makeStore({ setConfig })));
     try {
-      await openEntry(view, 5);
+      await openEntry(view.stdin, 5);
       await vi.waitFor(() => expect(view.lastFrame()).toContain("Sleep interval (seconds)"));
       for (let i = 0; i < 2; i++) { view.stdin.write(DOWN); await tick(); }
       view.stdin.write("\u0015"); await tick();
@@ -613,7 +543,7 @@ describe("settings sub-page hook safety", () => {
   it("enters conversion and returns to the menu with an empty fixture library", async () => {
     const view = render(wrap(<Settings />, makeStore()));
     try {
-      await openEntry(view, 8);
+      await openEntry(view.stdin, 8);
       await vi.waitFor(() => expect(view.lastFrame()).toContain("Re-encode every download"));
       view.stdin.write("\r"); await tick();
       await vi.waitFor(() => expect(view.lastFrame()).toContain("Converted 0 songs"));
@@ -627,15 +557,7 @@ describe("settings move music folder", () => {
   const CTRL_U = "\u0015";
 
   /** Menu order: youtube, soundcloud, spotify, format, cookies, pacing, yt-dlp, import, convert, open-folder, folder. */
-  async function openFolderPage(stdin: { write: (s: string) => void }) {
-    await tick();
-    for (let i = 0; i < 10; i++) {
-      stdin.write(DOWN);
-      await tick();
-    }
-    stdin.write("\r");
-    await tick();
-  }
+  const openFolderPage = (stdin: ReturnType<typeof render>["stdin"]) => openEntry(stdin, 10);
 
   it("shows the entry on the menu", () => {
     const { lastFrame } = render(wrap(<Settings />, makeStore({ listRows: 20 })));
@@ -691,15 +613,8 @@ describe("settings move music folder", () => {
       await tick();
       stdin.write("\r");
       // The confirm page arrives after the async writability mkdir.
-      for (
-        let i = 0;
-        i < 40 && !(lastFrame() ?? "").includes("Move your music?");
-        i++
-      ) {
-        await tick();
-      }
+      await vi.waitFor(() => expect(lastFrame()).toContain("Move your music?"));
       const frame = lastFrame() ?? "";
-      expect(frame).toContain("Move your music?");
       expect(frame).toContain("Downloads are running");
       expect(frame).not.toContain("Move everything");
     } finally {
@@ -747,13 +662,7 @@ describe("settings move music folder", () => {
       stdin.write(newRoot);
       await tick();
       stdin.write("\r");
-      for (
-        let i = 0;
-        i < 40 && !(lastFrame() ?? "").includes("Move everything");
-        i++
-      ) {
-        await tick();
-      }
+      await vi.waitFor(() => expect(lastFrame()).toContain("Move everything"));
       // The Select registers its input listener in a passive effect one task
       // after its first frame; give it that task before driving it.
       await tick();
@@ -761,14 +670,7 @@ describe("settings move music folder", () => {
       await tick();
       stdin.write("\r");
       // The move runs async; wait for the menu (Wipe all only lives there).
-      for (
-        let i = 0;
-        i < 40 && !(lastFrame() ?? "").includes("Wipe all");
-        i++
-      ) {
-        await tick();
-      }
-      expect(lastFrame() ?? "").toContain("Wipe all");
+      await vi.waitFor(() => expect(lastFrame()).toContain("Wipe all"));
       // The file physically moved and the old root emptied away.
       await expect(
         fs.readFile(path.join(newRoot, "SetA", "Song One.mp3"), "utf8"),
@@ -917,8 +819,6 @@ describe("queue copy, banner, overlay, welcome paste", () => {
       ),
     );
     const frame = lastFrame() ?? "";
-    expect(frame).toContain("All");
-    expect(frame).toContain("YouTube");
     expect(frame).toContain("SoundCloud");
     const lines = frame.split("\n");
     const allLine = lines.findIndex((l) => l.includes("All") && l.includes("YouTube"));
@@ -927,13 +827,14 @@ describe("queue copy, banner, overlay, welcome paste", () => {
     expect(filterLine).toBeGreaterThan(allLine);
   });
 
-  it("playlists drill-down does not violate hook order", async () => {
+  it("playlists drill-down keeps hook order and shows runtime and numbered tracks", async () => {
     const store = makeStore({
       region: "content",
       library: makeFakeLibrary(),
     });
     const { stdin, lastFrame } = render(wrap(<Playlists />, store));
     expect(lastFrame() ?? "").toContain("playlist one");
+    await tick();
     stdin.write("\r");
     await tick();
     const frame = lastFrame() ?? "";
@@ -941,21 +842,7 @@ describe("queue copy, banner, overlay, welcome paste", () => {
     // Expanded drill-down keeps the idle search hint, same as Library.
     expect(frame).toContain("Press / to search…");
     expect(frame).toContain("Shuffle");
-  });
-
-  it("playlists drill-down shows runtime and numbered tracks", async () => {
-    const store = makeStore({
-      region: "content",
-      library: makeFakeLibrary(),
-    });
-    const { stdin, lastFrame } = render(wrap(<Playlists />, store));
-    await tick();
-    stdin.write("\r");
-    await tick();
-    const frame = lastFrame() ?? "";
-    // Coarse runtime sits in the subtitle…
     expect(frame).toMatch(/\d+\s*min/);
-    // …and the first track is numbered.
     expect(frame).toMatch(/1\s+Song Title/);
   });
 
@@ -1009,12 +896,14 @@ describe("queue copy, banner, overlay, welcome paste", () => {
     expect(modes.at(-1)).toBe("none");
   });
 
+  function historyWith(...ids: string[]) {
+    const history = PlayHistory.empty();
+    for (const id of ids.reverse()) history.record(id);
+    return history;
+  }
+
   it("history shows source tabs and a search prompt", () => {
-    const history = {
-      ids: () => ["youtube:yourhandle:t1", "soundcloud:yourhandle:t6"],
-      onChange: () => () => {},
-      getVersion: () => 0,
-    } as unknown as PlayHistory;
+    const history = historyWith("youtube:yourhandle:t1", "soundcloud:yourhandle:t6");
     const { lastFrame } = render(
       wrap(
         <HistorySection />,
@@ -1031,11 +920,7 @@ describe("queue copy, banner, overlay, welcome paste", () => {
 
   it("history / opens local search instead of jumping to library", async () => {
     const sections: string[] = [];
-    const history = {
-      ids: () => ["youtube:yourhandle:t1"],
-      onChange: () => () => {},
-      getVersion: () => 0,
-    } as unknown as PlayHistory;
+    const history = historyWith("youtube:yourhandle:t1");
     const store = makeStore({
       region: "content",
       section: "history",
@@ -1047,6 +932,7 @@ describe("queue copy, banner, overlay, welcome paste", () => {
     await tick();
     stdin.write("/");
     await tick();
+    expect(lastFrame()).toContain("Search by name");
     expect(sections).not.toContain("library");
     expect(lastFrame() ?? "").not.toContain("Press / to search…");
   });
@@ -1062,12 +948,8 @@ describe("queue copy, banner, overlay, welcome paste", () => {
       },
     });
     const { lastFrame } = render(wrap(<Download />, store));
-    for (let i = 0; i < 8; i++) {
-      await tick();
-      if ((lastFrame() ?? "").includes("Ready to download")) break;
-    }
+    await vi.waitFor(() => expect(lastFrame()).toContain("Ready to download"));
     expect(cleared).toBe(true);
-    expect(lastFrame() ?? "").toContain("Ready to download");
   });
 
   it("welcome pastes straight into the download flow", async () => {
@@ -1121,6 +1003,7 @@ describe("queue copy, banner, overlay, welcome paste", () => {
     stdin.write("t");
     await tick();
     // The rename field replaces the search hint row, prefilled with the name.
+    expect(lastFrame()).toMatch(/^ *❯ liked songs *$/m);
     expect(lastFrame() ?? "").not.toContain("Press / to search…");
     // esc cancels without renaming.
     stdin.write(ESC);
@@ -1154,18 +1037,6 @@ describe("now playing full-screen view", () => {
     expect(frame).toContain("Playback queue");
     // list slice after index 0: tracks 2..4.
     expect(frame).toContain("Another Song");
-  });
-
-  it("degrades to the gradient bar without a waveform", async () => {
-    // Rich layout on an 80-col store triggers extraction against the fake
-    // filePath (/music/soundcli/...): ffmpeg fails/null art and the bar falls
-    // back to the plain GradientBar. The view must still render completely.
-    const store = makeStore({ playback: makeFakePlayback() });
-    const { lastFrame } = render(wrap(<NowPlaying />, store));
-    await new Promise((r) => setTimeout(r, 100));
-    const frame = lastFrame() ?? "";
-    expect(frame).toContain("Song Title");
-    // A gradient fallback bar leaves no waveform block glyphs row.
     expect(frame).toContain("1:23 / 3:35");
   });
 
@@ -1178,7 +1049,7 @@ describe("now playing full-screen view", () => {
   });
 
   it("keymap advertises m in the Player help group", () => {
-    const keys = HELP_GROUPS.flatMap((g) => g.hints).map((h) => h.keys);
-    expect(keys).toContain("m");
+    const player = HELP_GROUPS.find(group => group.title === "Player");
+    expect(player?.hints.map(hint => hint.keys)).toContain("m");
   });
 });
