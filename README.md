@@ -317,6 +317,13 @@ See the [Mac setup](docs/mac-visualizer.md), [Linux setup](docs/linux-install.md
 and [visualiser notes](docs/visualiser-prototype.md). Linux defaults to mpv-only
 capture, with system-output capture available as an explicit setting.
 
+## Music Servers
+
+In **J**, switch tabs with **[** and **]**. For quicker return visits, the app
+keeps each non-empty tab of up to 10,000 rows in memory for 30 seconds while
+you browse that server. Press **Esc** back to the server list and reopen the
+server to fetch fresh results immediately.
+
 ## Radio
 
 Radio searches the community Radio Browser catalogue. In section **8**, press **M**
