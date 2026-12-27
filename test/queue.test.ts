@@ -1036,6 +1036,7 @@ describe("download queue per-track retry", () => {
         seen++;
         return seen >= 2;
       },
+      get: () => undefined,
       all: () => [],
     } as unknown as Library;
     vi.mocked(downloadTrack).mockRejectedValue(new Error("must not run"));
