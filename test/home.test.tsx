@@ -1,20 +1,18 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { render, cleanup } from "ink-testing-library";
+import { describe, expect, it, vi } from "vitest";
+import { press, renderReady } from "./ink-input";
 import { StoreContext } from "../src/ui/store";
 import { makeStore } from "../scripts/fake-data";
 import { Home } from "../src/ui/sections/Home";
 import { ASCII_COMPACT_JUKEBOX, ASCII_JUKEBOX, COMPACT_JUKEBOX, JUKEBOX_MARK } from "../src/ui/components/JukeboxMark";
-afterEach(cleanup);
-const tick = () => new Promise(r => setTimeout(r, 30));
 describe("listening-first Home", () => {
   it("shows a protocol-independent jukebox on roomy first launch; no implicit download", async () => {
     const setConfig = vi.fn(), setSection = vi.fn(), setPendingSearch = vi.fn();
     const store = makeStore({ rows: 48, cols:120, listRows:40, contentWidth: 90, setConfig, setSection, setPendingSearch });
-    const view = render(<StoreContext.Provider value={store}><Home firstRun /></StoreContext.Provider>);
+    const view = await renderReady(<StoreContext.Provider value={store}><Home firstRun /></StoreContext.Provider>);
     expect(view.lastFrame()).toContain("Welcome to JukeboxCli");
     expect(view.lastFrame()).toContain("╠═░▒▓▒░═╣");
     expect(setConfig).not.toHaveBeenCalled();
-    await tick(); view.stdin.write("\r"); await tick();
+    await press(view, "\r");
     expect(setConfig).toHaveBeenCalledWith(expect.objectContaining({ firstRunComplete: true }));
     expect(setSection).toHaveBeenCalledWith("discover");
     expect(setPendingSearch).toHaveBeenCalledWith(true);
@@ -22,19 +20,19 @@ describe("listening-first Home", () => {
   it("routes radio and skips onboarding without starting playback", async () => {
     const setSection = vi.fn(), setOpenUrlRequest = vi.fn();
     const store = makeStore({ setSection, setOpenUrlRequest });
-    const view = render(<StoreContext.Provider value={store}><Home firstRun /></StoreContext.Provider>);
-    await tick(); view.stdin.write("\x1b[B"); await tick(); view.stdin.write("\x1b[B"); await tick(); view.stdin.write("\r"); await tick();
+    const view = await renderReady(<StoreContext.Provider value={store}><Home firstRun /></StoreContext.Provider>);
+    await press(view, "\x1b[B"); await press(view, "\x1b[B"); await press(view, "\r");
     expect(setSection).toHaveBeenCalledWith("listen"); expect(setOpenUrlRequest).not.toHaveBeenCalled();
-    view.stdin.write("\x1b"); await tick();
-    expect(setSection).toHaveBeenCalledWith("home");
+    await press(view, "\x1b");
+    await vi.waitFor(() => expect(setSection).toHaveBeenCalledWith("home"));
   });
   it("keeps the choices in short terminals and leaves sidebar input alone", async () => {
     const setSection = vi.fn();
     const store = makeStore({ rows: 18, cols: 60, contentWidth: 35, region: "sidebar", setSection });
-    const view = render(<StoreContext.Provider value={store}><Home /></StoreContext.Provider>);
+    const view = await renderReady(<StoreContext.Provider value={store}><Home /></StoreContext.Provider>);
     expect(view.lastFrame()).not.toContain("╠═░▒▓▒░═╣"); expect(view.lastFrame()).toContain("Search and play online");
     expect(view.lastFrame()!.split("\n").length).toBeLessThanOrEqual(store.listRows);
-    await tick(); view.stdin.write("\r"); await tick(); expect(setSection).not.toHaveBeenCalled();
+    await press(view, "\r"); expect(setSection).not.toHaveBeenCalled();
   });
   it("offers an ASCII-only alternative without any escape sequences", () => {
     expect(ASCII_JUKEBOX).toMatch(/^[\x20-\x7e\n]+$/);
@@ -75,7 +73,7 @@ describe("listening-first Home", () => {
       expect(lines[6]!.indexOf("[ C L I ]") + 4).toBe(12);
     }
   });
-  it("centres the arched compact jukebox and restores the full mark on laptop heights", () => {
+  it("centres the arched compact jukebox and restores the full mark on laptop heights", async () => {
     for (const mark of [COMPACT_JUKEBOX, ASCII_COMPACT_JUKEBOX]) {
       const lines = mark.split("\n");
       expect(lines.length).toBe(6);
@@ -88,11 +86,11 @@ describe("listening-first Home", () => {
     }
     expect(ASCII_COMPACT_JUKEBOX).toMatch(/^[\x20-\x7e\n]+$/);
     const compactStore = makeStore({ rows: 34, cols: 120, listRows: 28, contentWidth: 92 });
-    const compactView = render(<StoreContext.Provider value={compactStore}><Home /></StoreContext.Provider>);
+    const compactView = await renderReady(<StoreContext.Provider value={compactStore}><Home /></StoreContext.Provider>);
     expect(compactView.lastFrame()).toContain("╭━━━━━━━━━╮");
     expect(compactView.lastFrame()).toContain("▅▇█▆█▅▄");
     const fullStore = makeStore({ rows: 40, cols: 120, listRows: 33, contentWidth: 92 });
-    const fullView = render(<StoreContext.Provider value={fullStore}><Home /></StoreContext.Provider>);
+    const fullView = await renderReady(<StoreContext.Provider value={fullStore}><Home /></StoreContext.Provider>);
     expect(fullView.lastFrame()).toContain("╠═░▒▓▒░═╣");
   });
 });

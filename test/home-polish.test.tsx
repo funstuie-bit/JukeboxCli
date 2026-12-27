@@ -9,9 +9,11 @@ import { defaultConfig, type Config } from "../src/config/config";
 import { makeStore, makeFakePlayback } from "../scripts/fake-data";
 import { renderReady, press, act } from "./ink-input";
 import { loadCoverArt, loadCoverImage } from "../src/player/art";
+import { searchMusic, searchYouTubeVideos } from "../src/sources/music";
 import { readStations } from "../src/player/stations";
 import { macVisualizerInstalled } from "../src/player/macos-visualizer-install";
 import { mouseEvents } from "../src/ui/mouse";
+vi.mock("../src/sources/music", async original => ({ ...await original<typeof import("../src/sources/music")>(), searchMusic: vi.fn(), searchYouTubeVideos: vi.fn() }));
 vi.mock("../src/player/art", async original => ({ ...await original<typeof import("../src/player/art")>(), loadCoverArt: vi.fn(async()=>null), loadCoverImage:vi.fn(async()=>null) }));
 vi.mock("../src/player/stations", async original => ({ ...await original<typeof import("../src/player/stations")>(), readStations: vi.fn(()=>[]) }));
 vi.mock("../src/player/macos-visualizer-install", async original => ({ ...await original<typeof import("../src/player/macos-visualizer-install")>(), macVisualizerSupported:()=>true, macVisualizerInstalled:vi.fn(async()=>false) }));
@@ -68,7 +70,10 @@ it("uses supplied artwork for Home tiles, with no provider search or auto-play",
   const h=harness(124,44);h.store.history.record({...h.store.library.all()[0]!});
   const v=await renderReady(h.node,h.store.cols);
   expect(v.lastFrame()).toContain("THE LISTENING ROOM");expect(v.lastFrame()).toContain("SAVED STATIONS");
-  expect(vi.mocked(loadCoverArt)).toHaveBeenCalled();expect(h.store.playTrack).not.toHaveBeenCalled();
+  expect(loadCoverArt).toHaveBeenCalledWith(h.store.library.all()[0]!.filePath,8,4,"cover");
+  expect(loadCoverArt).toHaveBeenCalledWith("https://example.com/radio.png",8,4,"cover");
+  expect(searchMusic).not.toHaveBeenCalled();expect(searchYouTubeVideos).not.toHaveBeenCalled();
+  expect(h.store.playTrack).not.toHaveBeenCalled();
 });
 it("uses a quiet tile while artwork loads and replaces it when the decode finishes",async()=>{
   let complete!: (art:Awaited<ReturnType<typeof loadCoverArt>>)=>void;
@@ -85,21 +90,25 @@ it("plays a recent item when its artwork tile is clicked",async()=>{
   await act(async()=>{mouseEvents.emit("press",{x:3,y});});
   expect(h.store.playTrack).toHaveBeenCalledWith(track);
 });
-it("stops Home animation on pause, loading and hidden views without a clock-driven dashboard redraw",async()=>{
+it.each(["paused","loading","hidden"] as const)("stops active Home animation when %s and stays idle on position changes",async(reason)=>{
   const interval=vi.spyOn(globalThis,"setInterval"),clear=vi.spyOn(globalThis,"clearInterval");
   try {
     const h=harness(110,40,{reducedMotion:false});const p=h.store.playback,events=new EventEmitter();
     p.on=((name,listener)=>{events.on(name,listener);return p;}) as typeof p.on;
     p.off=((name,listener)=>{events.off(name,listener);return p;}) as typeof p.off;
     const v=await renderReady(<StoreContext.Provider value={h.store}><Home/></StoreContext.Provider>,h.store.cols);
-    const timer=interval.mock.results[interval.mock.calls.findIndex(call=>call[1]===900)]!.value;
-    await act(async()=>events.emit("state",{...p.getState(),paused:true}));expect(clear).toHaveBeenCalledWith(timer);
-    await act(async()=>events.emit("state",{...p.getState(),loading:true}));
-    const before=interval.mock.calls.filter(call=>call[1]===900).length;
-    await act(async()=>events.emit("state",{...p.getState(),loading:true,position:200}));
-    expect(interval.mock.calls.filter(call=>call[1]===900)).toHaveLength(before);
-    await act(async()=>v.rerender(<StoreContext.Provider value={{...h.store,region:"help"}}><Home/></StoreContext.Provider>));
-    expect(interval.mock.calls.filter(call=>call[1]===900)).toHaveLength(before);
+    const timers = () => interval.mock.calls.flatMap((call, i) => call[1] === 900 ? [interval.mock.results[i]!.value] : []);
+    expect(timers()).toHaveLength(1);
+    const [timer] = timers();
+    expect(clear).not.toHaveBeenCalledWith(timer);
+    const state = { ...p.getState(), paused: reason === "paused", loading: reason === "loading" };
+    await act(async () => {
+      if (reason === "hidden") v.rerender(<StoreContext.Provider value={{...h.store,region:"help"}}><Home/></StoreContext.Provider>);
+      else events.emit("state", state);
+    });
+    expect(clear).toHaveBeenCalledWith(timer);
+    await act(async () => { events.emit("state", { ...state, position: 200 }); });
+    expect(timers()).toHaveLength(1);
     await act(async()=>v.unmount());expect(events.listenerCount("state")).toBe(0);
   } finally {interval.mockRestore();clear.mockRestore();}
 });
