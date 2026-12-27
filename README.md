@@ -361,6 +361,11 @@ A few limits are worth knowing:
 Saved radio or audio URLs can include private query tokens. Treat your JukeboxCli
 profile files as private.
 
+With 256 or more queue entries, JukeboxCli saves position changes in a small
+`listening-session.json.progress` file alongside the queue. Normal exit saves
+the complete session. After a crash, the player uses the latest valid position
+that matches the saved queue.
+
 <h2 id="install-in-full">Install in full</h2>
 
 <details>
