@@ -1,6 +1,6 @@
 import { promises as fs, constants } from "node:fs";
 import path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { paths } from "../config/paths";
@@ -318,10 +318,9 @@ export function clampLyricLead(seconds: unknown): number {
   return Math.round(Math.max(0, Math.min(1, n)) * 10) / 10;
 }
 export function createLyricsOffsetStore(file = OFFSET_FILE) {
-  let cache: Record<string, number> | null = null;
+  let cache: Promise<Record<string, number>> | undefined;
   let chain: Promise<void> = Promise.resolve();
-  const load = async (): Promise<Record<string, number>> => {
-    if (cache) return cache;
+  const readOffsets = async (): Promise<Record<string, number>> => {
     try {
       const raw = JSON.parse(await readBounded(file, 256 * 1024));
       if (raw && raw.version === 1 && raw.offsets && typeof raw.offsets === "object") {
@@ -329,13 +328,12 @@ export function createLyricsOffsetStore(file = OFFSET_FILE) {
         for (const [k, v] of Object.entries(raw.offsets).slice(0, OFFSET_CAP)) {
           if (typeof v === "number" && Number.isFinite(v) && v !== 0) out[k] = clampLyricOffset(v);
         }
-        cache = out;
-        return cache;
+        return out;
       }
     } catch { /* fresh */ }
-    cache = {};
-    return cache;
+    return {};
   };
+  const load = () => cache ??= readOffsets();
   const save = (next: Record<string, number>): Promise<void> => {
     chain = chain.then(async () => {
       await fs.mkdir(path.dirname(file), { recursive: true });
@@ -366,16 +364,14 @@ export function createLyricsOffsetStore(file = OFFSET_FILE) {
 export const lyricsOffsets = createLyricsOffsetStore();
 
 function formatLrcStamp(seconds: number): string {
-  const s = Math.max(0, seconds);
-  const mins = Math.floor(s / 60);
-  const secs = Math.floor(s % 60);
-  const hundredths = Math.floor((s - Math.floor(s)) * 100);
+  const total = Math.round(Math.max(0, seconds) * 100);
+  const mins = Math.floor(total / 6000);
+  const secs = Math.floor(total / 100) % 60;
+  const hundredths = total % 100;
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(hundredths).padStart(2, "0")}`;
 }
-export function serializeLrc(lyrics: Lyrics, offsetSec = 0): string {
+export function serializeLrc(lyrics: Lyrics): string {
   const lines: string[] = [];
-  const offsetMs = Math.round(clampLyricOffset(offsetSec) * 1000);
-  if (offsetMs !== 0) lines.push(`[offset:${offsetMs > 0 ? `+${offsetMs}` : offsetMs}]`);
   if (lyrics.lines.length && !lyrics.plainOnly) {
     for (const line of lyrics.lines) {
       if (line.words?.length) {
@@ -391,17 +387,31 @@ export function serializeLrc(lyrics: Lyrics, offsetSec = 0): string {
   return lines.join("\n") + "\n";
 }
 /** Explicit user-triggered save of fetched lyrics as a local .lrc beside the audio file. */
-export async function saveLocalLrc(track: PlayableTrack, lyrics: Lyrics, offsetSec = 0): Promise<string> {
+export async function saveLocalLrc(track: PlayableTrack, lyrics: Lyrics): Promise<string> {
   if (isStream(track) || !track.filePath) throw Error("Only local library tracks can save a sidecar .lrc file.");
   if (!lyrics.lines.length && !lyrics.plain.length) throw Error("No lyrics text available to save.");
   const stat = await fs.stat(track.filePath).catch(() => null);
   if (!stat?.isFile()) throw Error("Local audio file not found.");
-  const content = serializeLrc(lyrics, offsetSec);
+  // Personal sync adjustments belong to the offset store, never the exported timestamps.
+  const content = serializeLrc(lyrics);
   if (Buffer.byteLength(content) > TEXT_LIMIT) throw Error("Lyrics exceed the 64 KiB .lrc limit.");
   const base = track.filePath.slice(0, track.filePath.length - path.extname(track.filePath).length);
   const target = `${base}.lrc`;
-  const tmp = `${target}.${process.pid}.tmp`;
-  await fs.writeFile(tmp, content, "utf8");
-  await fs.rename(tmp, target);
+  const tmp = `${target}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(tmp, content, { flag: "wx", mode: 0o600 });
+    const existing = await fs.lstat(target).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    });
+    if (existing) {
+      if (!existing.isFile()) throw Error("Cannot replace a non-file .lrc path.");
+      if (existing.size === Buffer.byteLength(content) && await fs.readFile(target, "utf8") === content) return target;
+      await fs.copyFile(target, `${target}.${randomUUID()}.bak`, constants.COPYFILE_EXCL);
+    }
+    await fs.rename(tmp, target);
+  } finally {
+    await fs.rm(tmp, { force: true });
+  }
   return target;
 }

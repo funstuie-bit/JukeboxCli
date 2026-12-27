@@ -22,6 +22,12 @@ lookup must be enabled first. This provider is only contacted when you ask.
 It supplies text without recording details or timestamps, so results are
 labelled plain/unverified.
 
+Press `s` in the lyrics panel to save lyrics beside a local track as `Song.lrc`.
+Before replacing a different file, JukeboxCli copies it to a uniquely named
+`Song.lrc.<id>.bak` in the same directory. Rename the backup to `Song.lrc` to
+restore it. The personal timing adjustment from `[` and `]` stays in your
+profile and applies when you reopen the song. It leaves exported times unchanged.
+
 ## Sources and privacy
 
 1. An explicitly chosen cached result overrides local LRC on subsequent opens;
