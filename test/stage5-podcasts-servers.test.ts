@@ -73,7 +73,7 @@ describe("Stage 5: Podcasts & Navidrome/Jellyfin remote libraries", () => {
     expect(srv.token).not.toBe("secret-pw");
 
     const client = new MediaServerClient(srv, subsonicFetch as unknown as typeof fetch);
-    const albums = await client.listRecentAlbums();
+    const albums = await client.listAlbums("newest");
     expect(albums).toHaveLength(1);
     const tracks = await client.getCollectionTracks(albums[0]!);
     expect(tracks).toHaveLength(1);

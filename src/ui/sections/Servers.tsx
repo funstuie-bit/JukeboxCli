@@ -184,10 +184,16 @@ export function Servers() {
     try {
       const cfg = await detectAndAuthServer({ url: draftUrl, username: draftUser, passwordOrApiKey: secret }, ac.signal);
       if (ac.signal.aborted) return;
-      mediaServers?.upsert(cfg);
+      if (!mediaServers) throw Error("Server storage is unavailable.");
+      mediaServers.upsert(cfg);
       setDraftUrl(""); setDraftUser("");
       setMode("servers");
-      setNotice(`Added ${cfg.name} (${cfg.kind}) · token stored mode 0600, password discarded`);
+      try {
+        await mediaServers.flush();
+        setNotice(`Added ${cfg.name} (${cfg.kind}) · token stored mode 0600, password discarded`);
+      } catch {
+        setNotice("Connected for this session. Could not save server credentials.");
+      }
     } catch (e) {
       if (!ac.signal.aborted) { setMode("servers"); setNotice(e instanceof Error ? e.message : "Connection failed."); }
     }
@@ -235,7 +241,13 @@ export function Servers() {
       const srv = servers[selected];
       if (!srv) return;
       if (key.return) void loadBrowse(srv, config.serverBrowseTab ?? "recent", false);
-      else if (input === "x" || input === "d") { mediaServers?.remove(srv.id); setNotice(`Removed ${srv.name}`); }
+      else if ((input === "x" || input === "d") && mediaServers) {
+        mediaServers.remove(srv.id);
+        void mediaServers.flush().then(
+          () => setNotice(`Removed ${srv.name}`),
+          () => setNotice("Could not save removal. Server credentials may still be on disk."),
+        );
+      }
     } else if (mode === "browse") {
       const col = collections[selected];
       if (!col || !key.return) return;

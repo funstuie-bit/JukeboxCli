@@ -200,17 +200,16 @@ export async function fetchMusicQuickPicks(signal?: AbortSignal): Promise<MusicP
     const sections: any[] = Array.isArray((feed as any)?.sections) ? (feed as any).sections : [];
     const items: MusicResult[] = [];
     const seen = new Set<string>();
-    for (const section of sections.slice(0, 6)) {
+    sectionsLoop: for (const section of sections.slice(0, 6)) {
       const contents: unknown[] = Array.isArray(section?.contents) ? section.contents : [];
       for (const raw of contents) {
         const res = musicResult(raw, "song");
         if (res && !seen.has(res.id)) {
           seen.add(res.id);
           items.push(res);
-          if (items.length >= 40) break;
+          if (items.length >= 40) break sectionsLoop;
         }
       }
-      if (items.length >= 40) break;
     }
     return { title: "Quick Picks · signed out", items };
   });
