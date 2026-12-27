@@ -42,13 +42,6 @@ describe("Playback without mpv (external engine)", () => {
     expect(opened).toContain("/tmp/c.mp3");
   });
 
-  it("derives the index when not given one", async () => {
-    const p = new Playback(null, () => {});
-    const list = [track("x"), track("y"), track("z")];
-    await p.play(list[2]!, list);
-    expect(p.getState().index).toBe(2);
-  });
-
   it("reports mpv availability from the constructor", () => {
     expect(new Playback(null).getState().mpvAvailable).toBe(false);
     expect(new Playback("mpv").getState().mpvAvailable).toBe(true);
@@ -91,10 +84,11 @@ describe("Playback repeat", () => {
 
   it("wraps to the first track on next() at the end when repeat is all", async () => {
     const p = new Playback(null, () => {});
-    const list = [track("a"), track("b")];
-    await p.play(list[1]!, list); // at the end
+    const list = [track("a"), track("b"), track("c")];
+    await p.play(list[2]!, list);
+    expect(p.getState().index).toBe(2);
     await p.next(); // repeat off → stays
-    expect(p.getState().index).toBe(1);
+    expect(p.getState().index).toBe(2);
     p.cycleRepeat(); // → all
     await p.next(); // now wraps to start
     expect(p.getState().index).toBe(0);
@@ -104,14 +98,13 @@ describe("Playback repeat", () => {
 
 describe("order helpers (pure)", () => {
   it("shuffledOrder is a permutation that pins the current track first", () => {
-    // Deterministic rng so the assertion is stable.
-    let n = 0;
-    const seq = [0.1, 0.9, 0.4, 0.7, 0.2];
-    const rng = () => seq[n++ % seq.length]!;
-    const order = shuffledOrder(5, 2, rng);
-    expect(order).toHaveLength(5);
-    expect([...order].sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4]);
-    expect(order[0]).toBe(2); // current track stays current
+    const low = shuffledOrder(5, 2, () => 0);
+    const high = shuffledOrder(5, 2, () => 0.99);
+    expect(low).not.toEqual(high);
+    for (const order of [low, high]) {
+      expect(order[0]).toBe(2);
+      expect([...order].sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4]);
+    }
   });
 
   it("shuffledOrder tolerates an out-of-range current (plain shuffle)", () => {
@@ -172,6 +165,7 @@ describe("Playback shuffle (external engine)", () => {
     const last = p.getState().track?.id;
     await p.next();
     expect(p.getState().track?.id).toBe(last);
+    expect(opened).toEqual(order.map(id => track(id).filePath));
   });
 
   it("turning shuffle off resumes linear order from the current track", async () => {
@@ -282,13 +276,14 @@ describe("Playback shuffle prev (heard-history back stack)", () => {
     p.toggleShuffle();
     await p.next();
     const before = p.getState().track!.id;
+    expect(before).not.toBe("a");
     // Off and on again: a fresh cycle pins the current track at its head,
     // where the order alone has no way back.
     p.toggleShuffle();
     p.toggleShuffle();
-    await p.next();
-    await p.prev();
     expect(p.getState().track?.id).toBe(before);
+    await p.prev();
+    expect(p.getState().track?.id).toBe("a");
   });
 
   it("with nothing heard before, stays put on repeat off and wraps on all", async () => {
