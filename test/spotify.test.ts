@@ -49,14 +49,6 @@ function embedHtml(
   )}</script></body></html>`;
 }
 
-function okResponse(html: string): Response {
-  return {
-    ok: true,
-    status: 200,
-    text: async () => html,
-  } as unknown as Response;
-}
-
 beforeEach(() => {
   fetchResilientMock.mockReset();
   clearSpotifyCache();
@@ -67,38 +59,67 @@ beforeEach(() => {
 /** A web-player token mint (secrets, server time, token) for spclient tests. */
 function tokenResponse(url: string): Response | null {
   if (url.includes("secretDict.json")) {
-    return {
-      ok: true,
-      status: 200,
-      json: async () => ({ "61": [62, 54, 109, 83, 107] }),
-    } as unknown as Response;
+    return Response.json({ "61": [62, 54, 109, 83, 107] });
   }
   if (url === "https://open.spotify.com/") {
-    return {
-      ok: true,
-      status: 200,
-      headers: {
-        get: (k: string) =>
-          k.toLowerCase() === "date" ? new Date().toUTCString() : null,
-      },
-    } as unknown as Response;
+    return new Response(null, { headers: { Date: new Date().toUTCString() } });
   }
   if (url.includes("/api/token")) {
-    return {
-      ok: true,
-      status: 200,
-      json: async () => ({
-        accessToken: "tok",
-        clientId: "cid",
-        accessTokenExpirationTimestampMs: Date.now() + 60_000,
-      }),
-    } as unknown as Response;
+    return Response.json({
+      accessToken: "tok",
+      clientId: "cid",
+      accessTokenExpirationTimestampMs: Date.now() + 60_000,
+    });
   }
   return null;
 }
 
-function jsonResponse(obj: unknown): Response {
-  return { ok: true, status: 200, json: async () => obj } as unknown as Response;
+const embedIds = Array.from({ length: 100 }, (_, i) => `e${i}`);
+
+/** Wire token + embed + (optionally) playlist/v2 + metadata/4 responses. */
+function backend(opts: {
+  embedTitle: string;
+  embedTracks: string[];
+  v2?: { length: number; uris: string[] } | "fail";
+  resolvableOverflow?: string[];
+}): void {
+  const metaByGid = new Map<string, unknown>();
+  for (const id of opts.resolvableOverflow ?? []) {
+    metaByGid.set(gidFromId(id), {
+      name: `Over ${id}`,
+      artist: [{ name: `Art ${id}` }],
+      duration: 123000,
+    });
+  }
+  fetchResilientMock.mockImplementation(async (url: string) => {
+    const tok = tokenResponse(url);
+    if (tok) return tok;
+    if (url.includes("/embed/playlist/")) {
+      return new Response(
+        embedHtml(
+          opts.embedTitle,
+          opts.embedTracks.map((id) => ({ id, title: `Embed ${id}` })),
+        ),
+      );
+    }
+    if (url.includes("/playlist/v2/playlist/")) {
+      if (opts.v2 === "fail" || !opts.v2) {
+        return Response.json({}, { status: 500 });
+      }
+      return Response.json({
+        length: opts.v2.length,
+        contents: { items: opts.v2.uris.map((uri) => ({ uri })) },
+      });
+    }
+    const m = url.match(/metadata\/4\/track\/([0-9a-f]+)/);
+    if (m) {
+      const meta = metaByGid.get(m[1]!);
+      return meta
+        ? Response.json(meta)
+        : Response.json({}, { status: 404 });
+    }
+    throw new Error(`unexpected url ${url}`);
+  });
 }
 
 describe("parseSpotifyInput", () => {
@@ -148,8 +169,8 @@ describe("sanitizeName", () => {
 
 describe("readPublicEntity (tokenless embed reader)", () => {
   it("reads a playlist's name and tracks via fetchResilient", async () => {
-    fetchResilientMock.mockResolvedValue(
-      okResponse(
+    fetchResilientMock.mockResolvedValueOnce(
+      new Response(
         embedHtml("My Mix", [
           { id: "t1", title: "Song One", subtitle: "Artist A", duration: 200000 },
           { id: "t2", title: "Song Two", subtitle: "Artist B" },
@@ -172,25 +193,32 @@ describe("readPublicEntity (tokenless embed reader)", () => {
   });
 
   it("caches by type:id so the same entity is fetched only once", async () => {
-    fetchResilientMock.mockResolvedValue(
-      okResponse(embedHtml("Cached", [{ id: "t1", title: "One" }])),
+    fetchResilientMock.mockResolvedValueOnce(
+      new Response(embedHtml("Cached", [{ id: "t1", title: "One" }])),
     );
     await readPublicEntity("playlist", "SAME");
     await readPublicEntity("playlist", "SAME"); // should hit the in-memory cache
     expect(fetchResilientMock).toHaveBeenCalledTimes(1);
+    fetchResilientMock.mockResolvedValueOnce(
+      new Response(embedHtml("Distinct album", [{ id: "a1", title: "Another" }])),
+    );
+    const album = await readPublicEntity("album", "SAME");
+    expect(fetchResilientMock).toHaveBeenCalledTimes(2);
+    expect(album.name).toBe("Distinct album");
+    expect(album.tracks[0]?.id).toBe("a1");
   });
 
   it("reads album and track embeds with the right URL", async () => {
-    fetchResilientMock.mockResolvedValue(
-      okResponse(embedHtml("An Album", [{ id: "a1", title: "Track" }])),
+    fetchResilientMock.mockResolvedValueOnce(
+      new Response(embedHtml("An Album", [{ id: "a1", title: "Track" }])),
     );
     await readPublicEntity("album", "ALB1");
     expect(fetchResilientMock.mock.calls[0]?.[0]).toBe(
       "https://open.spotify.com/embed/album/ALB1",
     );
 
-    fetchResilientMock.mockResolvedValue(
-      okResponse(embedHtml("A Single", [{ id: "s1", title: "Hit" }])),
+    fetchResilientMock.mockResolvedValueOnce(
+      new Response(embedHtml("A Single", [{ id: "s1", title: "Hit" }])),
     );
     const tr = await readPublicEntity("track", "TRK1");
     expect(fetchResilientMock.mock.calls[1]?.[0]).toBe(
@@ -200,11 +228,7 @@ describe("readPublicEntity (tokenless embed reader)", () => {
   });
 
   it("throws a typed error on a non-ok response", async () => {
-    fetchResilientMock.mockResolvedValue({
-      ok: false,
-      status: 404,
-      text: async () => "",
-    } as unknown as Response);
+    fetchResilientMock.mockResolvedValueOnce(new Response(null, { status: 404 }));
     await expect(readPublicEntity("playlist", "GONE")).rejects.toThrow(/404/);
   });
 });
@@ -212,51 +236,16 @@ describe("readPublicEntity (tokenless embed reader)", () => {
 describe("makeSpotify adapter (user handle)", () => {
   it("lists public playlists owned by a profile handle", async () => {
     fetchResilientMock.mockImplementation(async (url: string) => {
-      if (url.includes("secretDict.json")) {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({ "61": [62, 54, 109, 83, 107] }),
-        } as unknown as Response;
-      }
-      if (url === "https://open.spotify.com/") {
-        return {
-          ok: true,
-          status: 200,
-          headers: { get: (k: string) => (k.toLowerCase() === "date" ? new Date().toUTCString() : null) },
-        } as unknown as Response;
-      }
-      if (url.includes("/api/token")) {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            accessToken: "tok",
-            clientId: "cid",
-            accessTokenExpirationTimestampMs: Date.now() + 60_000,
-          }),
-        } as unknown as Response;
-      }
+      const token = tokenResponse(url);
+      if (token) return token;
       if (url.includes("user-profile-view")) {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            name: "Artist",
-            public_playlists: [
-              {
-                uri: "spotify:playlist:PL1",
-                name: "My Mix",
-                owner_uri: "spotify:user:artist",
-              },
-              {
-                uri: "spotify:playlist:PL2",
-                name: "Someone else's",
-                owner_uri: "spotify:user:other",
-              },
-            ],
-          }),
-        } as unknown as Response;
+        return Response.json({
+          name: "Artist",
+          public_playlists: [
+            { uri: "spotify:playlist:PL1", name: "My Mix", owner_uri: "spotify:user:artist" },
+            { uri: "spotify:playlist:PL2", name: "Someone else's", owner_uri: "spotify:user:other" },
+          ],
+        });
       }
       throw new Error(`unexpected url ${url}`);
     });
@@ -276,8 +265,8 @@ describe("makeSpotify adapter (user handle)", () => {
 
 describe("makeSpotify adapter (album / track links + cache reuse)", () => {
   it("lists and reads an album link without a redundant fetch", async () => {
-    fetchResilientMock.mockResolvedValue(
-      okResponse(
+    fetchResilientMock.mockResolvedValueOnce(
+      new Response(
         embedHtml("Nightform", [
           { id: "d1", title: "Solar Drift", subtitle: "Circuit Fauna", duration: 200000 },
         ]),
@@ -302,8 +291,8 @@ describe("makeSpotify adapter (album / track links + cache reuse)", () => {
   });
 
   it("handles a single-track link", async () => {
-    fetchResilientMock.mockResolvedValue(
-      okResponse(embedHtml("Solo", [{ id: "x1", title: "Solo Song", subtitle: "Artist" }])),
+    fetchResilientMock.mockResolvedValueOnce(
+      new Response(embedHtml("Solo", [{ id: "x1", title: "Solo Song", subtitle: "Artist" }])),
     );
     const adapter = makeSpotify("spotify:track:TRACKID");
     const playlists = await adapter.listPlaylists();
@@ -313,23 +302,7 @@ describe("makeSpotify adapter (album / track links + cache reuse)", () => {
   });
 
   it("reports a playlist's true length in the picker, not the capped 100", async () => {
-    const embedIds = Array.from({ length: 100 }, (_, i) => `e${i}`);
-    fetchResilientMock.mockImplementation(async (url: string) => {
-      const tok = tokenResponse(url);
-      if (tok) return tok;
-      if (url.includes("/embed/playlist/")) {
-        return okResponse(
-          embedHtml(
-            "Big Mix",
-            embedIds.map((id) => ({ id, title: `Embed ${id}` })),
-          ),
-        );
-      }
-      if (url.includes("/playlist/v2/playlist/")) {
-        return jsonResponse({ length: 445, contents: { items: [] } });
-      }
-      throw new Error(`unexpected url ${url}`);
-    });
+    backend({ embedTitle: "Big Mix", embedTracks: embedIds, v2: { length: 445, uris: [] } });
     const adapter = makeSpotify("https://open.spotify.com/playlist/BIGID");
     const lists = await adapter.listPlaylists();
     expect(lists[0]).toMatchObject({
@@ -347,81 +320,21 @@ describe("readPlaylistTotal (cheap true count, no metadata)", () => {
     expect(fetchResilientMock).not.toHaveBeenCalled();
   });
 
-  it("reads the true length from spclient when the embed is capped", async () => {
-    fetchResilientMock.mockImplementation(async (url: string) => {
-      const tok = tokenResponse(url);
-      if (tok) return tok;
-      if (url.includes("/playlist/v2/playlist/")) {
-        return jsonResponse({ length: 445, contents: { items: [] } });
-      }
-      throw new Error(`unexpected url ${url}`);
-    });
-    expect(await readPlaylistTotal("BIG", 100)).toBe(445);
-  });
-
-  it("degrades to the embed count when the spclient read fails", async () => {
-    fetchResilientMock.mockImplementation(async (url: string) => {
-      const tok = tokenResponse(url);
-      if (tok) return tok;
-      if (url.includes("/playlist/v2/playlist/")) {
-        return { ok: false, status: 500, json: async () => ({}) } as unknown as Response;
-      }
-      throw new Error(`unexpected url ${url}`);
-    });
-    expect(await readPlaylistTotal("CAP", 100)).toBe(100);
+  it.each([
+    { id: "BIG", v2: { length: 445, uris: [] }, expected: 445 },
+    { id: "CAP", v2: "fail" as const, expected: 100 },
+  ])("reads the capped playlist total for $id, falling back on failure", async ({ id, v2, expected }) => {
+    backend({ embedTitle: "Big Mix", embedTracks: embedIds, v2 });
+    expect(await readPlaylistTotal(id, 100)).toBe(expected);
+    const urls = fetchResilientMock.mock.calls.map(([url]) => url as string);
+    expect(urls.filter(url => url.includes("/playlist/v2/playlist/"))).toHaveLength(1);
+    expect(urls.some(url => /\/(embed|metadata)\//.test(url))).toBe(false);
   });
 });
 
 describe("readFullPlaylist (spclient full read, embed fallback)", () => {
-  const embedIds = Array.from({ length: 100 }, (_, i) => `e${i}`);
   const overflowIds = Array.from({ length: 20 }, (_, i) => `o${i}`);
   const allUris = [...embedIds, ...overflowIds].map((x) => `spotify:track:${x}`);
-
-  /** Wire token + embed + (optionally) playlist/v2 + metadata/4 responses. */
-  function backend(opts: {
-    embedTitle: string;
-    embedTracks: string[];
-    v2?: { length: number; uris: string[] } | "fail";
-    resolvableOverflow?: string[];
-  }): void {
-    const metaByGid = new Map<string, unknown>();
-    for (const id of opts.resolvableOverflow ?? []) {
-      metaByGid.set(gidFromId(id), {
-        name: `Over ${id}`,
-        artist: [{ name: `Art ${id}` }],
-        duration: 123000,
-      });
-    }
-    fetchResilientMock.mockImplementation(async (url: string) => {
-      const tok = tokenResponse(url);
-      if (tok) return tok;
-      if (url.includes("/embed/playlist/")) {
-        return okResponse(
-          embedHtml(
-            opts.embedTitle,
-            opts.embedTracks.map((id) => ({ id, title: `Embed ${id}` })),
-          ),
-        );
-      }
-      if (url.includes("/playlist/v2/playlist/")) {
-        if (opts.v2 === "fail" || !opts.v2) {
-          return { ok: false, status: 500, json: async () => ({}) } as unknown as Response;
-        }
-        return jsonResponse({
-          length: opts.v2.length,
-          contents: { items: opts.v2.uris.map((uri) => ({ uri })) },
-        });
-      }
-      const m = url.match(/metadata\/4\/track\/([0-9a-f]+)/);
-      if (m) {
-        const meta = metaByGid.get(m[1]!);
-        return meta
-          ? jsonResponse(meta)
-          : ({ ok: false, status: 404, json: async () => ({}) } as unknown as Response);
-      }
-      throw new Error(`unexpected url ${url}`);
-    });
-  }
 
   it("reads past the 100-track embed cap via playlist/v2 + metadata/4", async () => {
     backend({

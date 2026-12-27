@@ -1,4 +1,5 @@
 import { expect, it, vi } from "vitest";
+import * as diagnostics from "../src/diagnostics/log";
 import { renderReady, press, act } from "./ink-input";
 import { makeStore } from "../scripts/fake-data";
 import { StoreContext } from "../src/ui/store";
@@ -26,11 +27,20 @@ it("opens portable import/export even with an empty library, without playback", 
   await press(view, "\x1b"); await vi.waitFor(() => expect(view.lastFrame()).toContain("No playlists yet"));
   expect(store.playback.enqueueMany).not.toHaveBeenCalled(); expect(store.playback.selectTrack).not.toHaveBeenCalled();
 });
-it("renders empty diagnostics and refreshes safely", async () => {
+it("refreshes empty diagnostics and scrolls a full page", async ({ onTestFinished }) => {
+  onTestFinished(() => { vi.restoreAllMocks(); });
   const store = makeStore({ region: "content", listRows: 25 });
   const view = await renderReady(<StoreContext.Provider value={store}><Diagnostics focused /></StoreContext.Provider>);
   await vi.waitFor(() => expect(view.lastFrame()).toContain("No entries yet"));
-  await press(view, "R"); await press(view, "\x1b[6~");
+  vi.spyOn(diagnostics, "diagnosticReport").mockResolvedValueOnce(
+    Array.from({ length: 45 }, (_, i) => `Diagnostic entry ${i + 1}`).join("\n"),
+  );
+  await press(view, "R");
+  await vi.waitFor(() => expect(view.lastFrame()).toContain("Diagnostic entry 20"));
+  expect(view.lastFrame()).toContain("1–20 / 45");
+  await press(view, "\x1b[6~");
+  expect(view.lastFrame()).toContain("21–40 / 45");
+  expect(view.lastFrame()).toContain("Diagnostic entry 40");
   expect(view.lastFrame()).toContain("Export sanitised report");
 });
 it("lifts saturated artwork accents and falls back for monochrome art", () => {

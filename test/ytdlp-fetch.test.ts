@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -57,42 +57,18 @@ describe("resolveYtDlp", () => {
     expect(out).toBe("/usr/bin/yt-dlp");
     expect(fallbacks).toEqual(["/usr/bin/yt-dlp"]);
   });
-  it("uses the bundled binary untouched when present", async () => {
-    let detected = false;
-    let downloaded = false;
+  it.each([
+    { name: "uses the bundled binary untouched when present", exists: true, downloads: 0 },
+    { name: "downloads our own binary on first run", exists: false, downloads: 1 },
+  ])("$name", async ({ exists, downloads }) => {
+    const detect = vi.fn(async () => "/usr/bin/yt-dlp");
+    const download = vi.fn(async () => {});
     const out = await resolveYtDlp(undefined, {
-      dest: "/bundled/yt-dlp",
-      exists: async () => true,
-      detect: async () => {
-        detected = true;
-        return "/usr/bin/yt-dlp";
-      },
-      download: async () => {
-        downloaded = true;
-      },
+      dest: "/bundled/yt-dlp", exists: async () => exists, detect, download,
     });
     expect(out).toBe("/bundled/yt-dlp");
-    expect(detected).toBe(false);
-    expect(downloaded).toBe(false);
-  });
-
-  it("downloads our own binary on first run and never detects when it works", async () => {
-    let detected = false;
-    let downloaded = false;
-    const out = await resolveYtDlp(undefined, {
-      dest: "/bundled/yt-dlp",
-      exists: async () => false,
-      detect: async () => {
-        detected = true;
-        return "/usr/bin/yt-dlp";
-      },
-      download: async () => {
-        downloaded = true;
-      },
-    });
-    expect(out).toBe("/bundled/yt-dlp");
-    expect(downloaded).toBe(true);
-    expect(detected).toBe(false);
+    expect(detect).not.toHaveBeenCalled();
+    expect(download).toHaveBeenCalledTimes(downloads);
   });
 
   it("falls back to a system binary only when the download is blocked", async () => {

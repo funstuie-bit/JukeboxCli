@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { parseSearchSuggestions, QUICK_MUSIC_MOODS, radioTracksFromPanel } from "../src/sources/music";
 import { resolveSavedEntry, SavedPlaylistsStore, WatchLaterStore } from "../src/player/saved-lists";
-import { Playback } from "../src/player/playback";
+import { playbackFixture } from "./playback-fixture";
 import { trackFromUrl } from "../src/player/url";
 
 describe("Stage 4: moods, song radio, autoplay, search suggestions, Watch Later & Save Queue", () => {
@@ -57,22 +57,38 @@ describe("Stage 4: moods, song radio, autoplay, search suggestions, Watch Later 
     const plsReload = await SavedPlaylistsStore.load(plFile);
     expect(plsReload.all()).toHaveLength(1);
     const resolved = plsReload.all()[0]!.entries.map(e => resolveSavedEntry(e, () => undefined));
-    expect(resolved.every(Boolean)).toBe(true);
+    expect(resolved.map(track => track?.id)).toEqual([t1.id, t2.id]);
   });
 
-  it("autoplays similar tracks at queue end only when opted in and repeat is off", async () => {
-    const p = new Playback(null);
+  it.each([
+    { enabled: true, repeat: false, expected: "similar" },
+    { enabled: false, repeat: false, expected: "stop" },
+    { enabled: true, repeat: true, expected: "repeat" },
+  ])("handles queue end with autoplay=$enabled and repeat=$repeat", async ({ enabled, repeat, expected }) => {
+    const { p, mpv } = playbackFixture();
     const seed = trackFromUrl("https://youtu.be/aaaaaaaaaaa");
     const sim = trackFromUrl("https://youtu.be/bbbbbbbbbbb");
     const radio = vi.fn(async () => [sim]);
-    p.setAutoplayEnabled(true, radio);
-    (p as any).state = { ...p.getState(), track: seed, list: [seed], index: 0, repeat: "off" };
-    (p as any).order = [0];
-
+    p.setAutoplayEnabled(enabled, radio);
+    await p.play(seed);
+    if (repeat) p.cycleRepeat();
+    mpv.loadMedia.mockClear();
     await (p as any).onEnded();
-    expect(radio).toHaveBeenCalledWith("aaaaaaaaaaa", expect.any(AbortSignal));
-    expect(p.getState().list.map(t => t.id)).toContain(sim.id);
-    expect(p.getState().track?.id).toBe(sim.id);
+
+    if (expected === "similar") {
+      expect(radio).toHaveBeenCalledExactlyOnceWith("aaaaaaaaaaa", expect.any(AbortSignal));
+      expect(p.getState().list.map(t => t.id)).toEqual([seed.id, sim.id]);
+    } else {
+      expect(radio).not.toHaveBeenCalled();
+    }
+    if (expected === "stop") {
+      expect(mpv.loadMedia).not.toHaveBeenCalled();
+      expect(p.getState().track).toBeNull();
+    } else {
+      const next = expected === "similar" ? sim : seed;
+      expect(mpv.loadMedia).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ url: next.streamUrl }), false);
+      expect(p.getState()).toMatchObject({ track: { id: next.id }, paused: false, loading: false, error: undefined });
+    }
     p.quit();
   });
 });

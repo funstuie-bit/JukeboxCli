@@ -90,10 +90,21 @@ describe("Stage 5: Podcasts & Navidrome/Jellyfin remote libraries", () => {
     expect(resolved.url).toContain("/rest/stream.view?");
     expect(resolved.url).toContain(`t=${srv.token}`);
 
-    // Also test Jellyfin token resolution & persistence
-    const jfServer = { id: "srv_jf", name: "Homelab Jellyfin", kind: "jellyfin" as const, url: "https://jf.example.com", username: "stu", token: "jf-access-token", userId: "u1" };
+    const url = "https://jf.example.com";
+    const authenticate = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ ServerName: "Homelab Jellyfin" }))
+      .mockResolvedValueOnce(Response.json({ AccessToken: "jf-access-token", User: { Id: "u1" } }));
+    const jfServer = await detectAndAuthServer(
+      { url, username: "listener", passwordOrApiKey: "fixture-password" }, undefined, authenticate,
+    );
+    expect(authenticate.mock.calls.map(([endpoint]) => endpoint)).toEqual([
+      `${url}/System/Info/Public`, `${url}/Users/AuthenticateByName`,
+    ]);
+    expect(authenticate.mock.calls[1]![1]?.method).toBe("POST");
+    expect(jfServer).toMatchObject({ kind: "jellyfin", name: "Homelab Jellyfin", userId: "u1" });
     const jfTrack = remoteItemToTrack(jfServer, { id: "item42", title: "Track 42", artist: "Band", durationSec: 180 });
     expect(jfTrack.streamUrl).not.toContain("jf-access-token");
+    expect(JSON.stringify(streamMetadata(jfTrack))).not.toMatch(/jf-access-token|fixture-password/);
     const jfMedia = resolveServerMedia(jfServer, "item42");
     expect(jfMedia.headers?.["X-Emby-Token"]).toBe("jf-access-token");
 
@@ -158,9 +169,7 @@ describe("Stage 5: Podcasts & Navidrome/Jellyfin remote libraries", () => {
     expect(artistAlbums[0]).toMatchObject({ id: "alb1", kind: "album", title: "Music Has the Right to Children", artist: "Boards of Canada", subtitle: "1998 · 18 tracks" });
 
     // Jellyfin sort-by-artist and artist-album fallback
-    const jfUrls: string[] = [];
     const jfFetch = vi.fn(async (url: string) => {
-      jfUrls.push(url);
       if (url.includes("SortBy=AlbumArtist")) {
         return new Response(JSON.stringify({ Items: [{ Id: "j1", Name: "Mezzanine", AlbumArtist: "Massive Attack", ProductionYear: 1998 }] }), { status: 200 });
       }
@@ -171,7 +180,12 @@ describe("Stage 5: Podcasts & Navidrome/Jellyfin remote libraries", () => {
     const jfClient = new MediaServerClient({ id: "srv_jf", name: "Jellyfin", kind: "jellyfin", url: "https://jf.example", username: "stu", token: "t", userId: "u1" }, jfFetch as unknown as typeof fetch);
     const jfByArtist = await jfClient.listAlbums("byArtist");
     expect(jfByArtist[0]).toMatchObject({ title: "Mezzanine", artist: "Massive Attack", year: 1998 });
+    jfFetch.mockClear();
     const jfArtistAlbums = await jfClient.listArtistAlbums("jfArt1");
+    expect(jfFetch.mock.calls.map(([url]) => {
+      const params = new URL(url).searchParams;
+      return [params.get("AlbumArtistIds"), params.get("ArtistIds")];
+    })).toEqual([["jfArt1", null], [null, "jfArt1"]]);
     expect(jfArtistAlbums).toHaveLength(1);
     expect(jfArtistAlbums[0]?.title).toBe("Blue Lines");
   });

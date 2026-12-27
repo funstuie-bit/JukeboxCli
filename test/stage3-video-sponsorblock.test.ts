@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { youtubeFormatSelector } from "../src/player/resolve";
 import { validMediaTracks } from "../src/player/audio-tools";
 import { createSponsorBlockClient, parseSkipSegments, validSponsorBlock, youtubeVideoId } from "../src/player/sponsorblock";
-import { Playback } from "../src/player/playback";
+import { playbackFixture } from "./playback-fixture";
 import { trackFromUrl } from "../src/player/url";
 
 describe("Stage 3: original audio selector, tracks/PiP and opt-in SponsorBlock", () => {
@@ -53,34 +53,31 @@ describe("Stage 3: original audio selector, tracks/PiP and opt-in SponsorBlock",
   });
 
   it("auto-skips matching SponsorBlock segments only when opted in and supports undo", async () => {
-    const p = new Playback("/usr/bin/mpv");
-    const seeks: number[] = [];
-    (p as any).mpv = {
-      processId: 123,
-      seekAbsolute: vi.fn(async (s: number) => { seeks.push(s); }),
-      setAudioTrack: vi.fn(async () => {}),
-      setSubtitleTrack: vi.fn(async () => {}),
-      setSubVisibility: vi.fn(async () => {}),
-      setOnTop: vi.fn(async () => {}),
-      quit: vi.fn(),
-    };
+    const { p, mpv } = playbackFixture();
     const track = trackFromUrl("https://youtu.be/dQw4w9WgXcQ");
-    (p as any).state = { ...p.getState(), track, duration: 200, paused: false, loading: false, seekable: true };
     const fetcher = vi.fn(async () => [{ uuid: "seg-1", category: "sponsor" as const, start: 20, end: 40 }]);
-    p.setSponsorBlock({ enabled: true, categories: ["sponsor"] }, fetcher);
-    await Promise.resolve();
-    await Promise.resolve();
+    p.setSponsorBlock({ enabled: false, categories: ["sponsor"] }, fetcher);
+    await p.play({ ...track, durationSec: 200 });
+    expect(p.getState()).toMatchObject({ paused: false, loading: false, error: undefined });
+    (p as any).update({ seekable: true });
     await (p as any).checkSponsorSkip(22);
-    expect(seeks).toEqual([40]);
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(mpv.seekAbsolute).not.toHaveBeenCalled();
+
+    p.setSponsorBlock({ enabled: true, categories: ["sponsor"] }, fetcher);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await fetcher.mock.results[0]!.value;
+    await (p as any).checkSponsorSkip(22);
+    expect(mpv.seekAbsolute.mock.calls).toEqual([[40]]);
     expect(p.getState().lastSkippedSegment?.uuid).toBe("seg-1");
     expect(p.getState().notice).toContain("Skipped sponsor");
 
     await p.undoSponsorSkip();
-    expect(seeks).toEqual([40, 20]);
+    expect(mpv.seekAbsolute.mock.calls).toEqual([[40], [20]]);
     expect(p.getState().lastSkippedSegment).toBeUndefined();
     // Should not re-skip the same segment after undo
     await (p as any).checkSponsorSkip(23);
-    expect(seeks).toEqual([40, 20]);
+    expect(mpv.seekAbsolute.mock.calls).toEqual([[40], [20]]);
     p.quit();
   });
 });
