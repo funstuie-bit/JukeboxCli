@@ -33,16 +33,8 @@ function toSourceTrack(
 }
 
 /** Entity types we can read tokenlessly from the embed (have a trackList). */
-const READABLE: ReadonlyArray<SpotifyEntityType> = ["playlist", "album", "track"];
-
-type SpotifyLinkType = ReturnType<typeof parseSpotifyInput>["type"];
-
-function isReadable(type: SpotifyLinkType): type is SpotifyEntityType {
-  return (READABLE as ReadonlyArray<string>).includes(type);
-}
-
-function playlistIdFromUri(uri: string): string {
-  return uri.split(":").pop() ?? uri;
+function isReadable(type: string | undefined): type is SpotifyEntityType {
+  return type === "playlist" || type === "album" || type === "track";
 }
 
 /**
@@ -53,13 +45,11 @@ function playlistIdFromUri(uri: string): string {
 export function makeSpotify(input?: string): SourceAdapter {
   const d = input ? detectInput(input) : null;
   let user: string | undefined;
-  let owner: string | undefined;
   let singleInput: string | undefined;
 
   if (d?.ok && d.source === "spotify") {
     if (d.kind === "profile") {
       user = d.value;
-      owner = d.value.toLowerCase();
     } else {
       singleInput = d.value;
     }
@@ -67,19 +57,18 @@ export function makeSpotify(input?: string): SourceAdapter {
     const ref = parseSpotifyInput(input);
     if (ref.type === "user") {
       user = ref.id;
-      owner = ref.id.toLowerCase();
     } else if (isReadable(ref.type)) {
       singleInput = input;
     } else {
       user = normalizeSpotifyHandle(input);
-      owner = user.toLowerCase();
     }
   }
 
+  // Profiles filter discovery only. Spotify saves are keyed by track ID and
+  // filed by playlist title, so the picker's owner must also stay unset.
   return {
     id: "spotify",
     label: "Spotify",
-    owner,
 
     async listPlaylists(): Promise<SourcePlaylist[]> {
       if (user) {
@@ -90,7 +79,7 @@ export function makeSpotify(input?: string): SourceAdapter {
           );
         }
         return profile.playlists.map((p) => ({
-          id: playlistIdFromUri(p.uri),
+          id: p.uri.split(":").pop()!,
           title: p.name,
           url: p.uri,
           kind: "playlist" as const,
@@ -101,10 +90,10 @@ export function makeSpotify(input?: string): SourceAdapter {
         throw new Error("enter your Spotify username or paste a playlist link.");
       }
       const ref = parseSpotifyInput(singleInput);
-      if (!isReadable(ref.type)) {
+      if (ref.type === "unknown" || ref.type === "user") {
         throw new Error("that doesn't look like a Spotify playlist link.");
       }
-      const id = (ref as { id: string }).id;
+      const id = ref.id;
       const entity = await readPublicEntity(ref.type, id);
       const kind = ref.type === "album" ? "album" : "playlist";
       // Playlists can exceed the embed's 100-track cap, so the picker's count
@@ -127,11 +116,9 @@ export function makeSpotify(input?: string): SourceAdapter {
 
     async listTracks(playlist: SourcePlaylist): Promise<SourceTrack[]> {
       const parts = playlist.url.split(":");
-      const type = (parts.length === 3 ? parts[1] : "playlist") as string;
+      const type = parts.length === 3 ? parts[1] : undefined;
       const id = parts[parts.length - 1] ?? "";
-      const entityType: SpotifyEntityType = isReadable(type as SpotifyLinkType)
-        ? (type as SpotifyEntityType)
-        : "playlist";
+      const entityType = isReadable(type) ? type : "playlist";
       // Playlists can exceed the embed's 100-track cap, so read them in full
       // (spclient, with a graceful fallback to the embed). Albums and single
       // tracks stay on the embed reader (rarely over 100).

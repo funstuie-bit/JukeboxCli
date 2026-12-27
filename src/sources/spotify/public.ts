@@ -37,7 +37,7 @@ export type SpotifyLink =
 
 /** Parse a Spotify URL, URI, or bare id into a typed reference. */
 export function parseSpotifyInput(input: string): SpotifyLink {
-  const s = input.trim();
+  const s = input.trim().split(/[?#]/, 1)[0]!;
   const m = s.match(/(playlist|album|track|user)[/:]([A-Za-z0-9._-]+)/i);
   if (m?.[1] && m[2]) {
     const type = m[1].toLowerCase() as SpotifyLink["type"];
@@ -91,25 +91,17 @@ export function clearSpotifyCache(): void {
   cache.clear();
 }
 
-function cacheKey(type: SpotifyEntityType, id: string): string {
-  return `${type}:${id}`;
-}
-
 /**
  * Read any public Spotify entity that exposes a trackList (playlist, album, or
  * track) from its open.spotify.com/embed page, with retry + caching. Albums and
  * single tracks reuse the exact same __NEXT_DATA__ / trackList / findEntity
  * extraction as playlists.
- *
- * @param type - "playlist" | "album" | "track".
- * @param id - The Spotify id.
- * @returns The entity's name and tracks.
  */
 export async function readPublicEntity(
   type: SpotifyEntityType,
   id: string,
 ): Promise<SpotifyPublicPlaylist> {
-  const key = cacheKey(type, id);
+  const key = `${type}:${id}`;
   const hit = cache.get(key);
   if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
     return hit.value;
@@ -161,25 +153,4 @@ export async function readPublicEntity(
   }
   cache.set(key, { at: now, value });
   return value;
-}
-
-/** Read a public playlist's name + tracks with no authentication. */
-export async function readPublicPlaylist(
-  id: string,
-): Promise<SpotifyPublicPlaylist> {
-  return readPublicEntity("playlist", id);
-}
-
-/** Read a public album's name + tracks with no authentication. */
-export async function readPublicAlbum(
-  id: string,
-): Promise<SpotifyPublicPlaylist> {
-  return readPublicEntity("album", id);
-}
-
-/** Read a single public track (returned as a one-item collection). */
-export async function readPublicTrack(
-  id: string,
-): Promise<SpotifyPublicPlaylist> {
-  return readPublicEntity("track", id);
 }

@@ -72,14 +72,6 @@ export function persistDecision(
     return { persist: false, reason: "unrecognized_url" };
   }
 
-  if (d?.ok === true && kind === "profile") {
-    return {
-      persist: true,
-      value:
-        source === "spotify" ? normalizeSpotifyHandle(d.value) : d.value,
-    };
-  }
-
   if (!/[a-z0-9]/i.test(v)) {
     return { persist: false, reason: "bare_text" };
   }
@@ -93,24 +85,6 @@ export function persistDecision(
   }
 
   return { persist: true, value: normalizeHandle(v) };
-}
-
-/** User-facing copy when a handle field refuses to save an input. */
-export function persistRejectMessage(reason: PersistRejectReason): string {
-  switch (reason) {
-    case "resource":
-      return "That's a playlist or song link · enter a handle instead";
-    case "wrong_source":
-      return "That link is for another source";
-    case "invalid":
-      return "That link isn't usable as a handle";
-    case "unrecognized_url":
-      return "Paste a profile link, or type a handle";
-    case "bare_text":
-      return "Enter a handle with letters or numbers";
-    default:
-      return "Couldn't save that";
-  }
 }
 
 /**

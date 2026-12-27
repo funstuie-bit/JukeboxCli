@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { paths } from "../config/paths";
 import { cleanText } from "../util/format";
 import { isHttpUrl, type StreamTrack } from "../player/media";
+import { SourceStoreFile } from "./store-file";
 
 const MAX_FEED_BYTES = 4 * 1024 * 1024;
 const MAX_SUBSCRIPTIONS = 200;
@@ -23,9 +24,7 @@ export interface PodcastEpisode {
   guid: string;
   title: string;
   audioUrl: string;
-  published?: string;
   durationSec?: number;
-  summary?: string;
   artworkUrl?: string;
 }
 
@@ -54,15 +53,10 @@ function decodeXml(value: string): string {
 export function parseItunesDuration(raw?: string): number | undefined {
   if (!raw) return undefined;
   const clean = raw.trim();
-  if (/^\d+$/.test(clean)) {
-    const n = Number(clean);
-    return Number.isFinite(n) && n > 0 && n <= 86400 * 7 ? n : undefined;
-  }
-  const parts = clean.split(":").map(Number);
-  if (parts.some(n => !Number.isFinite(n) || n < 0)) return undefined;
-  if (parts.length === 2) return parts[0]! * 60 + parts[1]!;
-  if (parts.length === 3) return parts[0]! * 3600 + parts[1]! * 60 + parts[2]!;
-  return undefined;
+  // Seconds, M:SS or H:MM:SS. Only the leading field may exceed 59.
+  if (!/^\d+(?::[0-5]?\d){0,2}$/.test(clean)) return undefined;
+  const seconds = clean.split(":").reduce((total, part) => total * 60 + Number(part), 0);
+  return seconds > 0 && seconds <= 7 * 86400 ? seconds : undefined;
 }
 
 function tagText(block: string, tag: string): string {
@@ -104,18 +98,14 @@ export function parsePodcastFeed(xml: string, feedUrl: string): ParsedPodcastFee
     const guid = (tagText(block, "guid") || tagText(block, "id") || audioUrl).slice(0, 400);
     if (seen.has(guid)) continue;
     seen.add(guid);
-    const pub = cleanText(tagText(block, "pubDate") || tagText(block, "published") || tagText(block, "updated")).slice(0, 60) || undefined;
     const durationSec = parseItunesDuration(tagText(block, "itunes:duration"));
-    const summary = cleanText(tagText(block, "itunes:summary") || tagText(block, "description") || tagText(block, "summary")).slice(0, 300) || undefined;
     const epImgTag = block.match(/<itunes:image\b[^>]*>/i)?.[0];
     const epArt = epImgTag ? attrValue(epImgTag, "href") : undefined;
     episodes.push({
       guid,
       title: epTitle,
       audioUrl,
-      ...(pub ? { published: pub } : {}),
       ...(durationSec ? { durationSec } : {}),
-      ...(summary ? { summary } : {}),
       ...(isHttpUrl(epArt) ? { artworkUrl: epArt } : {}),
     });
   }
@@ -220,11 +210,13 @@ export async function fetchPodcastFeed(
 
 export class PodcastStore {
   private shows: PodcastShow[] = [];
-  private chain: Promise<void> = Promise.resolve();
-  private version = 0;
+  private readonly storage: SourceStoreFile;
   private listeners = new Set<() => void>();
 
-  private constructor(shows: PodcastShow[], private file?: string) { this.shows = shows; }
+  private constructor(shows: PodcastShow[], file?: string) {
+    this.shows = shows;
+    this.storage = new SourceStoreFile(file);
+  }
 
   static empty(): PodcastStore { return new PodcastStore([]); }
 
@@ -248,9 +240,11 @@ export class PodcastStore {
     return new PodcastStore([], file);
   }
 
-  getVersion(): number { return this.version; }
   onChange(fn: () => void): () => void { this.listeners.add(fn); return () => { this.listeners.delete(fn); }; }
-  private notify(): void { this.version++; for (const fn of this.listeners) fn(); }
+  private save(): void {
+    this.storage.save({ version: 1, shows: this.shows });
+    for (const fn of this.listeners) fn();
+  }
 
   all(): PodcastShow[] { return [...this.shows]; }
   isSubscribed(feedUrl: string): boolean { return this.shows.some(s => s.feedUrl === feedUrl); }
@@ -265,29 +259,15 @@ export class PodcastStore {
       subscribedAt: new Date().toISOString(),
     };
     this.shows = [clean, ...this.shows.filter(s => s.feedUrl !== clean.feedUrl)].slice(0, MAX_SUBSCRIPTIONS);
-    this.notify();
-    void this.persist();
+    this.save();
   }
 
   unsubscribe(feedUrl: string): void {
     const next = this.shows.filter(s => s.feedUrl !== feedUrl);
     if (next.length === this.shows.length) return;
     this.shows = next;
-    this.notify();
-    void this.persist();
+    this.save();
   }
 
-  private persist(): Promise<void> {
-    if (!this.file) return Promise.resolve();
-    const file = this.file;
-    this.chain = this.chain.then(async () => {
-      await fs.mkdir(path.dirname(file), { recursive: true });
-      const tmp = `${file}.${process.pid}.tmp`;
-      await fs.writeFile(tmp, JSON.stringify({ version: 1, shows: this.shows }, null, 2), { encoding: "utf8", mode: 0o600 });
-      await fs.rename(tmp, file);
-    }).catch(() => {});
-    return this.chain;
-  }
-
-  async flush(): Promise<void> { await this.chain; }
+  flush(): Promise<void> { return this.storage.flush(); }
 }

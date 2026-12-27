@@ -9,8 +9,6 @@ export interface SourcePlaylist {
   kind?: "liked" | "playlist" | "album";
   /** Track count, if known up front. */
   count?: number;
-  /** Category this belongs to in the picker, e.g. "Liked Songs" / "Liked Sets". */
-  group?: string;
 }
 
 export interface SourceTrack {
@@ -27,7 +25,7 @@ export interface SourceTrack {
   /**
    * Normalized lowercase handle whose collection this track came from, so
    * likes/sets from different handles never merge (folders, dedupe, library
-   * grouping). Unset for Spotify, where playlists are pasted by link.
+   * grouping). Unset for Spotify, where profiles and links share one layout.
    */
   owner?: string;
 }

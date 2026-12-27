@@ -70,6 +70,13 @@ export function Podcasts() {
     }
   };
 
+  const confirmSubscription = (message: string) => {
+    void podcasts?.flush().then(
+      () => setNotice(message),
+      () => setNotice("Could not save subscriptions. Changes apply to this session only."),
+    );
+  };
+
   useInput((input, key) => {
     if (mode === "search" || mode === "rss") { if (key.escape) setMode("shows"); return; }
     if (mode === "loading") { if (key.escape) { ctrl.current?.abort(); setMode("shows"); setNotice("Cancelled"); } return; }
@@ -93,10 +100,10 @@ export function Podcasts() {
       if (!show) return;
       if (key.return) void openShow(show);
       else if (input === "f" && podcasts) {
-        if (podcasts.isSubscribed(show.feedUrl)) { podcasts.unsubscribe(show.feedUrl); setNotice(`Unsubscribed from ${show.title}`); }
-        else { podcasts.subscribe(show); setSearchResults(r => r.filter(x => x.feedUrl !== show.feedUrl)); setNotice(`Subscribed to ${show.title} (no auto-downloads)`); }
+        if (podcasts.isSubscribed(show.feedUrl)) { podcasts.unsubscribe(show.feedUrl); confirmSubscription(`Unsubscribed from ${show.title}`); }
+        else { podcasts.subscribe(show); setSearchResults(r => r.filter(x => x.feedUrl !== show.feedUrl)); confirmSubscription(`Subscribed to ${show.title} (no auto-downloads)`); }
       } else if ((input === "x" || input === "d") && podcasts?.isSubscribed(show.feedUrl)) {
-        podcasts.unsubscribe(show.feedUrl); setNotice(`Removed ${show.title}`);
+        podcasts.unsubscribe(show.feedUrl); confirmSubscription(`Removed ${show.title}`);
       }
     } else if (mode === "episodes" && activeShow) {
       const ep = episodes[selected];
@@ -113,8 +120,8 @@ export function Podcasts() {
       } else if (input === "d") {
         setPendingAdd(ep.audioUrl); setSection("download");
       } else if (input === "f" && podcasts) {
-        if (podcasts.isSubscribed(activeShow.feedUrl)) { podcasts.unsubscribe(activeShow.feedUrl); setNotice("Unsubscribed"); }
-        else { podcasts.subscribe(activeShow); setNotice(`Subscribed to ${activeShow.title}`); }
+        if (podcasts.isSubscribed(activeShow.feedUrl)) { podcasts.unsubscribe(activeShow.feedUrl); confirmSubscription("Unsubscribed"); }
+        else { podcasts.subscribe(activeShow); confirmSubscription(`Subscribed to ${activeShow.title}`); }
       }
     }
   }, { isActive: focused });

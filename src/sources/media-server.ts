@@ -4,6 +4,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { paths } from "../config/paths";
 import { cleanText } from "../util/format";
 import { isHttpUrl, type ResolvedMedia, type StreamTrack } from "../player/media";
+import { SourceStoreFile } from "./store-file";
 
 const MAX_SERVERS = 20;
 export const mediaServersFile = path.join(paths.config, "media-servers.json");
@@ -14,7 +15,7 @@ export interface MediaServerConfig {
   id: string;
   name: string;
   kind: MediaServerKind;
-  /** Base HTTP(S) URL without trailing slash, no embedded userinfo. */
+  /** Base HTTP(S) URL without trailing slash, no userinfo, query or fragment. */
   url: string;
   username: string;
   /** Subsonic salted MD5 token OR Jellyfin access token / API key. Stored 0600, never plaintext password. */
@@ -25,7 +26,7 @@ export interface MediaServerConfig {
   userId?: string;
 }
 
-export type ServerAlbumSort = "newest" | "byArtist" | "byName";
+export type ServerAlbumSort = "newest" | "byArtist";
 
 export interface RemoteCollection {
   id: string;
@@ -36,21 +37,21 @@ export interface RemoteCollection {
   subtitle?: string;
 }
 
+function isServerUrl(value: unknown): value is string {
+  return isHttpUrl(value) && !/[?#]/.test(value);
+}
+
 export function normaliseServerUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, "");
-  if (!isHttpUrl(trimmed)) throw Error("Use a valid http:// or https:// server URL (without username/password in URL).");
+  if (!isServerUrl(trimmed)) throw Error("Use an HTTP(S) server URL without credentials, query or fragment.");
   return trimmed;
 }
 
 export function subsonicAuthParams(server: MediaServerConfig): URLSearchParams {
   const p = new URLSearchParams();
   p.set("u", server.username);
-  if (server.salt) {
-    p.set("t", server.token);
-    p.set("s", server.salt);
-  } else {
-    p.set("t", server.token);
-  }
+  p.set("t", server.token);
+  if (server.salt) p.set("s", server.salt);
   p.set("v", "1.16.1");
   p.set("c", "JukeboxCli");
   p.set("f", "json");
@@ -84,7 +85,7 @@ export function remoteItemToTrack(
     artist: item.artist ? cleanText(item.artist).slice(0, 160) : server.name,
     album: item.album ? cleanText(item.album).slice(0, 160) : undefined,
     durationSec: typeof item.durationSec === "number" && Number.isFinite(item.durationSec) && item.durationSec > 0 ? Math.round(item.durationSec) : undefined,
-    streamUrl: `${server.url}/jukebox-remote/${safeServer}/${safeId}`,
+    streamUrl: `${normaliseServerUrl(server.url)}/jukebox-remote/${safeServer}/${safeId}`,
     streamType: "extractor",
     isLive: false,
     addedAt: new Date().toISOString(),
@@ -131,66 +132,69 @@ export async function detectAndAuthServer(
   const id = `srv_${createHash("sha256").update(`${baseUrl}|${input.username}`).digest("hex").slice(0, 12)}`;
   const timeout = () => AbortSignal.any([AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]);
 
-  // 1. Try Jellyfin if explicit or /System/Info/Public responds with ProductName/ServerName
+  // Only an inconclusive public probe can fall back to Subsonic.
   if (input.kind !== "subsonic") {
+    let serverName: string | undefined;
     try {
       const pub = await fetcher(`${baseUrl}/System/Info/Public`, { signal: timeout(), credentials: "omit", headers: { Accept: "application/json" } });
       if (pub.ok) {
         const info = await pub.json() as Record<string, unknown>;
-        if (typeof info.ServerName === "string" || typeof info.ProductName === "string") {
-          const auth = await fetcher(`${baseUrl}/Users/AuthenticateByName`, {
-            method: "POST",
-            signal: timeout(),
-            credentials: "omit",
-            headers: {
-              "Content-Type": "application/json",
-              Accept: "application/json",
-              "X-Emby-Authorization": `MediaBrowser Client="JukeboxCli", Device="Terminal", DeviceId="jukeboxcli-${id}", Version="2.0"`,
-            },
-            body: JSON.stringify({ Username: input.username, Pw: input.passwordOrApiKey }),
-          });
-          if (auth.ok) {
-            const body = await auth.json() as { AccessToken?: string; User?: { Id?: string } };
-            if (typeof body.AccessToken === "string" && body.AccessToken) {
-              return {
-                id,
-                name: cleanText(input.name || String(info.ServerName ?? "Jellyfin")).slice(0, 80),
-                kind: "jellyfin",
-                url: baseUrl,
-                username: input.username.trim(),
-                token: body.AccessToken,
-                ...(body.User?.Id ? { userId: body.User.Id } : {}),
-              };
-            }
-          }
-          // Fall back to treating secret as a Jellyfin API key
-          const verify = await fetcher(`${baseUrl}/Users`, {
-            signal: timeout(),
-            credentials: "omit",
-            headers: { Accept: "application/json", "X-Emby-Token": input.passwordOrApiKey },
-          });
-          if (verify.ok) {
-            const users = await verify.json() as { Id?: string; Name?: string }[];
-            const match = Array.isArray(users) ? users.find(u => u.Name?.toLowerCase() === input.username.trim().toLowerCase()) ?? users[0] : undefined;
-            return {
-              id,
-              name: cleanText(input.name || String(info.ServerName ?? "Jellyfin")).slice(0, 80),
-              kind: "jellyfin",
-              url: baseUrl,
-              username: input.username.trim(),
-              token: input.passwordOrApiKey,
-              ...(match?.Id ? { userId: match.Id } : {}),
-            };
-          }
-          if (input.kind === "jellyfin") throw Error("Jellyfin authentication failed. Check username and password or API key.");
+        if (typeof info?.ServerName === "string") serverName = info.ServerName;
+        else if (typeof info?.ProductName === "string") serverName = "Jellyfin";
+      }
+    } catch {
+      signal?.throwIfAborted();
+    }
+    if (serverName !== undefined) {
+      const username = input.username.trim();
+      const config = {
+        id,
+        name: cleanText(input.name || serverName || "Jellyfin").slice(0, 80),
+        kind: "jellyfin" as const,
+        url: baseUrl,
+        username,
+      };
+      const auth = await fetcher(`${baseUrl}/Users/AuthenticateByName`, {
+        method: "POST",
+        signal: timeout(),
+        credentials: "omit",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "X-Emby-Authorization": `MediaBrowser Client="JukeboxCli", Device="Terminal", DeviceId="jukeboxcli-${id}", Version="2.0"`,
+        },
+        body: JSON.stringify({ Username: username, Pw: input.passwordOrApiKey }),
+      });
+      if (auth.ok) {
+        const body = await auth.json().catch(() => null) as { AccessToken?: string; User?: { Id?: string } };
+        if (typeof body?.AccessToken === "string" && body.AccessToken) {
+          return {
+            ...config,
+            token: body.AccessToken,
+            ...(body.User?.Id ? { userId: body.User.Id } : {}),
+          };
         }
       }
-    } catch (e) {
-      if (input.kind === "jellyfin") throw e;
+      // An API key can access multiple accounts. Require the requested user.
+      const verify = await fetcher(`${baseUrl}/Users`, {
+        signal: timeout(),
+        credentials: "omit",
+        headers: { Accept: "application/json", "X-Emby-Token": input.passwordOrApiKey },
+      });
+      if (!verify.ok) throw Error("Jellyfin authentication failed. Check username and password or API key.");
+      const users: unknown = await verify.json().catch(() => null);
+      const validUsers = Array.isArray(users) && users.every(u =>
+        typeof u?.Name === "string" && typeof u.Id === "string" && u.Id.trim());
+      const match = validUsers && username && users.find(u => u.Name.toLowerCase() === username.toLowerCase());
+      if (!match) {
+        throw Error("Jellyfin could not verify that username with this API key.");
+      }
+      return { ...config, token: input.passwordOrApiKey, userId: match.Id };
     }
+    if (input.kind === "jellyfin") throw Error("Could not identify a Jellyfin server at this URL.");
   }
 
-  // 2. Try Subsonic / Navidrome / Gonic / Airsonic with salted MD5 token
+  // Try Subsonic / Navidrome / Gonic / Airsonic with salted MD5 token
   const salt = randomBytes(8).toString("hex");
   const token = createHash("md5").update(input.passwordOrApiKey + salt).digest("hex");
   const candidate: MediaServerConfig = {
@@ -208,9 +212,9 @@ export async function detectAndAuthServer(
     headers: { Accept: "application/json" },
   });
   if (!ping.ok) throw Error(`Could not connect to server (HTTP ${ping.status}).`);
-  const data = await ping.json() as { "subsonic-response"?: { status?: string; error?: { message?: string } } };
-  if (data["subsonic-response"]?.status !== "ok") {
-    throw Error(data["subsonic-response"]?.error?.message || "Subsonic/Navidrome authentication failed.");
+  const data = await ping.json().catch(() => null) as { "subsonic-response"?: { status?: string } } | null;
+  if (data?.["subsonic-response"]?.status !== "ok") {
+    throw Error("Subsonic/Navidrome authentication failed.");
   }
   return candidate;
 }
@@ -246,9 +250,42 @@ export class MediaServerClient {
     return `${this.server.url}/rest/${endpoint}.view?${params.toString()}`;
   }
 
+  private get jellyfinItemsUrl(): string {
+    const userPath = this.server.userId ? `/Users/${encodeURIComponent(this.server.userId)}` : "";
+    return `${this.server.url}${userPath}/Items`;
+  }
+
+  private jellyfinAlbums(items: any[], yearFirst: boolean): RemoteCollection[] {
+    return items.map((a) => {
+      const artist = a.AlbumArtist ? cleanText(String(a.AlbumArtist)) : undefined;
+      const year = Number(a.ProductionYear) > 0 ? Number(a.ProductionYear) : undefined;
+      return {
+        id: String(a.Id),
+        kind: "album" as const,
+        title: cleanText(String(a.Name ?? "Album")),
+        ...(artist ? { artist } : {}),
+        ...(year ? { year } : {}),
+        subtitle: yearFirst
+          ? [year, artist].filter(Boolean).join(" · ") || undefined
+          : [artist, year].filter(Boolean).join(" · "),
+      };
+    });
+  }
+
+  private jellyfinTracks(data: { Items?: unknown[] }): StreamTrack[] {
+    const items = Array.isArray(data?.Items) ? data.Items : [];
+    return items.map((s: any) => remoteItemToTrack(this.server, {
+      id: String(s.Id),
+      title: String(s.Name ?? "Untitled"),
+      artist: Array.isArray(s.Artists) ? s.Artists.join(", ") : s.AlbumArtist,
+      album: s.Album,
+      durationSec: typeof s.RunTimeTicks === "number" ? Math.round(s.RunTimeTicks / 10_000_000) : undefined,
+    }));
+  }
+
   async listAlbums(sort: ServerAlbumSort = "newest", signal?: AbortSignal): Promise<RemoteCollection[]> {
     if (this.server.kind === "subsonic") {
-      const type = sort === "byArtist" ? "alphabeticalByArtist" : sort === "byName" ? "alphabeticalByName" : "newest";
+      const type = sort === "byArtist" ? "alphabeticalByArtist" : "newest";
       const size = sort === "newest" ? "100" : "500";
       const data = await this.getJson(this.subsonicUrl("getAlbumList2", { type, size }), signal);
       const list = data?.["subsonic-response"]?.albumList2?.album ?? [];
@@ -265,30 +302,12 @@ export class MediaServerClient {
         };
       });
     }
-    const uid = this.server.userId ? `/Users/${encodeURIComponent(this.server.userId)}` : "";
     const qs = sort === "byArtist"
       ? "IncludeItemTypes=MusicAlbum&Recursive=true&SortBy=AlbumArtist,SortName&SortOrder=Ascending&Limit=500"
-      : sort === "byName"
-        ? "IncludeItemTypes=MusicAlbum&Recursive=true&SortBy=SortName&SortOrder=Ascending&Limit=500"
-        : "IncludeItemTypes=MusicAlbum&Recursive=true&SortBy=DateCreated&SortOrder=Descending&Limit=100";
-    const data = await this.getJson(`${this.server.url}${uid}/Items?${qs}`, signal, jellyfinHeaders(this.server));
+      : "IncludeItemTypes=MusicAlbum&Recursive=true&SortBy=DateCreated&SortOrder=Descending&Limit=100";
+    const data = await this.getJson(`${this.jellyfinItemsUrl}?${qs}`, signal, jellyfinHeaders(this.server));
     const items = Array.isArray(data?.Items) ? data.Items : [];
-    return items.map((a: any) => {
-      const artist = a.AlbumArtist ? cleanText(String(a.AlbumArtist)) : undefined;
-      const year = Number(a.ProductionYear) > 0 ? Number(a.ProductionYear) : undefined;
-      return {
-        id: String(a.Id),
-        kind: "album" as const,
-        title: cleanText(String(a.Name ?? "Album")),
-        ...(artist ? { artist } : {}),
-        ...(year ? { year } : {}),
-        subtitle: [artist, year].filter(Boolean).join(" · "),
-      };
-    });
-  }
-
-  async listRecentAlbums(signal?: AbortSignal): Promise<RemoteCollection[]> {
-    return this.listAlbums("newest", signal);
+    return this.jellyfinAlbums(items, false);
   }
 
   async listArtists(signal?: AbortSignal): Promise<RemoteCollection[]> {
@@ -326,25 +345,13 @@ export class MediaServerClient {
         };
       });
     }
-    const uid = this.server.userId ? `/Users/${encodeURIComponent(this.server.userId)}` : "";
     const fetchBy = async (param: "AlbumArtistIds" | "ArtistIds") => {
-      const data = await this.getJson(`${this.server.url}${uid}/Items?${param}=${encodeURIComponent(artistId)}&IncludeItemTypes=MusicAlbum&Recursive=true&SortBy=ProductionYear,SortName&SortOrder=Ascending&Limit=200`, signal, jellyfinHeaders(this.server));
+      const data = await this.getJson(`${this.jellyfinItemsUrl}?${param}=${encodeURIComponent(artistId)}&IncludeItemTypes=MusicAlbum&Recursive=true&SortBy=ProductionYear,SortName&SortOrder=Ascending&Limit=200`, signal, jellyfinHeaders(this.server));
       return Array.isArray(data?.Items) ? data.Items : [];
     };
     let items = await fetchBy("AlbumArtistIds");
     if (!items.length) items = await fetchBy("ArtistIds");
-    return items.map((a: any) => {
-      const artist = a.AlbumArtist ? cleanText(String(a.AlbumArtist)) : undefined;
-      const year = Number(a.ProductionYear) > 0 ? Number(a.ProductionYear) : undefined;
-      return {
-        id: String(a.Id),
-        kind: "album" as const,
-        title: cleanText(String(a.Name ?? "Album")),
-        ...(artist ? { artist } : {}),
-        ...(year ? { year } : {}),
-        subtitle: [year, artist].filter(Boolean).join(" · ") || undefined,
-      };
-    });
+    return this.jellyfinAlbums(items, true);
   }
 
   async listPlaylists(signal?: AbortSignal): Promise<RemoteCollection[]> {
@@ -356,8 +363,7 @@ export class MediaServerClient {
         subtitle: p.songCount ? `${p.songCount} tracks` : undefined,
       }));
     }
-    const uid = this.server.userId ? `/Users/${encodeURIComponent(this.server.userId)}` : "";
-    const data = await this.getJson(`${this.server.url}${uid}/Items?IncludeItemTypes=Playlist&Recursive=true&Limit=100`, signal, jellyfinHeaders(this.server));
+    const data = await this.getJson(`${this.jellyfinItemsUrl}?IncludeItemTypes=Playlist&Recursive=true&Limit=100`, signal, jellyfinHeaders(this.server));
     const items = Array.isArray(data?.Items) ? data.Items : [];
     return items.map((p: any) => ({ id: String(p.Id), kind: "playlist" as const, title: cleanText(String(p.Name ?? "Playlist")) }));
   }
@@ -383,21 +389,13 @@ export class MediaServerClient {
       }
       return tracks;
     }
-    const uid = this.server.userId ? `/Users/${encodeURIComponent(this.server.userId)}` : "";
     const qs = col.kind === "album"
       ? `ParentId=${encodeURIComponent(col.id)}&IncludeItemTypes=Audio&SortBy=ParentIndexNumber,IndexNumber`
       : col.kind === "playlist"
         ? `ParentId=${encodeURIComponent(col.id)}&IncludeItemTypes=Audio`
         : `ArtistIds=${encodeURIComponent(col.id)}&IncludeItemTypes=Audio&Recursive=true&Limit=100`;
-    const data = await this.getJson(`${this.server.url}${uid}/Items?${qs}`, signal, jellyfinHeaders(this.server));
-    const items = Array.isArray(data?.Items) ? data.Items : [];
-    return items.map((s: any) => remoteItemToTrack(this.server, {
-      id: String(s.Id),
-      title: String(s.Name ?? "Untitled"),
-      artist: Array.isArray(s.Artists) ? s.Artists.join(", ") : s.AlbumArtist,
-      album: s.Album,
-      durationSec: typeof s.RunTimeTicks === "number" ? Math.round(s.RunTimeTicks / 10_000_000) : undefined,
-    }));
+    const data = await this.getJson(`${this.jellyfinItemsUrl}?${qs}`, signal, jellyfinHeaders(this.server));
+    return this.jellyfinTracks(data);
   }
 
   async searchTracks(query: string, signal?: AbortSignal): Promise<StreamTrack[]> {
@@ -408,26 +406,20 @@ export class MediaServerClient {
       const songs = data?.["subsonic-response"]?.searchResult3?.song ?? [];
       return (Array.isArray(songs) ? songs : []).map((s: any) => remoteItemToTrack(this.server, { id: String(s.id), title: String(s.title), artist: s.artist, album: s.album, durationSec: Number(s.duration) || undefined }));
     }
-    const uid = this.server.userId ? `/Users/${encodeURIComponent(this.server.userId)}` : "";
-    const data = await this.getJson(`${this.server.url}${uid}/Items?SearchTerm=${encodeURIComponent(q)}&IncludeItemTypes=Audio&Recursive=true&Limit=40`, signal, jellyfinHeaders(this.server));
-    const items = Array.isArray(data?.Items) ? data.Items : [];
-    return items.map((s: any) => remoteItemToTrack(this.server, {
-      id: String(s.Id),
-      title: String(s.Name ?? "Untitled"),
-      artist: Array.isArray(s.Artists) ? s.Artists.join(", ") : s.AlbumArtist,
-      album: s.Album,
-      durationSec: typeof s.RunTimeTicks === "number" ? Math.round(s.RunTimeTicks / 10_000_000) : undefined,
-    }));
+    const data = await this.getJson(`${this.jellyfinItemsUrl}?SearchTerm=${encodeURIComponent(q)}&IncludeItemTypes=Audio&Recursive=true&Limit=40`, signal, jellyfinHeaders(this.server));
+    return this.jellyfinTracks(data);
   }
 }
 
 export class MediaServerStore {
   private servers: MediaServerConfig[] = [];
-  private chain: Promise<void> = Promise.resolve();
-  private version = 0;
+  private readonly storage: SourceStoreFile;
   private listeners = new Set<() => void>();
 
-  private constructor(servers: MediaServerConfig[], private file?: string) { this.servers = servers; }
+  private constructor(servers: MediaServerConfig[], file?: string) {
+    this.servers = servers;
+    this.storage = new SourceStoreFile(file);
+  }
 
   static empty(): MediaServerStore { return new MediaServerStore([]); }
 
@@ -436,7 +428,7 @@ export class MediaServerStore {
       const parsed = JSON.parse(await fs.readFile(file, "utf8"));
       if (parsed?.version === 1 && Array.isArray(parsed.servers)) {
         const servers: MediaServerConfig[] = parsed.servers.slice(0, MAX_SERVERS).flatMap((raw: any) => {
-          if (!raw || typeof raw.id !== "string" || !isHttpUrl(raw.url) || typeof raw.token !== "string" || !raw.token) return [];
+          if (!raw || typeof raw.id !== "string" || !isServerUrl(raw.url) || typeof raw.token !== "string" || !raw.token) return [];
           const kind: MediaServerKind = raw.kind === "jellyfin" ? "jellyfin" : "subsonic";
           return [{
             id: raw.id,
@@ -455,38 +447,27 @@ export class MediaServerStore {
     return new MediaServerStore([], file);
   }
 
-  getVersion(): number { return this.version; }
   onChange(fn: () => void): () => void { this.listeners.add(fn); return () => { this.listeners.delete(fn); }; }
-  private notify(): void { this.version++; for (const fn of this.listeners) fn(); }
+  private save(): void {
+    this.storage.save({ version: 1, servers: this.servers });
+    for (const fn of this.listeners) fn();
+  }
 
   all(): MediaServerConfig[] { return [...this.servers]; }
   get(id: string): MediaServerConfig | undefined { return this.servers.find(s => s.id === id); }
 
   upsert(server: MediaServerConfig): void {
-    this.servers = [server, ...this.servers.filter(s => s.id !== server.id)].slice(0, MAX_SERVERS);
-    this.notify();
-    void this.persist();
+    const clean = { ...server, url: normaliseServerUrl(server.url) };
+    this.servers = [clean, ...this.servers.filter(s => s.id !== server.id)].slice(0, MAX_SERVERS);
+    this.save();
   }
 
   remove(id: string): void {
     const next = this.servers.filter(s => s.id !== id);
     if (next.length === this.servers.length) return;
     this.servers = next;
-    this.notify();
-    void this.persist();
+    this.save();
   }
 
-  private persist(): Promise<void> {
-    if (!this.file) return Promise.resolve();
-    const file = this.file;
-    this.chain = this.chain.then(async () => {
-      await fs.mkdir(path.dirname(file), { recursive: true });
-      const tmp = `${file}.${process.pid}.tmp`;
-      await fs.writeFile(tmp, JSON.stringify({ version: 1, servers: this.servers }, null, 2), { encoding: "utf8", mode: 0o600 });
-      await fs.rename(tmp, file);
-    }).catch(() => {});
-    return this.chain;
-  }
-
-  async flush(): Promise<void> { await this.chain; }
+  flush(): Promise<void> { return this.storage.flush(); }
 }
