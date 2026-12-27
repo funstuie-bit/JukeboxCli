@@ -42,7 +42,8 @@ import {
 } from "../src/download/queue";
 import { defaultConfig } from "../src/config/config";
 import type { Library } from "../src/library/library";
-import type { SourceId } from "../src/library/types";
+import { libId, type SourceId } from "../src/library/types";
+import * as drift from "../src/library/drift";
 
 function input(source: SourceId, id: string, title = id, artist?: string) {
   return {
@@ -99,22 +100,87 @@ describe("download queue dedupe", () => {
     expect(r.skipped).toBe(1);
   });
 
-  it("indexes each arriving playlist without rereading earlier song titles", () => {
+  it("only computes signatures for each arriving playlist", () => {
     const q = new DownloadQueue(defaultConfig, fakeLib, 1, () => new Promise(() => {}));
-    const first = input("youtube", "a", "Song", "Artist");
-    const title = vi.fn(() => "Song");
-    Object.defineProperty(first.track, "title", { get: title, enumerable: true });
-    q.enqueue([first]);
-    title.mockClear();
-    for (let i = 0; i < 100; i++) {
-      expect(q.enqueue([
-        input("youtube", "a", "New title"),
-        input("soundcloud", "same", "Song 🔥", "ARTIST"),
-        input("youtube", "new-" + i),
-      ])).toMatchObject({ added: 1, skipped: 2 });
+    q.enqueue([input("youtube", "a", "Song", "Artist")]);
+    const signature = vi.spyOn(drift, "trackSignature");
+    try {
+      for (let i = 0; i < 100; i++) {
+        expect(q.enqueue([
+          input("youtube", "a", "New title"),
+          input("soundcloud", "same", "Song 🔥", "ARTIST"),
+          input("youtube", "new-" + i),
+        ])).toMatchObject({ added: 1, skipped: 2 });
+      }
+      expect(signature).toHaveBeenCalledTimes(300);
+      expect(q.stats()).toMatchObject({ downloading: 1, pending: 100 });
+    } finally {
+      signature.mockRestore();
     }
-    expect(title).not.toHaveBeenCalled();
-    expect(q.stats()).toMatchObject({ downloading: 1, pending: 100 });
+  });
+
+  it("owns immutable metadata even when a caller reuses an input or restored row", () => {
+    const q = new DownloadQueue(defaultConfig, fakeLib, 1, () => new Promise(() => {}));
+    const item = input("youtube", "a", "Alpha");
+    q.enqueue([item]);
+    Object.assign(item.track, { id: "b", title: "Beta" });
+    q.restore([{ ...item, status: "pending" }]);
+    expect(q.enqueue([item]).skipped).toBe(1);
+    Object.assign(item.track, { id: "c", title: "Gamma" });
+    expect(q.enqueue([item]).added).toBe(1);
+    expect(q.getItems().map(i => i.track.title)).toEqual(["Alpha", "Beta", "Gamma"]);
+    expect(q.getItems().every(i => Object.isFrozen(i.track))).toBe(true);
+  });
+
+  it("releases canceled keys even if a gather abort listener re-enters enqueue", () => {
+    const q = new DownloadQueue(defaultConfig, fakeLib, 1, () => new Promise(() => {}));
+    const pending = input("youtube", "b");
+    q.enqueue([input("youtube", "a"), pending]);
+    q.beginGather().addEventListener("abort", () => q.enqueue([pending]));
+    q.cancelAll();
+    expect(q.getItems().map(i => i.track.id)).toEqual(["a"]);
+    expect(q.enqueue([pending]).added).toBe(1);
+  });
+
+  it("matches a fresh scan after mixed batches and queue transitions", () => {
+    const q = new DownloadQueue(defaultConfig, fakeLib, 3, () => new Promise(() => {}));
+    let seed = 49;
+    const pick = (n: number) => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return Math.floor(seed / 2 ** 32 * n);
+    };
+    for (let step = 0; step < 300; step++) {
+      const rows = q.getItems();
+      const row = rows[pick(rows.length)];
+      if (row) {
+        switch (pick(10)) {
+          case 0: q.pause(row.id); break;
+          case 1: q.resume(row.id); break;
+          case 2: q.cancel(row.id); break;
+          case 3: q.pauseAll(); break;
+          case 4: q.resumeAll(); break;
+          case 5: q.clearFinished(); break;
+          case 6: q.cancelAll(); break;
+        }
+      }
+      const batch = Array.from({ length: 5 }, () =>
+        input(pick(2) ? "youtube" : "soundcloud", "id" + pick(20), "Title " + pick(20)));
+      const active = q.getItems().filter(i => ["pending", "downloading", "done", "skipped"].includes(i.status));
+      const ids = new Set(active.map(i => libId(i.source, i.track.id, i.track.owner)));
+      const signatures = new Set(active.map(i => drift.trackSignature({ ...i.track, source: i.source })));
+      const expected = [];
+      for (const candidate of batch) {
+        const id = libId(candidate.source, candidate.track.id);
+        const signature = drift.trackSignature({ ...candidate.track, source: candidate.source });
+        if (ids.has(id) || signatures.has(signature)) continue;
+        ids.add(id);
+        signatures.add(signature);
+        expected.push(candidate.track);
+      }
+      const before = q.getItems().length;
+      expect(q.enqueue(batch)).toMatchObject({ added: expected.length, skipped: batch.length - expected.length });
+      expect(q.getItems().slice(before).map(i => i.track)).toEqual(expected);
+    }
   });
 
   it("keeps dedupe in sync across pause, re-add, resume, cancellation and restore", () => {
