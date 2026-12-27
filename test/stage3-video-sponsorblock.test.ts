@@ -70,7 +70,7 @@ describe("Stage 3: original audio selector, tracks/PiP and opt-in SponsorBlock",
     p.setSponsorBlock({ enabled: true, categories: ["sponsor"] }, fetcher);
     await Promise.resolve();
     await Promise.resolve();
-    (p as any).checkSponsorSkip(22);
+    await (p as any).checkSponsorSkip(22);
     expect(seeks).toEqual([40]);
     expect(p.getState().lastSkippedSegment?.uuid).toBe("seg-1");
     expect(p.getState().notice).toContain("Skipped sponsor");
@@ -79,7 +79,7 @@ describe("Stage 3: original audio selector, tracks/PiP and opt-in SponsorBlock",
     expect(seeks).toEqual([40, 20]);
     expect(p.getState().lastSkippedSegment).toBeUndefined();
     // Should not re-skip the same segment after undo
-    (p as any).checkSponsorSkip(23);
+    await (p as any).checkSponsorSkip(23);
     expect(seeks).toEqual([40, 20]);
     p.quit();
   });

@@ -1,6 +1,6 @@
 import net from "node:net";
 import path from "node:path";
-import { promises as fs, chmodSync, rmSync } from "node:fs";
+import { promises as fs, chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { cleanText } from "../util/format";
 import { isLive } from "./media";
 import type { Playback } from "./playback";
@@ -25,6 +25,22 @@ export function snapshotStatus(playback: Playback): ControlStatus {
   };
 }
 
+async function removeStaleSocket(file: string): Promise<void> {
+  const before = lstatSync(file, { throwIfNoEntry: false });
+  if (!before?.isSocket()) return;
+  const refused = await new Promise<boolean>(resolve => {
+    const probe = net.connect(file);
+    const finish = (stale: boolean) => { probe.destroy(); resolve(stale); };
+    probe.once("connect", () => finish(false));
+    probe.once("error", (error: NodeJS.ErrnoException) => finish(error.code === "ECONNREFUSED"));
+    probe.setTimeout(1000, () => finish(false));
+  });
+  if (!refused) return;
+  // Another launch may have replaced the stale endpoint during the probe.
+  const current = lstatSync(file, { throwIfNoEntry: false });
+  if (current?.isSocket() && current.dev === before.dev && current.ino === before.ino) unlinkSync(file);
+}
+
 /** Start a profile-scoped, mode-0600 Unix control socket for CLI remote commands. */
 export async function startControlServer(
   playback: Playback,
@@ -32,7 +48,7 @@ export async function startControlServer(
 ): Promise<{ close: () => void }> {
   if (process.platform !== "win32") {
     await fs.mkdir(path.dirname(socketPath), { recursive: true });
-    try { rmSync(socketPath, { force: true }); } catch { /* ignore */ }
+    await removeStaleSocket(socketPath);
   }
   const server = net.createServer(conn => {
     let buf = "";
@@ -77,10 +93,9 @@ export async function startControlServer(
   });
   return {
     close() {
-      try { server.close(); } catch { /* ignore */ }
-      if (process.platform !== "win32") {
-        try { rmSync(socketPath, { force: true }); } catch { /* ignore */ }
-      }
+      // Node removes its bound Unix socket on close. A later close must
+      // never unlink a new server's endpoint.
+      if (server.listening) server.close();
     },
   };
 }

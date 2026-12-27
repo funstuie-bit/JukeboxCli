@@ -64,6 +64,22 @@ export interface ResolutionOptions {
 }
 export type MediaResolver = (track: StreamTrack, signal: AbortSignal, fresh?: boolean, mode?: PlaybackMode, options?: ResolutionOptions) => Promise<ResolvedMedia>;
 
+/** Validate persisted stream metadata against its enclosing entry before projecting it. */
+export function readStreamMetadata(id: string, value: unknown): StreamTrack | undefined {
+  if (!value || typeof value !== "object") return;
+  const t = value as StreamTrack;
+  if (t.kind !== "stream" || t.id !== id || !isHttpUrl(t.streamUrl) ||
+      typeof t.title !== "string" || typeof t.sourceTrackId !== "string" ||
+      !["youtube", "soundcloud", "spotify", "link", "local"].includes(t.source) ||
+      [t.artist, t.album, t.playlist, t.addedAt].some(v => v !== undefined && typeof v !== "string") ||
+      (t.durationSec !== undefined && (!Number.isFinite(t.durationSec) || t.durationSec < 0)) ||
+      (t.thumbnailUrl !== undefined && !isHttpUrl(t.thumbnailUrl)) ||
+      (t.stationWebsite !== undefined && !isHttpUrl(t.stationWebsite)) ||
+      (t.streamType !== undefined && !["extractor", "direct", "radio"].includes(t.streamType)) ||
+      (t.isLive !== undefined && typeof t.isLive !== "boolean")) return;
+  return streamMetadata(t);
+}
+
 /** Deliberate allowlist: no direct stream credentials or arbitrary input fields. */
 export function streamMetadata(t: StreamTrack): StreamTrack {
   return { kind: "stream", id: t.id, source: t.source, sourceTrackId: t.sourceTrackId,

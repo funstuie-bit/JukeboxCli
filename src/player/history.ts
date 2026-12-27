@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { historyFile } from "../config/paths";
-import { isHttpUrl, isStream, isLive, streamMetadata, type PlayableTrack, type StreamTrack } from "./media";
+import { readStreamMetadata, isStream, isLive, streamMetadata, type PlayableTrack, type StreamTrack } from "./media";
 
 interface HistoryEntry {
   /** Library track id, e.g. "youtube:dQw4w9WgXcQ". */
@@ -48,18 +48,9 @@ export class PlayHistory {
       const parsed = JSON.parse(raw) as HistoryIndex;
       if (parsed && parsed.version === 1 && Array.isArray(parsed.entries)) {
         const entries = parsed.entries.filter(e => e && typeof e.id === "string" && typeof e.at === "string").slice(0, CAP).map(e => {
-          const t = e.stream;
-          const valid = t && t.kind === "stream" && t.id === e.id && isHttpUrl(t.streamUrl) &&
-            typeof t.title === "string" && typeof t.sourceTrackId === "string" &&
-            ["youtube", "soundcloud", "spotify", "link", "local"].includes(t.source) &&
-            [t.artist, t.album, t.playlist, t.addedAt].every(v => v === undefined || typeof v === "string") &&
-            (t.durationSec === undefined || (Number.isFinite(t.durationSec) && t.durationSec >= 0)) &&
-            (t.thumbnailUrl === undefined || isHttpUrl(t.thumbnailUrl)) &&
-            (t.stationWebsite === undefined || isHttpUrl(t.stationWebsite)) &&
-            (t.streamType === undefined || ["extractor", "direct", "radio"].includes(t.streamType)) &&
-            (t.isLive === undefined || typeof t.isLive === "boolean");
+          const stream = readStreamMetadata(e.id, e.stream);
           const progress = typeof e.position === "number" && Number.isFinite(e.position) && e.position >= 0 && typeof e.duration === "number" && Number.isFinite(e.duration) && e.duration > 0;
-          return { id: e.id, at: e.at, ...(valid ? { stream: streamMetadata(t) } : {}),
+          return { id: e.id, at: e.at, ...(stream ? { stream } : {}),
             ...(progress ? { position: Math.min(e.position!, e.duration!), duration: e.duration, completed: e.completed === true } : {}) };
         });
         return new PlayHistory({ version: 1, entries }, file);

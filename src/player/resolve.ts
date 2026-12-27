@@ -116,7 +116,6 @@ export function createStreamResolver(
     if (selectedCookies !== cookieSelection) { cache.clear(); cookieSelection = selectedCookies; }
     const cached = cache.get(cacheKey);
     if (!fresh && cached && cached.expiresAt > Date.now()) return cached;
-    signal.throwIfAborted();
     try {
       // Some YouTube direct HTTPS video or audio links resolve successfully but
       // return HTTP 403 when mpv opens them. The single fresh retry switches to
