@@ -9,7 +9,8 @@
 import { writeFileSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import React from "react";
+import { loadConfig } from "../src/config/config";
+import { ensureFfmpeg } from "../src/bin/ffmpeg-fetch";
 import { render } from "ink-testing-library";
 import { ThemeProvider } from "@inkjs/ui";
 import { StoreContext, type Store } from "../src/ui/store";
@@ -19,11 +20,11 @@ import { loadCoverArt, loadWaveform } from "../src/player/art";
 import { makeStore, makeFakePlayback } from "./fake-data";
 import type { Track } from "../src/library/types";
 
+process.env.JUKEBOXCLI_VISUALIZER = "0";
+process.env.JUKEBOXCLI_ART = "blocks";
 const HERE = dirname(fileURLToPath(import.meta.url));
 
-/** First audio file under ~/Music/soundcli (arg picks a specific one). */
-function findFirstFile(): string {
-  const root = join(process.env.HOME ?? "~", "Music", "soundcli");
+function findFirstFile(root: string): string {
   const walk = (dir: string): string | null => {
     for (const name of readdirSync(dir).sort()) {
       const p = join(dir, name);
@@ -42,7 +43,9 @@ function findFirstFile(): string {
   return found;
 }
 
-const file = process.argv[2] ?? findFirstFile();
+const file = process.argv[2] ?? findFirstFile((await loadConfig()).libraryDir);
+if (!statSync(file).isFile()) throw Error("Expected an audio file");
+await ensureFfmpeg();
 console.log("file:", file);
 
 const track: Track = {
@@ -57,6 +60,7 @@ const track: Track = {
 };
 
 const store: Store = makeStore({
+  cols: 164, rows: 48, contentWidth: 132, listRows: 40,
   playback: makeFakePlayback({
     track,
     list: [track],
@@ -72,6 +76,7 @@ const [art, wave] = await Promise.all([
   loadCoverArt(file, 24, 12),
   loadWaveform(file, 64),
 ]);
+if (!art || !wave?.samples.length) throw Error("Use a decodable audio file with embedded cover art");
 const dt = ((Date.now() - t0) / 1000).toFixed(1);
 console.log(
   `extraction: cover=${art ? `${art.cols}x${art.rows} cells, brightness ${art.brightness.toFixed(2)}` : "null"}; ` +
@@ -101,4 +106,7 @@ if (!/\x1b\[/.test(frame)) {
 if (!frame.includes("Smoke Test Track")) {
   throw new Error("view did not render the title");
 }
-console.log("OK: colors present, title rendered");
+if (!frame.includes("▀") || !/[▁▂▃▄▅▆▇█]/.test(frame)) {
+  throw Error("Expected both embedded cover art and a non-silent waveform in the frame");
+}
+console.log("OK: colors, title, cover and waveform rendered");

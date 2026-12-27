@@ -86,7 +86,7 @@ export class FakeQueue extends EventEmitter {
     ).length;
   }
   get doneCount() {
-    return this.items.filter((i) => i.status === "done").length;
+    return this.items.filter((i) => i.status === "done" || i.status === "skipped").length;
   }
   stats() {
     const c = (s: string) => this.items.filter((i) => i.status === s).length;
@@ -96,8 +96,8 @@ export class FakeQueue extends EventEmitter {
     return {
       total,
       inputTotal: total,
-      alreadySaved: c("skipped"),
-      newTracks: Math.max(0, total - c("skipped")),
+      alreadySaved: 0,
+      newTracks: total,
       finished,
       done: c("done"),
       skipped: c("skipped"),
@@ -113,8 +113,6 @@ export class FakeQueue extends EventEmitter {
       etaSeconds: downloading > 0 ? 252 : undefined,
     };
   }
-  pause() {}
-  resume() {}
   pauseAll() {}
   resumeAll() {}
   cancelAll() {}
@@ -150,10 +148,6 @@ export function makeFakePlayback(
     getState: () => state,
     on: () => {},
     off: () => {},
-    // The Now Playing view lists what follows. Defaults to the placeholder
-    // list after the current index; makeFakePlayback callers get a sane view.
-    upNext: (count: number) =>
-      state.list.slice(state.index + 1, state.index + 1 + count),
     queueEntries: () => state.list.map((track, index) => ({ track, index })),
     playQueueIndex: async () => {},
     removeQueue: async () => {},

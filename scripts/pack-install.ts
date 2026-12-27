@@ -7,8 +7,7 @@ if (!destination || !path.isAbsolute(destination)) throw Error("Absolute package
 const root = path.resolve(import.meta.dirname, ".."), stage = path.join(destination, "package");
 await mkdir(stage);
 await cp(path.join(root, "dist"), path.join(stage, "dist"), { recursive: true });
-for (const name of ["package.json", "README.md", "LICENSE"]) await copyFile(path.join(root, name), path.join(stage, name));
-await copyFile(path.join(root, "package-lock.json"), path.join(stage, "package-lock.json"));
+for (const name of ["package.json", "README.md", "LICENSE", "package-lock.json"]) await copyFile(path.join(root, name), path.join(stage, name));
 await execa("npm", ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: stage });
 const manifest = JSON.parse(await readFile(path.join(stage, "package.json"), "utf8"));
 manifest.bundleDependencies = Object.keys(manifest.dependencies);

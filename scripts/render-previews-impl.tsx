@@ -56,13 +56,6 @@ async function save(name: string, store: Store, node: React.ReactNode, cols = CO
 const welcomeStore = makeStore({
   rows: 36, contentWidth: 78,
   binaries: { ffmpeg: "", ffprobe: "", ytDlp: "", mpv: "mpv" },
-  // No playlist on the staged track: the bar line fits 80 cols untruncated.
-  // Fully played, so the progress bar shows the whole gradient ramp.
-  playback: makeFakePlayback({
-    track: { ...PLACEHOLDER_TRACKS[0]!, playlist: undefined },
-    position: 73,
-    duration: 97,
-  }),
 });
 await save(
   "welcome",
@@ -132,9 +125,9 @@ saveStation("Night Shift Radio", "https://example.com/night-shift.mp3");
 saveStation("Sunday Jazz", "https://example.com/sunday-jazz.mp3");
 const homeStore = makeStore({ cols: 164, rows: 48, contentWidth: 132, listRows: 40,
   section: "home", region: "content", config: { ...libraryStore.config, mouseMode: "click" },
-  playback: makeFakePlayback({track:null,list:[],index:-1,paused:true}) });
+});
 for (const t of PLACEHOLDER_TRACKS.slice(0, 3).reverse()) homeStore.history.record(t);
-const online = {...trackFromUrl("https://www.youtube.com/watch?v=abcdefghijk"),title:"Late Night Coding Mix",artist:"Demo Radio"};
+const online = {...trackFromUrl("https://www.youtube.com/watch?v=abcdefghijk"),thumbnailUrl:undefined,title:"Late Night Coding Mix",artist:"Demo Radio"};
 homeStore.history.record(online);
 // Procedural test cover, not a real artist/album. Stored only in the isolated profile.
 const cover = join(process.env.JUKEBOXCLI_HOME!, "fixture-cover.ppm");

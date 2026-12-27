@@ -1,3 +1,4 @@
+import { cpu } from "./process-time";
 // Isolated feasibility/acceptance harness. No real library or application config.
 // npx tsx scripts/prototype-visualiser.ts [--demo] [--null-output]
 import { spawn, type ChildProcess } from "node:child_process";
@@ -7,7 +8,7 @@ import path from "node:path";
 import net from "node:net";
 import assert from "node:assert/strict";
 import { execa } from "execa";
-import { BANDS, BandMeter, SpectrumDynamics, spectrumGraph, spectrumRows } from "./spectrum-core";
+import { BANDS, BandMeter, SpectrumDynamics, spectrumGraph, spectrumRows } from "../src/player/spectrum";
 
 const dir = mkdtempSync(path.join(tmpdir(), "jukeboxcli-spectrum-"));
 const file = path.join(dir, "stereo-tones.wav"), ipc = path.join(dir, "ipc.sock");
@@ -25,8 +26,10 @@ async function pcmHash(filtered: boolean): Promise<string> {
   child.stderr!.on("data", b => { diagnostics = (diagnostics + b).slice(-1024); });
   BANDS.forEach((_, i) => child.stdio[i + 3]!.on("data", () => {}));
   const timer = setTimeout(() => child.kill("SIGKILL"), 10000);
-  const code = await new Promise(resolve => { child.once("exit", resolve); child.once("error", e => { diagnostics = e.message; resolve(-1); }); });
-  clearTimeout(timer); assert.equal(code, 0, diagnostics); return output.trim();
+  const code = await new Promise(resolve => { child.once("close", resolve); child.once("error", e => { diagnostics = e.message; resolve(-1); }); });
+  clearTimeout(timer); assert.equal(code, 0, diagnostics);
+  assert.match(output.trim(), /^MD5=[a-f0-9]{32}$/i);
+  return output.trim();
 }
 const originalHash = await pcmHash(false), filteredHash = await pcmHash(true);
 assert.equal(filteredHash, originalHash, "analysis graph must preserve float32 stereo PCM output");
@@ -47,11 +50,6 @@ function command(command: unknown[]): Promise<any> {
     pending.set(request_id, { resolve: v => { clearTimeout(timer); resolve(v); }, reject: e => { clearTimeout(timer); reject(Error(`${e.message} (${command[0]} ${command[1]})`)); } });
     socket!.write(JSON.stringify({ command, request_id }) + "\n");
   });
-}
-async function cpu(pid: number): Promise<number> {
-  const { stdout } = await execa("ps", ["-p", String(pid), "-o", "time="]);
-  const parts = stdout.trim().split(":").map(Number);
-  return parts.reduce((total, n) => total * 60 + n, 0);
 }
 let renderTimer: ReturnType<typeof setInterval> | undefined;
 const dynamics = new SpectrumDynamics();
@@ -137,7 +135,7 @@ try {
     mpvRssMiB: Math.round(Number(rss.stdout.trim()) / 1024),
     seeks, stereoChannels: 2, pcmUnchanged: originalHash === filteredHash, profile: dir };
   if (renderTimer) { clearInterval(renderTimer); renderTimer = undefined; process.stdout.write("\x1b[?25h\x1b[?1049l"); }
-  console.log("PASS: real mpv stereo audio tap, low/high band response, pause, seek, silence and bounded history");
+  console.log("PASS: real mpv stereo audio tap, low/high band response, pause, seek and silence");
   console.log(JSON.stringify(report, null, 2));
 } finally {
   process.removeListener("SIGINT", interrupt); process.removeListener("SIGTERM", interrupt);

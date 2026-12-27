@@ -1,3 +1,4 @@
+import { polling } from "./smoke-wait";
 // Real mpv against a loopback HTTP server, never the user's music/profile.
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -28,10 +29,7 @@ const local = { id: "local", title: "local", source: "local" as const, sourceTra
 const p = new Playback("mpv", () => { throw new Error("unexpected external fallback"); }, async t => ({
   url: `http://127.0.0.1:${address.port}/${t.sourceTrackId}`, headers: { "User-Agent": "JukeboxCli smoke" }, expiresAt: Date.now() + 60_000,
 }));
-const waitFor = async (predicate: () => boolean, timeout = 8000) => {
-  const deadline = Date.now() + timeout;
-  while (!predicate()) { if (Date.now() > deadline) throw new Error(`state timed out: ${JSON.stringify({ track: p.getState().track?.title, error: p.getState().error })}`); await new Promise(r => setTimeout(r, 25)); }
-};
+const waitFor = polling(8000, 25, () => p.getState().error ?? "No stream state change");
 const played: string[] = [];
 p.on("state", s => { if (s.track && !s.loading && played.at(-1) !== s.track.title) played.push(s.track.title); });
 try {

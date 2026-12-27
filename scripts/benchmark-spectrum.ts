@@ -1,18 +1,15 @@
+import { cpu } from "./process-time";
 // Same isolated fixture/filter for an approximate repeated mpv CPU comparison.
 import { spawn } from "node:child_process";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { execa } from "execa";
-import { BANDS, spectrumGraph } from "./spectrum-core";
+import { BANDS, spectrumGraph } from "../src/player/spectrum";
 const dir = mkdtempSync(path.join(tmpdir(), "jukeboxcli-spectrum-bench-"));
 const file = path.join(dir, "noise.wav");
 await execa("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "anoisesrc=d=8:c=pink:r=48000:a=0.02", "-ac", "2", file]);
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-const cpu = async (pid: number) => {
-  const { stdout } = await execa("ps", ["-p", String(pid), "-o", "time="]);
-  return stdout.trim().split(":").map(Number).reduce((t, n) => t * 60 + n, 0);
-};
 const results: { filtered: boolean; cpuPercent: number; rssMiB: number }[] = [];
 for (const filtered of [false, true, false, true]) {
   const child = spawn("mpv", ["--no-config", "--no-video", "--no-terminal", "--volume=0",
