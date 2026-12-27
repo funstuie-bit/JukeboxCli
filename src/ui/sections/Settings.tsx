@@ -1034,8 +1034,10 @@ export function Settings() {
             setConvertRunning(true);
             setMode("convert-run");
             const result = await convertTracks(downloads, fmt, {
+              libraryDir: config.libraryDir,
+              library,
               onProgress: (p) => setConvertProgress({ ...p }),
-              onConverted: (t, newPath) => library.upsert({ ...t, filePath: newPath, fileSize: undefined }),
+              onConverted: (t, newPath, fileSize) => library.upsert({ ...t, filePath: newPath, fileSize }),
               shouldStop: () => convertStopRef.current,
             });
             setConvertResult(result);
