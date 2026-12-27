@@ -38,9 +38,10 @@ export type Region = "sidebar" | "content" | "help";
  * space/esc semantics owns those two keys, but the global player keys, tab,
  * and `?` stay live. "esc" = a drill-down view owns esc only (one level back)
  * while space and every other player key stay live. "none" = all global keys
- * are live. "menu" reserves keyboard input for an action menu (Ctrl-C still quits).
+ * are live. "lyrics" claims just the save key. "busy" locks navigation while
+ * files are moving. "menu" reserves keyboard input for an action menu (Ctrl-C still quits).
  */
-export type CaptureMode = "none" | "text" | "picker" | "esc" | "menu";
+export type CaptureMode = "none" | "text" | "picker" | "esc" | "menu" | "lyrics" | "busy";
 
 /** Playlists section: browsing sets vs songs inside one set. */
 export type PlaylistsDepth = "sets" | "songs";
@@ -56,7 +57,7 @@ export interface Store {
   pendingPlayerAction?: string;
   setPendingPlayerAction?: (id: string | undefined) => void;
   config: Config;
-  setConfig: (c: Config) => void;
+  setConfig: (c: Config | ((current: Config) => Config)) => void;
   library: Library;
   binaries: Binaries;
   queue: DownloadQueue;

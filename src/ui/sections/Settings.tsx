@@ -324,7 +324,7 @@ export function Settings() {
   // one level instead of jumping to the sidebar. Text sub-pages take the whole
   // keyboard; the wipe page only claims space + esc, so a stray space
   // can't toggle the player mid-confirmation. The moving page also claims the
-  // whole keyboard ("text"): quitting or firing a download mid-move would
+  // keyboard and sidebar ("busy"): starting a download mid-move would
   // race the file shuffle, so only ctrl-c gets through.
   const inSubPage = focused && mode !== "menu";
   const isTextPage =
@@ -334,12 +334,12 @@ export function Settings() {
     mode === "spotify" ||
     mode === "folder" ||
     mode === "cookies-file" || mode === "cookies-browser" ||
-    mode === "moving" ||
     mode === "pacing" || mode === "theme-editor" || mode === "shortcuts" || (mode === "visualizer-install" && visualizerBusy);
+  const capture = !inSubPage ? "none" : mode === "moving" ? "busy" : isTextPage ? "text" : "picker";
   useEffect(() => {
-    setCaptureMode(!inSubPage ? "none" : isTextPage ? "text" : "picker");
+    setCaptureMode(capture);
     return () => setCaptureMode("none");
-  }, [inSubPage, isTextPage, setCaptureMode]);
+  }, [capture, setCaptureMode]);
 
   useInput(
     (_input, key) => {
