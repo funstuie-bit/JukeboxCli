@@ -3,9 +3,7 @@
 // status_forcelist=(429, 500, 502, 503, 504, ...) plus a retry loop around
 // Timeout / ConnectionError. We mirror that: retry on those statuses AND on
 // network errors, honor Retry-After, and back off exponentially with jitter.
-//
-// Everything is injectable (fetchImpl, sleepImpl) so tests run with a fake
-// fetch and a fake sleep and incur ZERO real delay.
+import { setTimeout as delay } from "node:timers/promises";
 
 /** HTTP statuses worth retrying. Mirrors urllib3's status_forcelist plus 408/425. */
 export const RETRY_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
@@ -53,10 +51,6 @@ export class HttpError extends Error {
 const DEFAULT_RETRIES = 5;
 const DEFAULT_BASE_MS = 500;
 const DEFAULT_CAP_MS = 20000;
-
-function realSleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 /** True if the error looks like an abort (so we never retry it). */
 function isAbortError(e: unknown): boolean {
@@ -116,10 +110,6 @@ export function backoffDelay(
  * - Stops immediately if the AbortSignal fires.
  * - Throws HttpError after retries are exhausted on a retryable status; returns
  *   the Response on success or on a non-retryable status (caller checks res.ok).
- *
- * @param url - The URL to fetch.
- * @param opts - Fetch init plus retry tuning and injectable fetch/sleep.
- * @returns The successful (or final non-retryable) Response.
  */
 export async function fetchResilient(
   url: string,
@@ -130,15 +120,15 @@ export async function fetchResilient(
     baseMs = DEFAULT_BASE_MS,
     capMs = DEFAULT_CAP_MS,
     fetchImpl = fetch as FetchImpl,
-    sleepImpl = realSleep,
+    sleepImpl = (ms: number) => delay(ms, undefined, { signal: opts.signal ?? undefined }),
     signal,
     ...init
   } = opts;
 
   const fetchInit: RequestInit = signal ? { ...init, signal } : init;
 
-  let lastError: unknown;
-  for (let attempt = 0; attempt <= retries; attempt++) {
+  if (!Number.isSafeInteger(retries) || retries < 0) throw new RangeError("Invalid retry count");
+  for (let attempt = 0; ; attempt++) {
     if (signal?.aborted) {
       throw new HttpError(0, "aborted");
     }
@@ -149,7 +139,6 @@ export async function fetchResilient(
     } catch (e) {
       // Abort wins immediately, no retry.
       if (isAbortError(e) || signal?.aborted) throw e;
-      lastError = e;
       // Network error (Timeout / ConnectionError equivalent): retry with backoff.
       if (attempt < retries) {
         await sleepImpl(backoffDelay(attempt, baseMs, capMs));
@@ -174,10 +163,4 @@ export async function fetchResilient(
     const retryAfterMs = parseRetryAfter(res.headers.get("retry-after"));
     await sleepImpl(backoffDelay(attempt, baseMs, capMs, retryAfterMs));
   }
-
-  // Unreachable in practice (the loop always returns or throws), but keeps the
-  // type-checker happy and gives a sane error if logic ever changes.
-  throw lastError instanceof Error
-    ? lastError
-    : new HttpError(0, "fetchResilient exhausted without a response");
 }

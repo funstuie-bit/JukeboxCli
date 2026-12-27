@@ -3,7 +3,10 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { ytDlpProvider } from "../src/bin/ytdlp-policy";
 
-vi.mock("../src/util/exec", () => ({ findOnPath: async () => "/fixture/system/yt-dlp" }));
+vi.mock("../src/util/exec", async original => ({
+  ...await original<typeof import("../src/util/exec")>(),
+  findOnPath: async () => "/fixture/system/yt-dlp",
+}));
 vi.mock("execa", () => ({ execa: vi.fn(async () => ({ stdout: "2026.09.14" })) }));
 afterEach(() => { vi.unstubAllEnvs(); });
 

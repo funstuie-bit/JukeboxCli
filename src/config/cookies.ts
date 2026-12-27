@@ -86,27 +86,16 @@ export async function detectBrowserProfiles(
   for (const c of candidates) {
     try {
       const entries = await fs.readdir(c.basePath, { withFileTypes: true });
-      // Default profile
-      const hasDefault = entries.some(
-        (e) => e.name === "Default",
-      ) && await hasCookies(path.join(c.basePath, "Default"), c.label);
-      if (hasDefault) {
-        profiles.push({
-          browser: c.browser,
-          profileName: "Default",
-          label: `${c.label} · Default`,
-          profilePath: path.join(c.basePath, "Default"),
-          ...(linuxKeyring ? { keyring: linuxKeyring } : {}),
-        });
-      }
-      // Additional profiles (Profile 1, Profile 2, etc.)
-      for (const e of entries) {
-        if (/^Profile \d+$/.test(e.name) && await isDirectory(path.join(c.basePath, e.name)) && await hasCookies(path.join(c.basePath, e.name), c.label)) {
+      const profilesByName = entries.filter(e => e.name === "Default" || /^Profile \d+$/.test(e.name));
+      profilesByName.sort((a, b) => Number(b.name === "Default") - Number(a.name === "Default"));
+      for (const e of profilesByName) {
+        const dir = path.join(c.basePath, e.name);
+        if (await isDirectory(dir) && await hasCookies(dir, c.label)) {
           profiles.push({
             browser: c.browser,
             profileName: e.name,
             label: `${c.label} · ${e.name}`,
-            profilePath: path.join(c.basePath, e.name),
+            profilePath: dir,
             ...(linuxKeyring ? { keyring: linuxKeyring } : {}),
           });
         }
@@ -184,8 +173,7 @@ export function browserCookieArg(profile: BrowserProfile): string {
 export async function validateCookiesFile(filePath: string): Promise<boolean> {
   try {
     const content = await fs.readFile(filePath, "utf-8");
-    // Netscape format starts with "# Netscape HTTP Cookie File" or has tab-separated lines
-    return content.includes("# Netscape HTTP Cookie File") || content.includes("\tHttpOnly\t");
+    return /^# (?:Netscape )?HTTP Cookie File(?:\s|$)/.test(content);
   } catch {
     return false;
   }

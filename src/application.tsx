@@ -18,19 +18,14 @@ const TITLE_POP = "\x1b[23;0t";
 type ApplicationCommand = Exclude<CliCommand, { kind: "ctl" | "bar" | "version" | "help" | "invalid" }>;
 
 export async function runApplication(command: ApplicationCommand, altLeave: string): Promise<void> {
-  if (command.kind === "install-linux-visualizer") {
-    try {
+  try {
+    if (command.kind === "install-linux-visualizer") {
       const { installLinuxVisualizer } = await import("./player/linux-visualizer-install");
       await installLinuxVisualizer(console.log);
-    } catch (error) {
-      console.error(error instanceof Error ? error.message : String(error));
-      process.exitCode = 1;
+      return;
     }
-    return;
-  }
 
-  if (command.kind === "install-preset-pack" || command.kind === "preset-pack") {
-    try {
+    if (command.kind === "install-preset-pack" || command.kind === "preset-pack") {
       if (process.platform !== "linux") throw Error("These preset-pack commands currently support Linux only.");
       const { installPresetPack, preparePresetPack, presetPackLabel } = await import("./player/linux-preset-packs");
       const { loadConfig, saveConfig } = await import("./config/config");
@@ -39,10 +34,11 @@ export async function runApplication(command: ApplicationCommand, altLeave: stri
       await preparePresetPack(pack);
       await saveConfig({ ...await loadConfig(), fullscreenPresetPack: pack });
       console.log(`${presetPackLabel(pack)} selected. Close any open fullscreen window, then press F in Now Playing.`);
-    } catch (error) {
-      console.error(error instanceof Error ? error.message : String(error));
-      process.exitCode = 1;
+      return;
     }
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
     return;
   }
 
@@ -88,9 +84,8 @@ export async function runApplication(command: ApplicationCommand, altLeave: stri
   const { startMemoryLogging } = await import("./diagnostics/memory");
   const stopMemoryLogging = startMemoryLogging();
   try {
-    const { probeGraphics, enableGraphics } = await import("./player/graphics");
-    if (await probeGraphics()) enableGraphics();
     const graphics = await import("./player/graphics");
+    if (await graphics.probeGraphics()) graphics.enableGraphics();
     let app: ReturnType<typeof render> | undefined;
     const renderer = graphics.createGraphicsRenderer(() => app?.waitUntilRenderFlush() ?? Promise.resolve(), () => graphics.graphicsPainter);
     try {
