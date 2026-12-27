@@ -548,6 +548,9 @@ jukeboxcli --format mp3 --cookies-from-browser chrome:Default "https://..."
 jukeboxcli --output-dir ~/Music/MyLibrary --quality 5 @somehandle
 ```
 
+In Downloads, press `[` to pause the queue and `]` to resume it. Large batches
+update together, and active downloads keep their partial files.
+
 Settings → Download pacing controls the pause between downloads (1–3 seconds by
 default) and retry count. These delays aren't a transfer-speed limit. Cookies help
 with access to a source; they don't guarantee faster downloads.
