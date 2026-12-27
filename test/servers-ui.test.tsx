@@ -1,6 +1,5 @@
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup } from "ink-testing-library";
 import { act, press, renderReady } from "./ink-input";
 import { makeStore } from "../scripts/fake-data";
 import { StoreContext } from "../src/ui/store";
@@ -8,8 +7,8 @@ import { Servers } from "../src/ui/sections/Servers";
 import { MediaServerClient, MediaServerStore, type MediaServerConfig } from "../src/sources/media-server";
 
 afterEach(() => {
-  cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 const server: MediaServerConfig = {
@@ -144,11 +143,11 @@ describe("Music Server tab reuse", () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(now);
     const { artists, albums } = mockTabs();
     const { view, see } = await open();
-    clock.mockReturnValue(now + 15_000);
+    clock.mockReturnValue(now + 2_500);
     await press(view, "["); await see("One album");
     await press(view, "]"); await see("First artist");
     expect(artists).toHaveBeenCalledTimes(1);
-    clock.mockReturnValue(now + 30_001);
+    clock.mockReturnValue(now + 5_000);
     await press(view, "["); await see("One album");
     expect(albums).toHaveBeenCalledTimes(1);
     await press(view, "]"); await see("Fresh artist");
@@ -156,6 +155,42 @@ describe("Music Server tab reuse", () => {
     await press(view, "\x1b"); await see("enter browse");
     await press(view, "\r"); await see("Fresh artist");
     expect(artists).toHaveBeenCalledTimes(3);
+  });
+
+  it("labels reused results and invalidates every tab on R", async () => {
+    const { artists, albums } = mockTabs();
+    const { view, see } = await open();
+    await press(view, "["); await see("One album");
+    await press(view, "]"); await see("Cached · R refresh");
+    await press(view, "R"); await see("Fresh artist");
+    expect(view.lastFrame()).not.toContain("Cached");
+    expect(artists).toHaveBeenCalledTimes(2);
+    await press(view, "["); await see("One album");
+    expect(albums).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops prior tabs if the connection breaks during a drill-down", async () => {
+    const { artists } = mockTabs();
+    vi.spyOn(MediaServerClient.prototype, "getCollectionTracks").mockRejectedValueOnce(Error("Disconnected"));
+    const { view, see } = await open();
+    await press(view, "["); await see("One album");
+    await press(view, "\r"); await see("Disconnected");
+    await press(view, "]"); await see("Fresh artist");
+    expect(artists).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([401, 403, 200])("discards the visit on an access error (HTTP %i)", async status => {
+    const { artists } = mockTabs();
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+      "subsonic-response": { status: "failed", error: { code: 40, message: "sensitive message" } },
+    }, { status })));
+    const { view, see } = await open();
+    await press(view, "\r"); await see("enter browse");
+    expect(view.lastFrame()).toContain(status === 200 ? "rejected the request" : "denied access");
+    expect(view.lastFrame()).not.toContain("sensitive message");
+    expect(view.lastFrame()).not.toContain("First artist");
+    await press(view, "\r"); await see("Fresh artist");
+    expect(artists).toHaveBeenCalledTimes(2);
   });
 
   it("retries after a dropped connection and ignores late replies on account change", async () => {
