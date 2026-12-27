@@ -215,6 +215,8 @@ export async function detectAndAuthServer(
   return candidate;
 }
 
+export class ServerAccessError extends Error {}
+
 export class MediaServerClient {
   constructor(private readonly server: MediaServerConfig, private readonly fetcher: typeof fetch = fetch) {}
 
@@ -224,8 +226,18 @@ export class MediaServerClient {
       credentials: "omit",
       headers: { Accept: "application/json", ...headers },
     });
+    if (res.status === 401 || res.status === 403) {
+      throw new ServerAccessError(`Server denied access (HTTP ${res.status}).`);
+    }
     if (!res.ok) throw Error(`Server request failed (HTTP ${res.status}).`);
-    return res.json();
+    const data = await res.json() as { "subsonic-response"?: { status?: string; error?: unknown } };
+    // Navidrome/Subsonic can return an error in a successful HTTP response.
+    // Do not cache these pages or display the server's raw error message.
+    const reply = data?.["subsonic-response"];
+    if (this.server.kind === "subsonic" && (reply?.status === "failed" || reply?.error)) {
+      throw new ServerAccessError("Subsonic server rejected the request.");
+    }
+    return data;
   }
 
   private subsonicUrl(endpoint: string, extra: Record<string, string> = {}): string {

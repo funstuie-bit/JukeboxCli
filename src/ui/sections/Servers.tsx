@@ -6,14 +6,14 @@ import { usePalette } from "../palette";
 import { TextField } from "../components/TextField";
 import { MouseRow } from "../components/MouseRow";
 import { cleanText, formatDuration } from "../../util/format";
-import { detectAndAuthServer, MediaServerClient, type MediaServerConfig, type RemoteCollection } from "../../sources/media-server";
+import { detectAndAuthServer, MediaServerClient, ServerAccessError, type MediaServerConfig, type RemoteCollection } from "../../sources/media-server";
 import { SERVER_BROWSE_TABS, type ServerBrowseTab } from "../../config/config";
 import type { StreamTrack } from "../../player/media";
 
 type ViewMode = "servers" | "browse" | "artist-albums" | "tracks" | "add-url" | "add-user" | "add-secret" | "search" | "loading";
 
-const TAB_LIFETIME_MS = 30_000;
-type TabPage = { list: RemoteCollection[]; expires: number };
+const TAB_LIFETIME_MS = 5_000;
+type TabPage = { list: RemoteCollection[]; loadedAt: number };
 
 const TAB_LABELS: Record<ServerBrowseTab, string> = {
   recent: "recent",
@@ -56,6 +56,15 @@ export function Servers() {
     setCursor(0); setMode("servers"); setNotice("");
   };
 
+  const requestFailed = (error: unknown, back: "servers" | "browse" | "artist-albums") => {
+    // A failed search or drill-down can be the first sign that the session
+    // has expired. Never reuse another tab from before the failure.
+    pages.current.clear();
+    if (back === "servers" || error instanceof ServerAccessError) leaveServer();
+    else setMode(back);
+    setNotice(error instanceof Error ? error.message : "Could not reach server.");
+  };
+
   useEffect(() => {
     const sync = () => {
       leaveServer(); // A server can be removed or reauthenticated under the same ID.
@@ -75,19 +84,22 @@ export function Servers() {
   const selected = Math.min(cursor, Math.max(0, items.length - 1));
   const start = Math.max(0, Math.min(selected - Math.floor(rows / 2), items.length - rows));
 
-  const loadBrowse = async (srv: MediaServerConfig, nextTab: ServerBrowseTab, remember = false) => {
+  const loadBrowse = async (srv: MediaServerConfig, nextTab: ServerBrowseTab, switching = false) => {
     ctrl.current?.abort();
     const ac = new AbortController(); ctrl.current = ac;
     setActiveServer(srv); setTab(nextTab); setActiveArtist(null); setArtistAlbums([]);
-    if (remember && config.serverBrowseTab !== nextTab) setConfig({ ...config, serverBrowseTab: nextTab });
-    const show = (list: RemoteCollection[]) => {
+    if (switching && config.serverBrowseTab !== nextTab) setConfig({ ...config, serverBrowseTab: nextTab });
+    const show = (list: RemoteCollection[], cached = false) => {
       setCollections(list); setCursor(0); setBrowseCursor(0); setMode("browse");
-      setNotice(`${list.length} ${TAB_LABELS[nextTab]} · [ ] switch view (saved) · / search · Enter opens`);
+      setNotice(`${cached ? "Cached · R refresh · " : ""}${list.length} ${TAB_LABELS[nextTab]}`);
     };
-    if (!remember || activeServer !== srv) pages.current.clear();
+    if (!switching || activeServer !== srv) pages.current.clear();
+    const now = Date.now();
+    for (const [key, page] of pages.current) {
+      if (now < page.loadedAt || now - page.loadedAt >= TAB_LIFETIME_MS) pages.current.delete(key);
+    }
     const page = pages.current.get(nextTab);
-    if (page && page.expires > Date.now()) return show(page.list);
-    pages.current.delete(nextTab);
+    if (page) return show(page.list, true);
     setLoadingReturn("servers");
     setMode("loading"); setNotice(`Loading ${TAB_LABELS[nextTab]} from ${srv.name}…`);
     try {
@@ -97,13 +109,12 @@ export function Servers() {
           : nextTab === "artists" ? await client.listArtists(ac.signal)
             : await client.listPlaylists(ac.signal);
       if (ac.signal.aborted) return;
-      // An empty page can also represent a provider error sent with HTTP 200.
       if (list.length > 0 && list.length <= 10_000) {
-        pages.current.set(nextTab, { list, expires: Date.now() + TAB_LIFETIME_MS });
+        pages.current.set(nextTab, { list, loadedAt: Date.now() });
       }
       show(list);
     } catch (e) {
-      if (!ac.signal.aborted) { leaveServer(); setNotice(e instanceof Error ? e.message : "Could not reach server."); }
+      if (!ac.signal.aborted) requestFailed(e, "servers");
     }
   };
 
@@ -122,7 +133,7 @@ export function Servers() {
       setTracks(list); setTracksParent(parent); setHeading(col.title); setCursor(0); setMode("tracks");
       setNotice(`${list.length} tracks · Enter plays · A/P queues`);
     } catch (e) {
-      if (!ac.signal.aborted) { setMode(parent); setNotice(e instanceof Error ? e.message : "Could not load tracks."); }
+      if (!ac.signal.aborted) requestFailed(e, parent);
     }
   };
 
@@ -144,7 +155,7 @@ export function Servers() {
       setActiveArtist(artist); setArtistAlbums(albums); setCursor(0); setArtistCursor(0); setMode("artist-albums");
       setNotice(`${albums.length} albums for ${artist.title} · Enter opens tracks · esc artists`);
     } catch (e) {
-      if (!ac.signal.aborted) { setMode("browse"); setNotice(e instanceof Error ? e.message : "Could not load artist albums."); }
+      if (!ac.signal.aborted) requestFailed(e, "browse");
     }
   };
 
@@ -161,7 +172,7 @@ export function Servers() {
       setTracks(found); setTracksParent("browse"); setHeading(`Search: ${query}`); setCursor(0); setMode("tracks");
       setNotice(`${found.length} matching tracks`);
     } catch (e) {
-      if (!ac.signal.aborted) { setMode("browse"); setNotice(e instanceof Error ? e.message : "Search failed."); }
+      if (!ac.signal.aborted) requestFailed(e, "browse");
     }
   };
 
@@ -206,6 +217,10 @@ export function Servers() {
     }
     if (mode === "servers" && input === "a") { setDraftUrl(""); setDraftUser(""); setMode("add-url"); setNotice(""); return; }
     if ((mode === "browse" || mode === "artist-albums") && input === "/") { setMode("search"); setNotice(""); return; }
+    if (mode === "browse" && input === "R" && activeServer) {
+      void loadBrowse(activeServer, tab);
+      return;
+    }
     if (mode === "browse" && (input === "[" || input === "]") && activeServer) {
       const idx = SERVER_BROWSE_TABS.indexOf(tab);
       const next = SERVER_BROWSE_TABS[(idx + (input === "]" ? 1 : SERVER_BROWSE_TABS.length - 1)) % SERVER_BROWSE_TABS.length]!;
@@ -251,7 +266,7 @@ export function Servers() {
       Music Servers · {mode === "tracks" ? `${activeServer?.name} · ${cleanText(heading)}` : mode === "artist-albums" && activeArtist ? `${activeServer?.name} · ${cleanText(activeArtist.title)} · albums` : mode === "browse" && activeServer ? `${activeServer.name} (${activeServer.kind}) · ${tabBar}` : "Navidrome · Jellyfin · Subsonic (read-only)"}
     </Text>
     <Text color={C.muted} wrap="truncate-end">
-      {mode === "servers" ? `a add server · enter browse (opens ${TAB_LABELS[config.serverBrowseTab ?? "recent"]}) · x remove` : mode === "browse" ? "[ ] switch view (saved) · / search · enter open · esc servers" : mode === "artist-albums" ? "enter open album tracks · / search · esc back to artists" : "enter play · A/P queue · esc back"}
+      {mode === "servers" ? `a add server · enter browse (opens ${TAB_LABELS[config.serverBrowseTab ?? "recent"]}) · x remove` : mode === "browse" ? "[ ] switch view (saved) · R refresh · / search · enter open · esc servers" : mode === "artist-albums" ? "enter open album tracks · / search · esc back to artists" : "enter play · A/P queue · esc back"}
     </Text>
     {mode === "add-url" ? <>
       <Text color={C.accent}>Server URL (e.g. http://192.168.1.50:4533 or https://music.tailnet.ts.net):</Text>
