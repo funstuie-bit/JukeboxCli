@@ -3,9 +3,11 @@ import path from "node:path";
 import { execa } from "execa";
 import { ffmpegPath, toolEnv } from "../bin/binaries";
 import { randomUUID } from "node:crypto";
-import { publishExclusive } from "./file-safety";
+import { exclusiveDownloads, publishExclusive } from "./file-safety";
 import { logDownloadFailure } from "../diagnostics/log";
-import type { Track } from "./types";
+import { SOURCE_LABELS, type Track } from "./types";
+import type { Library } from "./library";
+import { AUDIO_EXTS } from "./drift";
 
 /**
  * In-place library conversion: re-encode every song into one container,
@@ -113,22 +115,27 @@ async function defaultExec(
  * Re-encode a library into one format, in place.
  *
  * `onConverted` fires after a file is swapped so the caller can update the
- * library index; keeping it a callback (rather than importing Library) leaves
- * this module about files, with the UI owning bookkeeping.
+ * library index. The live index guards against stale and shared entries.
  */
 export async function convertTracks(
   tracks: Track[],
   format: ConvertFormat,
   opts: {
     onProgress?: (p: ConvertProgress) => void;
-    onConverted?: (track: Track, newPath: string) => void | Promise<void>;
+    libraryDir: string;
+    /** Live index includes local tracks omitted from the conversion list. */
+    library?: Pick<Library, "all" | "get" | "getVersion">;
+    onConverted?: (track: Track, newPath: string, size: number) => void | Promise<void>;
     shouldStop?: () => boolean;
     /** Injectable spawn so tests never need a real ffmpeg. */
     exec?: ConvertExec;
-  } = {},
+  },
 ): Promise<ConvertResult> {
   const { onProgress, onConverted, shouldStop, exec = defaultExec } = opts;
-  const pending = tracks.filter((t) => needsConversion(t, format));
+  const pending = tracks.filter(t => t.source !== "local" && needsConversion(t, format));
+  const root = await fs.realpath(opts.libraryDir);
+  let version = opts.library?.getVersion();
+  const exclusive = await exclusiveDownloads(opts.library?.all() ?? tracks);
   const progress: ConvertProgress = {
     converted: 0,
     failed: 0,
@@ -146,11 +153,35 @@ export async function convertTracks(
       report();
       return result(true);
     }
-    const target = targetPath(t.filePath, format);
+    const relative = path.relative(opts.libraryDir, t.filePath);
+    const source = path.join(root, relative);
+    const target = targetPath(source, format);
     const tmp = `${target}.${randomUUID()}.tmp`;
+    let started = false;
+    let size: number;
     try {
+      if (!path.isAbsolute(t.filePath) || !relative || path.isAbsolute(relative) ||
+          relative === ".." || relative.startsWith(".." + path.sep) ||
+          !Object.hasOwn(SOURCE_LABELS, t.source) || !AUDIO_EXTS.has(path.extname(source).toLowerCase()) ||
+          !exclusive(t, source)) {
+        throw new Error("Cannot safely replace a shared or unverified original");
+      }
+      const before = await fs.lstat(source, { bigint: true });
+      const checkSource = async () => {
+        const real = await fs.realpath(source);
+        const now = await fs.lstat(source, { bigint: true });
+        if (real !== source || !now.isFile() || now.nlink !== 1n ||
+            !t.fileSize || Number(now.size) !== t.fileSize ||
+            before.dev !== now.dev || before.ino !== now.ino || before.ctimeNs !== now.ctimeNs ||
+            before.mtimeNs !== now.mtimeNs || before.size !== now.size ||
+            (opts.library && (opts.library.getVersion() !== version || opts.library.get(t.id) !== t))) {
+          throw new Error("Conversion input changed or cannot be verified");
+        }
+      };
+      await checkSource();
+      started = true;
       const res = await exec(ffmpegPath(), [
-        "-n", "-i", t.filePath,
+        "-n", "-i", source,
         ...ENCODER[format],
         ...ART[format],
         // The temporary file has no audio extension to infer a muxer from.
@@ -158,8 +189,15 @@ export async function convertTracks(
         tmp,
       ]);
       if (!res.ok) throw new Error(res.errText.trim() || "ffmpeg failed");
+      const output = await fs.lstat(tmp);
+      if (!output.isFile() || !output.size) throw new Error("Missing conversion output");
+      await checkSource();
       await publishExclusive(tmp, target);
-      await fs.rm(t.filePath, { force: true });
+      const published = await fs.lstat(target);
+      if (!published.isFile() || published.size !== output.size) throw new Error("Conversion output changed");
+      size = published.size;
+      await checkSource();
+      await fs.unlink(source);
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       progress.failed++;
@@ -169,10 +207,16 @@ export async function convertTracks(
       if (isMissingEncoder(detail)) return result(false, true);
       continue;
     } finally {
-      await fs.rm(tmp, { force: true }).catch(() => {});
+      if (started && await fs.realpath(tmp).catch(() => undefined) === tmp) {
+        await fs.unlink(tmp).catch(() => {});
+      }
     }
     progress.converted++;
-    await onConverted?.(t, target);
+    const newPath = targetPath(t.filePath, format);
+    await onConverted?.(t, newPath, size);
+    // Only our own single index update can safely advance the snapshot.
+    // Other changes may have added a local claim on a later file.
+    if (version !== undefined && opts.library?.get(t.id)?.filePath === newPath) version++;
     report();
   }
   return result();

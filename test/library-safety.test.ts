@@ -38,7 +38,8 @@ function track(filePath: string, id = "a"): Track {
 it("keeps both recordings when a conversion destination exists", async () => {
   const source = await file("song.flac", "original");
   const target = await file("song.mp3", "other");
-  const result = await convertTracks([track(source)], "mp3", {
+  const result = await convertTracks([{ ...track(source), fileSize: 8 }], "mp3", {
+    libraryDir: root,
     exec: async (_, args) => {
       await fs.writeFile(args.at(-1)!, "new");
       return { ok: true, errText: "" };
@@ -142,4 +143,103 @@ it("distinguishes case-only collisions from a case-insensitive self-rename", asy
   const result = await renameTrack(library, track(from), "song");
   expect(result).toBe(foldsCase ? "renamed" : "collision");
   expect(await fs.readFile(to, "utf8")).toBe(foldsCase ? "original" : "other");
+});
+
+it("does not claim a same-name file with a conflicting size", async () => {
+  await library.upsert({ ...track(join(root, "old/song.opus")), fileSize: 5 });
+  const other = await file("new/song.opus", "unrelated");
+  expect(await reconcileLibrary(library, undefined, root)).toMatchObject({ relinked: 0, adopted: 1 });
+  expect(library.all()).toMatchObject([{ filePath: other, source: "local" }]);
+});
+
+it.each(["song.opus", "renamed.opus"])("keeps inferred matches playable without deleting %s", async name => {
+  const moved = await file("new/" + name, "audio");
+  await library.upsert({ ...track(join(root, "old/song.opus")), fileSize: 5 });
+  expect(await reconcileLibrary(library, undefined, root)).toMatchObject({ relinked: 1 });
+  const recovered = library.all()[0]!;
+  expect(recovered).toMatchObject({ filePath: moved, preserveOriginal: true });
+  const earlier = await file("older.opus", "audio");
+  await library.upsert({ ...track(earlier, "b"), addedAt: "2020-01-01" });
+  expect(await reconcileLibrary(library, undefined, root)).toMatchObject({ deletedFiles: 0 });
+  const exec = vi.fn();
+  await convertTracks([recovered], "mp3", { exec, libraryDir: root, library });
+  expect(exec).not.toHaveBeenCalled();
+  expect(await fs.readFile(moved, "utf8")).toBe("audio");
+});
+
+it.each(["size", "unsized", "shared", "linked parent", "linked file", "outside"])(
+  "refuses unsafe conversion before encoding (%s)", async reason => {
+    const source = await file("outside/song.opus", "audio");
+    const dir = join(root, "music");
+    await fs.mkdir(dir);
+    const song = { ...track(source), fileSize: 5 } as Track;
+    if (reason === "size") song.fileSize = 3;
+    if (reason === "unsized") delete song.fileSize;
+    if (reason === "linked parent") {
+      await fs.symlink(dirname(source), join(dir, "alias"), "junction");
+      song.filePath = join(dir, "alias/song.opus");
+    }
+    if (reason === "linked file") {
+      song.filePath = join(dir, "song.opus");
+      await fs.symlink(source, song.filePath);
+    }
+    await library.upsert(song);
+    if (reason === "shared") await library.upsert({ ...song, id: "local:song", source: "local" });
+    const exec = vi.fn();
+    const libraryDir = reason === "outside" || reason.startsWith("linked") ? dir : root;
+    const result = await convertTracks([song], "mp3", { exec, libraryDir, library });
+    expect(result.failed).toEqual([song.filePath]);
+    expect(exec).not.toHaveBeenCalled();
+    expect(await fs.readFile(source, "utf8")).toBe("audio");
+    if (reason === "shared") {
+      await reconcileLibrary(library, undefined, root);
+      expect(library.get(song.id)?.preserveOriginal).toBe(true);
+    }
+  },
+);
+
+it.each(["replacement", "edit", "new local claim"])("preserves the source on a mid-conversion %s", async change => {
+  const source = await file("song.opus", "audio");
+  const song = { ...track(source), fileSize: 5 };
+  await library.upsert(song);
+  const onConverted = vi.fn();
+  const result = await convertTracks([song], "mp3", {
+    library, libraryDir: root, onConverted,
+    exec: async (_, args) => {
+      await fs.writeFile(args.at(-1)!, "encoded");
+      if (change === "new local claim") await library.upsert({ ...song, id: "local:song", source: "local" });
+      if (change === "replacement") await fs.rename(await file("other.opus", "other"), source);
+      if (change === "edit") {
+        await fs.writeFile(source, "other");
+        await fs.utimes(source, 1, 1);
+      }
+      return { ok: true, errText: "" };
+    },
+  });
+  expect(result.failed).toEqual([source]);
+  expect(onConverted).not.toHaveBeenCalled();
+  expect(await fs.readFile(source, "utf8")).toBe(change === "new local claim" ? "audio" : "other");
+  expect(await fs.readdir(root)).toEqual(["song.opus"]);
+});
+
+it("checks new claims on later files between conversions", async () => {
+  const songs = [
+    { ...track(await file("first.opus", "first")), fileSize: 5 },
+    { ...track(await file("second.opus", "other"), "b"), fileSize: 5 },
+  ];
+  await library.upsertMany(songs);
+  const result = await convertTracks(songs, "mp3", {
+    library, libraryDir: root,
+    exec: async (_, args) => {
+      await fs.writeFile(args.at(-1)!, "encoded");
+      return { ok: true, errText: "" };
+    },
+    onConverted: async (t, filePath, fileSize) => {
+      await library.upsert({ ...t, filePath, fileSize });
+      await library.upsert({ ...songs[1]!, id: "local:second", source: "local" });
+    },
+  });
+  expect(result).toMatchObject({ converted: 1, failed: [songs[1]!.filePath] });
+  expect(library.get(songs[0]!.id)?.fileSize).toBe(7);
+  expect(await fs.readFile(songs[1]!.filePath, "utf8")).toBe("other");
 });
