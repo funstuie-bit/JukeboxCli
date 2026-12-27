@@ -10,7 +10,7 @@ import { entryAt, publishExclusive, sameContents } from "../library/file-safety"
 import type { Library } from "../library/library";
 import { libId, localTrackId, type SourceId, type Track } from "../library/types";
 import type { SourceTrack } from "../sources/types";
-import { playlistFromPath, trackSignature } from "../library/drift";
+import { fileSizeOf, playlistFromPath, trackSignature } from "../library/drift";
 import { findDownloadedFile } from "../util/recover-path";
 import {
   downloadTrack,
@@ -1317,6 +1317,9 @@ export class DownloadQueue extends EventEmitter {
             genre: m.genre,
             durationSec: isSpotify ? item.track.duration ?? m.duration : m.duration,
             filePath: found,
+            fileSize: await fileSizeOf(found),
+            // A filename recovered by heuristic is safe to play, but not to delete.
+            ...(resolve(found) !== resolve(m.filepath) && { preserveOriginal: true }),
             webpageUrl: m.webpage_url,
             playlist: isSpotify ? item.track.playlistTitle : m.playlist_title ?? item.track.playlistTitle,
             playlistPos: item.track.position,
