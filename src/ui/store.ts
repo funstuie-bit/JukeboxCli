@@ -179,24 +179,6 @@ export function usePlaybackSelector<T>(
   return value;
 }
 
-/**
- * Subscribe to the queue's completed-download count only. Progress ticks emit
- * "update" several times a second, but setState with an unchanged number
- * bails out, so subscribers re-render once per finished download, not per tick.
- */
-export function useQueueDoneCount(queue: DownloadQueue): number {
-  const [count, setCount] = useState<number>(() => queue.doneCount);
-  useEffect(() => {
-    const onUpdate = (): void => setCount(queue.doneCount);
-    queue.on("update", onUpdate);
-    onUpdate();
-    return () => {
-      queue.off("update", onUpdate);
-    };
-  }, [queue]);
-  return count;
-}
-
 /** Subscribe to playback state (now-playing bar). */
 export function usePlayback(playback: Playback): PlaybackState {
   return usePlaybackSelector(playback, state => state);

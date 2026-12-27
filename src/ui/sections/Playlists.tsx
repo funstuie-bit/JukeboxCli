@@ -9,7 +9,9 @@ import {
   usePlaybackSelector,
 } from "../store";
 import { Header } from "../components/Header";
-import { SourceTabs, type SourceFilter } from "../components/SourceTabs";
+import { SourceTabs } from "../components/SourceTabs";
+import { useSourceTabs } from "../hooks/useSourceTabs";
+import { playlistSets, type SetInfo } from "../playlist-sets";
 import { SearchRow } from "../components/SearchRow";
 import { TextField } from "../components/TextField";
 import { SongList, type SongGroup } from "../components/SongList";
@@ -18,27 +20,12 @@ import { COLOR, ICON } from "../theme";
 import { cleanText, formatDuration, formatRuntime } from "../../util/format";
 import { fuzzyFilter } from "../../util/fuzzy";
 import { deleteTracks } from "../../library/delete";
-import { displaySource, setFolderKey } from "../../library/drift";
 import { renamePlaylist, renameTrack } from "../../library/rename";
-import { SOURCE_LABELS, type SourceId, type Track } from "../../library/types";
+import { SOURCE_LABELS, type Track } from "../../library/types";
 import { shuffledOrder } from "../../player/order";
 import { PortablePlaylist } from "../components/PortablePlaylist";
 
-const SOURCE_ORDER: SourceId[] = [
-  "youtube",
-  "soundcloud",
-  "spotify",
-  "link",
-  "local",
-];
-
-interface SetInfo {
-  key: string;
-  source: SourceId;
-  owner?: string;
-  name: string;
-  tracks: Track[];
-}
+const setSource = (set: SetInfo) => set.source;
 
 type View = { kind: "sets" } | { kind: "songs"; setKey: string };
 
@@ -81,7 +68,6 @@ export function Playlists() {
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [q, setQ] = useState("");
   const [filtering, setFiltering] = useState(false);
-  const [filter, setFilter] = useState<SourceFilter>("all");
   const [renamingSetKey, setRenamingSetKey] = useState<string | null>(null);
   const [newPlaylistName, setNewPlaylistName] = useState("");
   const [renamingTrackId, setRenamingTrackId] = useState<string | null>(null);
@@ -92,72 +78,13 @@ export function Playlists() {
 
   const songs = library.all();
 
-  // Bucket tracks into sets, preserving first-appearance (newest-first) order.
-  // A set is the folder its files sit in (like the Library tabs), so
-  // re-sorting on disk re-homes tracks here too, and metadata drift (an
-  // ownerless stray in an owned folder) can never split a folder into two
-  // look-alike playlists. Tracks outside the library group by metadata.
-  const sets = useMemo(() => {
-    const byKey = new Map<string, SetInfo>();
-    const ordered: SetInfo[] = [];
-    for (const t of songs) {
-      const src = displaySource(t, config.libraryDir);
-      const key =
-        setFolderKey(t, config.libraryDir) ??
-        `${src}|${t.owner ?? ""}|${t.playlist ?? "Other"}`;
-      let s = byKey.get(key);
-      if (!s) {
-        s = {
-          key,
-          source: src,
-          owner: t.owner,
-          name: t.playlist ?? "Other",
-          tracks: [],
-        };
-        byKey.set(key, s);
-        ordered.push(s);
-      }
-      s.tracks.push(t);
-    }
-    // Inside a set, mirror the source feed's order (restamped by every
-    // "download all"); tracks without a position (adopted strays, singles)
-    // keep their newest-first order at the end since the sort is stable.
-    for (const s of ordered) {
-      s.tracks.sort(
-        (a, b) =>
-          (a.playlistPos ?? Number.MAX_SAFE_INTEGER) -
-          (b.playlistPos ?? Number.MAX_SAFE_INTEGER),
-      );
-    }
-    return ordered;
-  }, [songs, config.libraryDir]);
-
+  const sets = useMemo(() => playlistSets(songs, config.libraryDir), [songs, config.libraryDir]);
+  const { filter, tabs, presentSources, tabCount, stepSourceTab } = useSourceTabs(sets, setSource);
   const searching = q.trim().length > 0;
   const filteredSets = useMemo(() => {
     if (!searching) return sets;
     return fuzzyFilter(q, sets, (s) => [s.name, s.owner]);
   }, [sets, searching, q]);
-
-  const presentSources = useMemo(() => {
-    const set = new Set(sets.map((s) => s.source));
-    return SOURCE_ORDER.filter((s) => set.has(s));
-  }, [sets]);
-  const tabs = useMemo<SourceFilter[]>(
-    () => ["all", ...presentSources],
-    [presentSources],
-  );
-
-  const countBySource = useMemo(() => {
-    const m = new Map<SourceId, number>();
-    for (const s of sets) m.set(s.source, (m.get(s.source) ?? 0) + 1);
-    return m;
-  }, [sets]);
-  const tabCount = (tb: SourceFilter): number =>
-    tb === "all" ? sets.length : countBySource.get(tb) ?? 0;
-
-  useEffect(() => {
-    if (filter !== "all" && !presentSources.includes(filter)) setFilter("all");
-  }, [filter, presentSources]);
 
   const visibleSets = useMemo(
     () => filter === "all" ? filteredSets : filteredSets.filter(s => s.source === filter),
@@ -210,11 +137,6 @@ export function Playlists() {
     if (input === "I") setTransfer("import");
     if (input === "E") setTransfer("export");
   }, { isActive: focused && !confirm && !filtering && !songFiltering && !renamingSet && !renamingTrack });
-
-  function stepSourceTab(dir: -1 | 1): void {
-    const i = tabs.indexOf(filter);
-    setFilter(tabs[(i + dir + tabs.length) % tabs.length]!);
-  }
 
   useInput(
     (input, key) => {
