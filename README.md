@@ -575,9 +575,10 @@ checks allow up to 60 seconds for a cold yt-dlp launch and report timeout or
 process errors if the downloaded copy cannot run.
 
 For a native system yt-dlp binary, repeat launches reuse a successful version
-check for up to 15 minutes. The app still checks PATH and execute permission.
-Changing the executable triggers a fresh check. Scripts and `--doctor` always
-run the version check.
+check for up to two minutes. The app still checks PATH and execute permission.
+Changing the executable triggers a fresh check. Scripts, library loader
+overrides and `--doctor` always run the version check. If only a shared
+library changes, a quick restart may detect the failure on first use.
 
 Homebrew's copy remains the default until you opt in. Selecting an app-managed
 channel downloads and checks a separate copy in JukeboxCli's cache; restart to
