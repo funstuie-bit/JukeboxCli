@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { mkdtemp } from "node:fs/promises";
+import { createServer } from "node:net";
+import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { parseCliArgs } from "../src/cli/args";
@@ -49,6 +50,29 @@ describe("Stage 6: remote CLI, desktop notifications, MPRIS & Omarchy live theme
       p.quit();
     }
     expect(await sendControlCommand("status", sock)).toBeNull();
+  });
+
+  it("rejects truncated control responses at EOF and allows delayed second chunks", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "ctl-"));
+    const sock = path.join(dir, "ctl.sock");
+    let drop = true;
+    const server = createServer(conn => conn.once("data", () => {
+      conn.write('{"ok":true');
+      if (drop) conn.end();
+      else setTimeout(() => conn.end(',"status":{"running":true}}\n'), 50);
+    }));
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(sock, resolve);
+    });
+    try {
+      await expect(sendControlCommand("status", sock)).rejects.toThrow("closed before a complete response");
+      drop = false;
+      expect(await sendControlCommand("status", sock)).toEqual({ running: true });
+    } finally {
+      server.close();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("debounces opt-in desktop notifications and builds argv-safe OS commands", async () => {

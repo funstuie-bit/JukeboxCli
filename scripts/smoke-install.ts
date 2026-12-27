@@ -25,7 +25,19 @@ const locked = JSON.parse(await readFile(path.join(root, "package-lock.json"), "
 const installedInk = JSON.parse(await readFile(path.join(prefix, "lib/node_modules/jukeboxcli/node_modules/ink/package.json"), "utf8"));
 assert.equal(installedInk.version, locked.packages["node_modules/ink"].version);
 const pkg = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
-assert.equal((await execa(command, ["--version"], { env })).stdout.trim(), pkg.version);
+// Short-lived commands should have no dependency on the UI bundle.
+const ui = path.join(prefix, "lib/node_modules/jukeboxcli/dist/application.js");
+await rename(ui, ui + ".hidden");
+try {
+  assert.equal((await execa(command, ["--version"], { env })).stdout.trim(), pkg.version);
+  assert.match((await execa(command, ["--help"], { env })).stdout, /--doctor/);
+  assert.equal((await execa(command, ["--bar"], { env })).stdout, "");
+  const status = await execa(command, ["--ctl", "status", "--json"], { env, reject: false });
+  assert.equal(status.exitCode, 1);
+  assert.deepEqual(JSON.parse(status.stdout), { running: false, state: "stopped" });
+} finally {
+  await rename(ui + ".hidden", ui);
+}
 await rename(source, path.join(temp, "moved source"));
 assert.match((await execa(command, ["--help"], { env })).stdout, /--doctor/);
 const doctor = await execa(command, ["--doctor"], { env, reject: false });
