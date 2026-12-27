@@ -2,7 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { execa } from "execa";
 import { binDir, paths } from "../config/paths";
-import { findOnPath } from "../util/exec";
+import { filePresent, findOnPath } from "../util/exec";
 import { fetchResilient, USER_AGENT, type FetchImpl } from "../util/net";
 import { ytDlpProvider, type YtDlpProvider } from "./ytdlp-policy";
 
@@ -228,12 +228,7 @@ export async function downloadVerified(
 }
 
 /**
- * Decide which yt-dlp to use: the bundled binary if present, else download our
- * own exactly as before, and only if that download is blocked, fall back to a
- * system yt-dlp on PATH. The download path is untouched for everyone whose
- * fetch works; detection runs only when it fails. Seam-injected and free of
- * module state, so the ordering is unit-testable.
- *
+ * Prefer a managed binary, falling back to PATH when setup fails.
  * The system fallback is a crutch, not a destination: a transient network
  * failure would otherwise silently downgrade this install forever. The
  * caller (ensureYtDlp) schedules a background re-fetch when this happens,
@@ -250,24 +245,13 @@ export async function resolveYtDlp(
   } = {},
 ): Promise<string> {
   const dest = deps.dest ?? ytDlpPath();
-  const exists =
-    deps.exists ??
-    (async (p: string) => {
-      try {
-        await fs.access(p);
-        return true;
-      } catch {
-        return false;
-      }
-    });
+  const exists = deps.exists ?? filePresent;
   const detect = deps.detect ?? (() => detectSystemYtDlp());
   const download = deps.download ?? downloadVerified;
   const onSystemFallback = deps.onSystemFallback;
 
-  // Already installed: the normal path, completely unchanged.
   if (await exists(dest)) return dest;
 
-  // First run: fetch our own binary, exactly as before.
   try {
     onStatus?.("downloading yt-dlp (one-time setup)…");
     await download(dest);
@@ -325,15 +309,8 @@ async function doEnsure(onStatus?: (msg: string) => void, channel: YtDlpChannel 
   await finalizeStagedYtDlp().catch(() => false);
   resolvedYtDlp = await resolveYtDlp(onStatus, {
     download: (dest) => downloadVerified(dest, (target) => downloadYtDlp(target, undefined, channel)),
-    // A transient download failure silently downgrades this install to a
-    // system yt-dlp. The fallback keeps working, but the missing bundled
-    // binary is a live problem: retry the fetch in the background (a stale
-    // system yt-dlp breaks downloads silently over time), so the next
-    // launch takes the normal bundled path without the user ever knowing.
-    onSystemFallback: (path) => {
-      if (path) {
-        void downloadVerified(ytDlpPath(), (target) => downloadYtDlp(target, undefined, channel)).catch(() => {});
-      }
+    onSystemFallback: () => {
+      void downloadVerified(ytDlpPath(), (target) => downloadYtDlp(target, undefined, channel)).catch(() => {});
     },
   });
   return resolvedYtDlp;

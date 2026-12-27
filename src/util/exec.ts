@@ -1,6 +1,15 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 
+export async function filePresent(file: string): Promise<boolean> {
+  try {
+    await fs.access(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Return a copy of `env` with `dirs` prepended to PATH. Used so spawned tools
  * (yt-dlp) can locate the bundled ffmpeg + ffprobe binaries.

@@ -6,7 +6,7 @@ import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import zlib from "node:zlib";
 import { execa } from "execa";
 import { binDir } from "../config/paths";
-import { findOnPath } from "../util/exec";
+import { filePresent, findOnPath } from "../util/exec";
 import { fetchResilient, USER_AGENT, type FetchImpl } from "../util/net";
 
 // ffmpeg + ffprobe, fetched on first need from the same static builds the
@@ -96,15 +96,6 @@ async function readStampTag(): Promise<string | null> {
 
 async function writeStamp(): Promise<void> {
   await fs.writeFile(stampFile(), JSON.stringify({ tag: FFBIN_TAG }));
-}
-
-async function present(p: string): Promise<boolean> {
-  try {
-    await fs.access(p);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -197,18 +188,11 @@ export async function detectSystemFf(
   return null;
 }
 
-/**
- * When a (re)fetch is due, download our own pair exactly as before, and only if
- * that download is blocked, fall back to a system pair. The download path is
- * untouched for everyone whose fetch works; detection runs only when it fails.
- * Seam-injected and free of module state, so the ordering is unit-testable.
- */
 export async function resolveFfFetch(
   onStatus: ((msg: string) => void) | undefined,
   download: () => Promise<void>,
   detect: () => Promise<{ ffmpeg: string; ffprobe: string } | null>,
 ): Promise<{ ffmpeg: string; ffprobe: string }> {
-  // Fetch our own pair, exactly as before.
   try {
     await download();
     return { ffmpeg: ffmpegBinPath(), ffprobe: ffprobeBinPath() };
@@ -225,24 +209,23 @@ export async function resolveFfFetch(
   }
 }
 
-/**
- * One health probe per process: enough to catch a torn or antivirus-mangled
- * binary without paying a spawn on every ensure call.
- */
-let probed = false;
-
-async function probeOk(execImpl: ExecImpl): Promise<boolean> {
-  return ffToolRuns(resolvedFfmpegPath(), execImpl);
+async function bundledPairRuns(execImpl: ExecImpl): Promise<boolean> {
+  const results = await Promise.all([ffmpegBinPath(), ffprobeBinPath()].map(file => ffToolRuns(file, execImpl)));
+  return results.every(Boolean);
 }
 
 async function downloadBoth(
   onStatus: ((msg: string) => void) | undefined,
   fetchImpl: FetchImpl,
+  execImpl: ExecImpl,
 ): Promise<void> {
   onStatus?.("downloading the audio engine (one-time setup)…");
   await downloadFfTool("ffmpeg", ffmpegBinPath(), fetchImpl);
   await downloadFfTool("ffprobe", ffprobeBinPath(), fetchImpl);
-  // Stamped only after both landed, so a crash between them refetches the pair.
+  if (!(await bundledPairRuns(execImpl))) {
+    await removePair();
+    throw new Error("The downloaded ffmpeg or ffprobe could not start. Check your system tools and try again.");
+  }
   await writeStamp();
   onStatus?.("audio engine ready.");
 }
@@ -282,40 +265,19 @@ async function doEnsure(
     }
   }
   await fs.mkdir(binDir, { recursive: true });
-  const haveFfmpeg = await present(ffmpegBinPath());
-  const haveFfprobe = await present(ffprobeBinPath());
-  if (needsFfFetch(haveFfmpeg, haveFfprobe, await readStampTag())) {
-    const pair = await resolveFfFetch(
-      onStatus,
-      () => downloadBoth(onStatus, fetchImpl),
-      detect,
-    );
-    resolvedFfmpeg = pair.ffmpeg;
-    resolvedFfprobe = pair.ffprobe;
-    return;
+  const haveFfmpeg = await filePresent(ffmpegBinPath());
+  const haveFfprobe = await filePresent(ffprobeBinPath());
+  if (!needsFfFetch(haveFfmpeg, haveFfprobe, await readStampTag())) {
+    if (await bundledPairRuns(execImpl)) {
+      resolvedFfmpeg = ffmpegBinPath();
+      resolvedFfprobe = ffprobeBinPath();
+      return;
+    }
+    await removePair();
   }
-  // Bundled pair present and stamped: adopt it, then health-probe once.
-  resolvedFfmpeg = ffmpegBinPath();
-  resolvedFfprobe = ffprobeBinPath();
-  if (probed) return;
-  probed = true;
-  if (await probeOk(execImpl)) return;
-  // On disk but can't even print its version: a torn write or an antivirus
-  // quarantine. Wipe the pair, fetch fresh, and check the replacement runs.
-  resolvedFfmpeg = null;
-  resolvedFfprobe = null;
-  await removePair();
-  await downloadBoth(onStatus, fetchImpl);
-  if (!(await probeOk(execImpl))) {
-    // Stay unhealthy: the next ensure re-probes and re-heals, so a retry
-    // genuinely retries instead of trusting a binary we know is broken.
-    probed = false;
-    throw new Error(
-      "The audio engine isn't starting on this computer. Check that your antivirus isn't blocking soundcli, then try again.",
-    );
-  }
-  resolvedFfmpeg = ffmpegBinPath();
-  resolvedFfprobe = ffprobeBinPath();
+  const pair = await resolveFfFetch(onStatus, () => downloadBoth(onStatus, fetchImpl, execImpl), detect);
+  resolvedFfmpeg = pair.ffmpeg;
+  resolvedFfprobe = pair.ffprobe;
 }
 
 let inflight: Promise<void> | null = null;

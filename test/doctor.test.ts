@@ -54,3 +54,14 @@ it("does not treat a cached copy as active when system ownership is selected", a
   expect(report.managedYtDlp).toBeUndefined();
   expect(execa).not.toHaveBeenCalledWith(ytDlpPath(), expect.anything(), expect.anything());
 });
+
+it("accepts a working bundled pair only in automatic mode", async () => {
+  vi.mocked(execa).mockImplementation(async (file) => {
+    if (String(file).startsWith("/fixture/ff")) throw Error("broken system tool");
+    return { stdout: "working" } as never;
+  });
+  vi.stubEnv("JUKEBOXCLI_SYSTEM_TOOLS", "0");
+  expect((await installationReport()).ok).toBe(true);
+  vi.stubEnv("JUKEBOXCLI_SYSTEM_TOOLS", "1");
+  expect((await installationReport()).ok).toBe(false);
+});
