@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import net from "node:net";
 import path from "node:path";
 import { paths } from "../config/paths";
@@ -22,7 +23,7 @@ export interface ControlStatus {
 
 export function controlSocketPath(): string {
   return process.platform === "win32"
-    ? `\\\\.\\pipe\\jukeboxcli-ctl-${process.pid}`
+    ? `\\\\.\\pipe\\jukeboxcli-ctl-${createHash("sha256").update(paths.data.toLowerCase()).digest("hex")}`
     : path.join(paths.temp, "control.sock");
 }
 
