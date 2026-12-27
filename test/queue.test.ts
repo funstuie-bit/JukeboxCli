@@ -991,6 +991,24 @@ describe("download queue Spotify lazy resolution", () => {
 });
 
 describe("download queue library indexing", () => {
+  it.each([false, true])("records the completed size and protects inferred paths (recovered=%s)", async recovered => {
+    const file = path.join(await tempDir(), "track.mp3");
+    await fs.writeFile(file, "fixture");
+    findDownloadedFileMock.mockResolvedValue(file);
+    vi.mocked(downloadTrack).mockResolvedValue({
+      status: "downloaded",
+      meta: { id: "a", title: "A", filepath: recovered ? file + ".webm" : file },
+    });
+    const upsert = vi.fn(async (_track: Track) => {});
+    const lib = { has: () => false, all: () => [], upsert } as unknown as Library;
+    const q = new DownloadQueue(defaultConfig, lib, 1);
+    q.enqueue([input("youtube", "a")]);
+    await vi.waitFor(() => expect(upsert).toHaveBeenCalledTimes(1));
+    const saved = upsert.mock.calls[0]![0];
+    expect(saved).toMatchObject({ filePath: file, fileSize: 7 });
+    expect(!!saved.preserveOriginal).toBe(recovered);
+  });
+
   it("marks error instead of indexing when the finished file is missing", async () => {
     findDownloadedFileMock.mockResolvedValue(undefined);
     vi.mocked(downloadTrack).mockResolvedValue({

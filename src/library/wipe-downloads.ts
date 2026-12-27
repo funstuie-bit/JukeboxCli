@@ -12,7 +12,9 @@ export async function wipeDownloads(
   libraryDir: string,
 ) {
   const root = await fs.realpath(libraryDir);
-  const local = new Set(tracks.filter(t => t.source === "local").map(t => path.resolve(t.filePath)));
+  const protectedPaths = new Set(tracks
+    .filter(t => t.source === "local" || t.preserveOriginal || t.fileSize === undefined)
+    .map(t => path.resolve(t.filePath)));
   const removed: Track[] = [];
   let failed = 0;
   let skipped = 0;
@@ -22,7 +24,7 @@ export async function wipeDownloads(
     const relative = path.relative(libraryDir, file);
     if (!Object.hasOwn(SOURCE_LABELS, track.source) || !path.isAbsolute(file) || !relative || path.isAbsolute(relative) ||
         relative === ".." || relative.startsWith(".." + path.sep) ||
-        !AUDIO_EXTS.has(path.extname(file).toLowerCase()) || local.has(path.resolve(file))) {
+        !AUDIO_EXTS.has(path.extname(file).toLowerCase()) || protectedPaths.has(path.resolve(file))) {
       skipped++;
       continue;
     }
@@ -30,7 +32,7 @@ export async function wipeDownloads(
       // Resolve the root separately to allow paths like macOS's /tmp alias.
       const target = path.join(root, relative);
       const stat = await fs.lstat(target);
-      if (!stat.isFile() || (track.fileSize !== undefined && track.fileSize !== stat.size) ||
+      if (!stat.isFile() || track.fileSize !== stat.size ||
           await fs.realpath(target) !== target || library.get(track.id) !== track) {
         skipped++;
         continue;
