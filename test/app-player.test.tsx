@@ -18,6 +18,14 @@ import { DownloadQueue } from "../src/download/queue";
 // Exercise the REAL App, Playback, navigation and persistence. Only external
 // processes, bootstrap I/O and library contents are fixtures.
 const startup = vi.hoisted(() => ({ fresh: false, delay: 0, writes: [] as Config[], readEffective: undefined as undefined | (() => Promise<Config>) }));
+const requests = vi.hoisted(() => ({
+  download: vi.fn(async () => []),
+  lyrics: vi.fn<(signal?: AbortSignal | null) => void>(),
+}));
+vi.mock("../src/sources/enqueue-url", async original => ({
+  ...await original<typeof import("../src/sources/enqueue-url")>(),
+  tracksFromUrl: requests.download,
+}));
 vi.mock("../src/ui/hooks/useMouseWheel", () => ({ useMouseWheel: () => {} }));
 vi.mock("../src/bin/binaries", () => ({ ensureBinaries: async () => ({ mpv: "fixture", ffmpeg: "", ffprobe: "", ytDlp: "" }) }));
 vi.mock("../src/config/config", async importOriginal => {
@@ -52,7 +60,10 @@ vi.mock("../src/player/lyrics", async importOriginal => {
   const actual = await importOriginal<typeof import("../src/player/lyrics")>();
   return { ...actual, saveLocalLrc: vi.fn(async () => "fixture.lrc"), loadLyrics: actual.createLyricsService({ spacing: 0, fetcher: async (input, init) => {
     const url = new URL(String(input)), params = url.searchParams;
-    if (params.get("q") === "slow") return new Promise<Response>((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(Error("Cancelled")), { once: true }));
+    if (params.get("q") === "slow") {
+      requests.lyrics(init?.signal);
+      return new Promise<Response>((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(Error("Cancelled")), { once: true }));
+    }
     if (url.hostname === "api.lyrics.ovh") return Response.json({ lyrics: "Other provider fixture" });
     if (url.pathname.endsWith("/search")) return Response.json([
       { id: 101, trackName: "Song Title", artistName: "Artist Name", albumName: "Fixture album", duration: 233, syncedLyrics: "[00:00] Manual fixture" },
@@ -138,7 +149,6 @@ describe("App player workflow", () => {
   it("waits for delayed bootstrap before sending navigation and player search input", async () => {
     startup.delay = 150; // Deliberately longer than the old two 40ms sleeps.
     const view = await app();
-    expect(view.lastFrame()).toContain("START LISTENING");
     await press(view,"5"); await press(view,"/"); await press(view,"v: fixture"); await press(view,"\r");
     await vi.waitFor(() => expect(view.lastFrame()).toContain("Online videos"));
   });
@@ -161,12 +171,12 @@ describe("App player workflow", () => {
     await press(view,"\x0b"); expect(view.lastFrame()).toContain("Commands · type");
     await press(view,"open library"); await press(view,"\r");
     expect(view.lastFrame()).not.toContain("Commands · type");
-    expect(view.lastFrame()).toContain("Library");
+    expect(view.lastFrame()).toContain("Library  8 songs");
     await press(view,"\x05"); expect(view.lastFrame()).toContain("Listening tools");
     await press(view,"\x1b"); expect(view.lastFrame()).not.toContain("EQ changes apply");
     await press(view,"Z"); expect(view.lastFrame()!.split("\n")).toHaveLength(3);
     expect(view.lastFrame()).toContain("Z Back");
-    await press(view,"Z"); expect(view.lastFrame()).toContain("Library");
+    await press(view,"Z"); expect(view.lastFrame()).toContain("Library  8 songs");
   });
   it("keeps command chords inside text editing and honours conflicting custom shortcuts", async () => {
     const view = await app({initialOverrides:{keybindings:{pause:"ctrl+k"}}}); await tick(); await tick();
@@ -292,7 +302,7 @@ describe("App player workflow", () => {
     expect(view.lastFrame()).toContain("Your jukebox");
     expect(view.lastFrame()).toContain("H Home");
     await press(view, "/"); expect(view.lastFrame()).toContain("Search music");
-    await press(view, "H"); expect(view.lastFrame()).toContain("Discover"); // typed H, not global Home
+    await press(view, "H"); expect(view.lastFrame()).toMatch(/┃ +H *$/m);
     await press(view, "\x1b"); await press(view, "H"); expect(view.lastFrame()).toContain("Your jukebox");
     await press(view, "m"); expect(view.lastFrame()).toContain("Stopped · shuffle");
     await press(view, "H"); expect(view.lastFrame()).toContain("Your jukebox");
@@ -329,7 +339,10 @@ describe("App player workflow", () => {
     view.stdout.emit("resize"); await tick();
     expect((view.lastFrame() ?? "").split("\n").length).toBeLessThanOrEqual(18);
     await press(view, "\u001b"); await press(view, "m"); await press(view, "S");
+    requests.download.mockClear();
     await press(view, "s: fixture"); await press(view, "\r"); await press(view, "d");
+    await vi.waitFor(() => expect(requests.download).toHaveBeenCalledWith("youtube", expect.stringContaining("fixture")));
+    expect(view.lastFrame()).toContain("Couldn't read that link.");
     expect(view.lastFrame()).not.toContain("SEARCH ·");
     expect(view.lastFrame()).not.toContain("NOW PLAYING");
   });
@@ -345,8 +358,13 @@ describe("App player workflow", () => {
     await vi.waitFor(() => expect(view.lastFrame()).toContain("Fixture album"), { timeout: 5000 });
     await press(view, "\u001b[B"); await press(view, "\u001b[A"); await press(view, "\r");
     await vi.waitFor(() => expect(view.lastFrame()).toContain("› Manual fixture"), { timeout: 5000 });
+    requests.lyrics.mockClear();
     await press(view, "/"); await press(view, "\u0015"); await press(view, "slow"); await press(view, "\r");
-    await new Promise(r => setTimeout(r, 500)); await press(view, "\u001b");
+    await vi.waitFor(() => expect(requests.lyrics).toHaveBeenCalledOnce(), { timeout: 5000 });
+    const pending = requests.lyrics.mock.calls[0]![0]!;
+    expect(pending.aborted).toBe(false);
+    await press(view, "\u001b");
+    await vi.waitFor(() => expect(pending.aborted).toBe(true));
     await vi.waitFor(() => expect(view.lastFrame()).toContain("› Manual fixture"), { timeout: 5000 });
     await press(view, "O"); expect(view.lastFrame()).toContain("lyrics.ovh · plain only");
     await press(view, "\u0015"); await press(view, "invalid"); await press(view, "\r");

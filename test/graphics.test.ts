@@ -1,9 +1,31 @@
 import { EventEmitter } from "node:events";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { inlineImage, inlineQuery, supportsInline, graphicsProtocol, simpleArtwork } from "../src/player/graphics";
 import { encodeSixel } from "../src/player/art";
-afterEach(() => vi.unstubAllEnvs());
 import { GraphicsPainter, imagePackets, imagePlacement, deleteImage, graphicsQuery, probeGraphics, createGraphicsRenderer } from "../src/player/graphics";
+
+beforeEach(() => {
+  for (const key of ["TMUX", "STY", "TERM_FEATURES", "TERM_PROGRAM", "JUKEBOXCLI_ART"]) {
+    vi.stubEnv(key, undefined);
+  }
+});
+afterEach(() => vi.unstubAllEnvs());
+
+function ttyInput() {
+  return Object.assign(new EventEmitter(), {
+    isTTY: true,
+    isRaw: false,
+    keys: "",
+    setRawMode(value: boolean) { this.isRaw = value; },
+    unshift(buffer: Buffer) { this.keys += buffer.toString(); },
+    resume() {},
+    pause() {},
+  }) as unknown as typeof process.stdin & { keys: string };
+}
+
+function probeOutput(write: (query: string) => void, isTTY = true) {
+  return { isTTY, write } as typeof process.stdout;
+}
 
 describe("terminal image lifecycle", () => {
   it("defaults only native Terminal to simple artwork and respects explicit modes", () => {
@@ -16,8 +38,7 @@ describe("terminal image lifecycle", () => {
   it("does not probe graphics when simple artwork is explicitly selected", async () => {
     vi.stubEnv("JUKEBOXCLI_ART", "simple");
     const write = vi.fn();
-    expect(await probeGraphics({ isTTY: true } as typeof process.stdin,
-      { isTTY: true, write } as unknown as typeof process.stdout)).toBe(false);
+    expect(await probeGraphics(ttyInput(), probeOutput(write))).toBe(false);
     expect(write).not.toHaveBeenCalled();
   });
   const image = { png: new Uint8Array(7000), width: 1024, height: 576 };
@@ -110,42 +131,38 @@ describe("terminal image lifecycle", () => {
   });
   it("respects an explicit missing inline capability even after an older cell-size reply", async () => {
     vi.stubEnv("TERM_PROGRAM", "iTerm.app");
-    const stdin = Object.assign(new EventEmitter(), { isTTY: true, isRaw: false,
-      setRawMode() {}, resume() {}, pause() {}, unshift() {} });
-    const stdout = { isTTY: true, write() {
+    const stdin = ttyInput();
+    const stdout = probeOutput(() => {
       stdin.emit("data", "\x1b]1337;ReportCellSize=20;10\x07");
       stdin.emit("data", "\x1b]1337;Capabilities=AbCd\x07");
-    } };
-    expect(await probeGraphics(stdin as unknown as typeof process.stdin, stdout as typeof process.stdout)).toBe(false);
+    });
+    expect(await probeGraphics(stdin, stdout)).toBe(false);
   });
   it("accepts older iTerm2's live cell-size response and consumes all replies", async () => {
     vi.stubEnv("TERM_PROGRAM", "iTerm.app");
-    const stdin = Object.assign(new EventEmitter(), { isTTY: true, isRaw: false,
-      setRawMode(value: boolean) { this.isRaw = value; }, resume() {}, pause() {}, keys: "", unshift(buffer: Buffer) { this.keys += buffer.toString(); } });
-    const stdout = { isTTY: true, write(query: string) {
+    const stdin = ttyInput();
+    const stdout = probeOutput(query => {
       expect(query).toContain(inlineQuery);
       stdin.emit("data", "z\x1b]1337;ReportCellSize=17.50;8.00;2.0\x07");
       stdin.emit("data", "\x1b_Gi=197704;ENOTSUP\x1b\\");
-    } };
-    expect(await probeGraphics(stdin as unknown as typeof process.stdin, stdout as typeof process.stdout)).toBe(true);
+    });
+    expect(await probeGraphics(stdin, stdout)).toBe(true);
     expect(graphicsProtocol).toBe("iterm"); expect(stdin.keys).toBe("z"); expect(stdin.isRaw).toBe(false);
   });
   it("allows explicitly requested Sixel support", async () => {
     vi.stubEnv("JUKEBOXCLI_ART", "sixel");
-    const stdin = Object.assign(new EventEmitter(), { isTTY: true, isRaw: false,
-      setRawMode(value: boolean) { this.isRaw = value; }, resume() {}, pause() {}, keys: "", unshift(buffer: Buffer) { this.keys += buffer.toString(); } });
-    const stdout = { isTTY: true, write(query: string) {
+    const stdin = ttyInput();
+    const stdout = probeOutput(query => {
       expect(query).toContain("\x1b[c");
       stdin.emit("data", "x\x1b[6;20;10t\x1b[?62;4;22c");
-    } };
-    expect(await probeGraphics(stdin as unknown as typeof process.stdin, stdout as typeof process.stdout)).toBe(true);
+    });
+    expect(await probeGraphics(stdin, stdout)).toBe(true);
     expect(graphicsProtocol).toBe("sixel"); expect(stdin.keys).toBe("x"); expect(stdin.isRaw).toBe(false);
   });
   it("uses detected Sixel support by default", async () => {
-    const stdin = Object.assign(new EventEmitter(), { isTTY: true, isRaw: false,
-      setRawMode(value: boolean) { this.isRaw = value; }, resume() {}, pause() {}, unshift() {} });
-    const stdout = { isTTY: true, write() { stdin.emit("data", "\x1b[6;20;10t\x1b[?62;4;22c"); } };
-    expect(await probeGraphics(stdin as unknown as typeof process.stdin, stdout as typeof process.stdout)).toBe(true);
+    const stdin = ttyInput();
+    const stdout = probeOutput(() => { stdin.emit("data", "\x1b[6;20;10t\x1b[?62;4;22c"); });
+    expect(await probeGraphics(stdin, stdout)).toBe(true);
     expect(graphicsProtocol).toBe("sixel");
   });
   it("encodes opaque and transparent RGBA pixels as bounded Sixel data", () => {
@@ -208,26 +225,22 @@ describe("terminal image lifecycle", () => {
     expect(painter.status.pixels).toEqual([1024, 576]);
   });
   it("uses an actual fragmented capability reply and preserves early keystrokes", async () => {
-    const stdin = Object.assign(new EventEmitter(), { isTTY: true, isRaw: false,
-      setRawMode(value: boolean) { this.isRaw = value; }, resume() {}, pause() {},
-      keys: "", unshift(buffer: Buffer) { this.keys += buffer.toString(); } });
-    const stdout = { isTTY: true, write(query: string) {
+    const stdin = ttyInput();
+    const stdout = probeOutput(query => {
       expect(query).toBe(graphicsQuery);
       stdin.emit("data", Buffer.from("x\x1b[6;20;10t\x1b_Gi=197704;")); stdin.emit("data", Buffer.from("OK\x1b\\"));
-    } };
-    expect(await probeGraphics(stdin as unknown as typeof process.stdin, stdout as typeof process.stdout)).toBe(true);
+    });
+    expect(await probeGraphics(stdin, stdout)).toBe(true);
     expect(stdin.keys).toBe("x"); expect(stdin.isRaw).toBe(false);
   });
   it("does not write graphics queries to redirected output", async () => {
-    const writes: string[] = [];
-    expect(await probeGraphics({ isTTY: false } as typeof process.stdin,
-      { isTTY: false, write: (s: string) => writes.push(s) } as unknown as typeof process.stdout)).toBe(false);
-    expect(writes).toEqual([]);
+    const write = vi.fn();
+    expect(await probeGraphics(ttyInput(), probeOutput(write, false))).toBe(false);
+    expect(write).not.toHaveBeenCalled();
   });
   it("falls back on a negative capability reply", async () => {
-    const stdin = Object.assign(new EventEmitter(), { isTTY: true, isRaw: false,
-      setRawMode() {}, resume() {}, pause() {}, unshift() {} });
-    const stdout = { isTTY: true, write() { stdin.emit("data", Buffer.from("\x1b_Gi=197704;ENOTSUP\x1b\\")); } };
-    expect(await probeGraphics(stdin as unknown as typeof process.stdin, stdout as typeof process.stdout)).toBe(false);
+    const stdin = ttyInput();
+    const stdout = probeOutput(() => { stdin.emit("data", Buffer.from("\x1b_Gi=197704;ENOTSUP\x1b\\")); });
+    expect(await probeGraphics(stdin, stdout)).toBe(false);
   });
 });

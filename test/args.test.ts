@@ -1,7 +1,6 @@
 import { describe, it, expect } from "vitest";
 import path from "node:path";
 import { outputTemplateInFolder, audioFormatArgs, cookieArgs, extraDownloadArgs } from "../src/ytdlp/args";
-import type { Config } from "../src/config/config";
 
 describe("outputTemplateInFolder", () => {
   it("places yt-dlp's filename inside the given folder without owner", () => {
@@ -112,9 +111,9 @@ describe("extraDownloadArgs", () => {
       maxSleepInterval: 15,
       retries: 10,
     });
-    expect(result).toContain("5");
-    expect(result).toContain("15");
-    expect(result).toContain("10");
+    expect(result).toEqual([
+      "--sleep-interval", "5", "--max-sleep-interval", "15", "--retries", "10", "--retry-sleep", "5",
+    ]);
   });
 
   it("adds --embed-subs when configured", () => {

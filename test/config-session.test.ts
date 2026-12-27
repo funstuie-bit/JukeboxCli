@@ -17,8 +17,11 @@ describe("launch-only config", () => {
       appearance: { background: "solid", accent: "#65c7d0", border: "double", highContrast: true }, keybindings: { pause: "ctrl+e" } });
     await fs.writeFile(configFile, JSON.stringify({ ...baseline(), browseArtwork: "yes", playerLayout: "bad", queueContinuation: "yes", homeSetupDismissed: "yes",
       appearance: { accent: "invalid", highContrast: "false" }, keybindings: { pause: "n" } }));
-    expect(await loadConfig()).toMatchObject({ browseArtwork: false, playerLayout: "classic", queueContinuation: false, homeSetupDismissed: false,
-      appearance: { highContrast: false }, keybindings: {} });
+    const normalized = await loadConfig();
+    expect(normalized.keybindings).toEqual({});
+    expect(normalized.appearance?.accent).toBeUndefined();
+    expect(normalized).toMatchObject({ browseArtwork: false, playerLayout: "classic", queueContinuation: false, homeSetupDismissed: false,
+      appearance: { highContrast: false } });
   });
   it("uses every CLI override without changing the saved file or the next launch", async () => {
     const saved = baseline();
@@ -31,7 +34,13 @@ describe("launch-only config", () => {
       "--retries", "3", "--reencode", "true", "https://example.com/track"]);
     if (command.kind !== "run") throw Error("Expected run");
     const session = new ConfigSession(await loadConfig(), command.overrides);
-    expect(session.get()).toMatchObject(command.overrides!);
+    const expected = {
+      libraryDir: path.join(paths.data, "temporary-output"), cookiesFile: "/fixture/cookies.txt",
+      cookiesFromBrowser: "firefox", audioFormat: "mp3", audioQuality: "5", formatString: "bestaudio",
+      outputTemplate: "%(title)s.%(ext)s", sleepInterval: 2, maxSleepInterval: 6, retries: 3, reencodeAudio: true,
+    };
+    expect(command.overrides).toEqual(expected);
+    expect(session.get()).toMatchObject(expected);
     await session.save(session.get()); // startup must not persist the merged values
     expect(await fs.readFile(configFile, "utf8")).toBe(before);
     expect(new ConfigSession(await loadConfig()).get()).toMatchObject(saved);
