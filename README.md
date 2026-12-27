@@ -157,6 +157,7 @@ in the [Linux install guide](docs/linux-install.md) and the
 - Searches songs, videos, albums, artists and playlists without a YouTube login.
 - Shows sharp cover artwork in Ghostty, Kitty-compatible, iTerm2 and Sixel terminals, with text and block fallbacks elsewhere.
 - Runs a live visualiser by default on Mac and Linux, with six styles you can cycle using `v`.
+  The meter updates independently of the queue and lyrics. Expanding lyrics hides the meter and pauses its screen updates.
 - Offers optional Mac and Linux fullscreen effects powered by projectM/MilkDrop presets.
 - Supports local LRC files and optional online lyrics.
 - Downloads from YouTube and SoundCloud, and imports music from supported Spotify links.
