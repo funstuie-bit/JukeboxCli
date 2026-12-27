@@ -152,7 +152,9 @@ in the [Linux install guide](docs/linux-install.md) and the
 ## What it does
 
 - Plays local files, YouTube results, direct audio links and live radio.
-- Keeps local, online and live tracks in one persistent queue.
+- Keeps local, online and live tracks in one persistent queue. On launch,
+  the player checks saved local files in parallel so the interface stays
+  responsive while a slow drive answers.
 - Searches inside Now Playing: `S`, then `l:` for local music, `s:` for songs or `v:` for videos.
 - Searches songs, videos, albums, artists and playlists without a YouTube login.
 - Shows sharp cover artwork in Ghostty, Kitty-compatible, iTerm2 and Sixel terminals, with text and block fallbacks elsewhere.
