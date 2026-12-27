@@ -25,6 +25,3 @@ export class MouseDecoder {
     return events;
   }
 }
-export function mousePresses(data: string): MousePress[] {
-  return [...data.matchAll(/\x1b\[<(0|2);(\d+);(\d+)M/g)].map(m => ({ x: Number(m[2]) - 1, y: Number(m[3]) - 1, ...(m[1] === "2" ? { button: "right" as const } : {}) }));
-}

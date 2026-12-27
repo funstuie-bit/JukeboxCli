@@ -357,6 +357,8 @@ export class Playback extends EventEmitter {
   /** True while prev() replays a popped entry, so it isn't pushed back. */
   private popping = false;
   private playRequest = 0;
+  /** Identifies a playback request across state ticks, stops and shutdown. */
+  get requestVersion(): number { return this.playRequest; }
   private resolving: AbortController | null = null;
   private prefetchAbort: AbortController | null = null;
   private prefetchWork: Promise<void> = Promise.resolve();

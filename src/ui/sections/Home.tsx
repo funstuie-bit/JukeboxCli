@@ -1,3 +1,4 @@
+import { playlistSets } from "../playlist-sets";
 import { playbackActions } from "../components/PlaybackActions";
 import { MouseRow } from "../components/MouseRow";
 import type { ContextAction } from "../components/ContextMenu";
@@ -35,13 +36,12 @@ export function homeLayout(width: number, height: number) {
 export function Home({ firstRun = false }: { firstRun?: boolean }) {
   const s = useStore();
   useHistory(s.history);
-  const version = useLibrary(s.library);
-  const libraryCount = useMemo(() => s.library.all().length, [s.library, version]);
-  const playlists = useMemo(() => {
-    const groups = new Map<string, PlayableTrack[]>();
-    for (const t of s.library.all()) if (t.playlist) { const list = groups.get(t.playlist) ?? []; list.push(t); groups.set(t.playlist,list); }
-    return [...groups].slice(0,3);
-  }, [s.library,version]);
+  useLibrary(s.library);
+  const songs = s.library.all();
+  const libraryCount = songs.length;
+  const playlists = useMemo(() => playlistSets(songs, s.config.libraryDir)
+    .filter(set => set.tracks.some(track => track.playlist)).slice(0, 3),
+    [songs, s.config.libraryDir]);
   // Clock ticks don't repaint the whole dashboard.
   const summary = useRef<HomeState | undefined>(undefined);
   const { track, paused, loading, queueCount, cookieRetry } = usePlaybackSelector(s.playback, x => {
@@ -103,8 +103,8 @@ export function Home({ firstRun = false }: { firstRun?: boolean }) {
   }
   const panels = layout.panels && !firstRun;
   const playlistPanel = panels && width >= 128 && playlists.length > 0;
-  const playlistActions: HomeAction[] = playlistPanel ? playlists.slice(0,recentCount).map(([name,tracks]) => ({
-    id:`playlist:${name}`,label:cleanText(name),detail:`${tracks.length} local tracks`,source:artSource(tracks[0]),run:()=>s.playTrack(tracks[0]!,tracks),
+  const playlistActions: HomeAction[] = playlistPanel ? playlists.slice(0,recentCount).map(({ key, name, tracks }) => ({
+    id:`playlist:${key}`,label:cleanText(name),detail:`${tracks.length} local tracks`,source:artSource(tracks[0]),run:()=>s.playTrack(tracks[0]!,tracks),
     menuActions:[{label:"Play playlist",run:()=>s.playTrack(tracks[0]!,tracks)},{label:"Open playlists",run:()=>open("playlists")}],
   })) : [];
   const stations: HomeAction[] = panels ? saved.stations.slice(0, recentCount).map(station => {
@@ -117,12 +117,16 @@ export function Home({ firstRun = false }: { firstRun?: boolean }) {
   const playlistsLink: HomeAction = { id:"playlists",label:"2  Browse playlists",detail:"",run:()=>open("playlists") };
   const retry: HomeAction = { id: "retry", label: "Retry without cookies", detail: "This item only · saved browser stays selected", run: () => { void s.playback.retryWithoutCookies(); } };
   const actions = [...quick, ...(showRetry ? [retry] : []), ...recent, ...(panels ? [historyLink, ...stations, radioLink] : []), ...(playlistPanel ? [...playlistActions,playlistsLink] : [])];
+  const openUrl = () => { open("listen"); s.setOpenUrlRequest?.((s.openUrlRequest ?? 0) + 1); };
   const selected = Math.max(0, actions.findIndex(a => a.id === selectedId));
   useInput((input, key) => {
     if (input === "u") setSetup(true);
     else if (key.upArrow || key.downArrow) setSelectedId(actions[wrapStep(selected, key.upArrow ? -1 : 1, actions.length)]!.id);
     else if (key.return) actions[selected]?.run();
     else if (firstRun && key.escape) open("home");
+    else if (firstRun && input === "m") open("player");
+    else if (firstRun && input === "o") openUrl();
+    else if (firstRun) quick.find(action => action.key === input)?.run();
   }, { isActive: focused && !setup });
   const row = (a: HomeAction, rowWidth: number, detail = false) => <MouseRow key={a.id} active={clickable} width={rowWidth}
     onClick={() => { setSelectedId(a.id); s.setRegion("content"); a.run(); }} menuTitle={a.label} menuActions={a.menuActions ?? [{ label: "Open", run: a.run }]}>
@@ -147,8 +151,10 @@ export function Home({ firstRun = false }: { firstRun?: boolean }) {
   if (setup) return <HomeSetup firstRun={firstRun} onBack={() => setSetup(false)} onSettings={openSettings} />;
   return <Box flexDirection="column" width={width} height={height} flexShrink={0}>
     <Box height={layout.hero} flexShrink={0} gap={3}>
-      {layout.mark ? <Box width={25} flexShrink={0}><JukeboxMark palette={C} animate={!firstRun && !paused && !loading && !s.powerSaving && s.region !== "help" && s.config.reducedMotion === false} /></Box> : null}
-      {layout.compactMark ? <Box width={17} flexShrink={0}><JukeboxMark compact palette={C} animate={!firstRun && !paused && !loading && !s.powerSaving && s.region !== "help" && s.config.reducedMotion === false} /></Box> : null}
+      {layout.mark || layout.compactMark ? <Box width={layout.mark ? 25 : 17} flexShrink={0}>
+        <JukeboxMark compact={layout.compactMark} palette={C}
+          animate={!firstRun && !paused && !loading && !s.powerSaving && s.region !== "help" && s.config.reducedMotion === false} />
+      </Box> : null}
       <Box flexDirection="column" flexGrow={1} minWidth={0}>
         <Text bold color={C.accent} wrap="truncate-end">{firstRun ? "Welcome to JukeboxCli" : !layout.mark && !layout.compactMark ? "♫ Your jukebox" : "Your jukebox"}</Text>
         {layout.mark ? <Text bold color={C.alt} wrap="truncate-end">THE LISTENING ROOM  ━━━━━━━━━━━━━</Text> : null}
@@ -159,7 +165,7 @@ export function Home({ firstRun = false }: { firstRun?: boolean }) {
           <Text color={C.muted} wrap="truncate-end">Listen first. Download only when you choose.</Text>
           <Box gap={2}>
             <MouseRow active={clickable} width={16} onClick={() => open("player")}><Text color={C.alt}>m  Open player</Text></MouseRow>
-            <MouseRow active={clickable} onClick={() => { open("listen"); s.setOpenUrlRequest?.((s.openUrlRequest ?? 0) + 1); }}><Text color={C.alt}>o  Paste a music URL</Text></MouseRow>
+            <MouseRow active={clickable} onClick={openUrl}><Text color={C.alt}>o  Paste a music URL</Text></MouseRow>
           </Box>
         </> : null}
         {layout.mark && track?.artist ? <Text color={C.muted} wrap="truncate-end">{cleanText(track.artist)}</Text> : null}

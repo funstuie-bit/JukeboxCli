@@ -5,7 +5,7 @@ import { StoreContext } from "../src/ui/store";
 import { Playlists } from "../src/ui/sections/Playlists";
 import { Diagnostics } from "../src/ui/components/Diagnostics";
 import { artworkAccent } from "../src/ui/hooks/useArtworkPalette";
-import { mousePresses, mouseEvents } from "../src/ui/mouse";
+import { MouseDecoder, mouseEvents } from "../src/ui/mouse";
 import { Library } from "../src/library/library";
 import { SongList } from "../src/ui/components/SongList";
 import { PortablePlaylist } from "../src/ui/components/PortablePlaylist";
@@ -38,7 +38,7 @@ it("lifts saturated artwork accents and falls back for monochrome art", () => {
   expect(artworkAccent({ cols: 1, rows: 1, brightness: 0.2, cells: [{ top: [0, 0, 0], bottom: [240, 240, 240] }] })).toBeUndefined();
 });
 it("decodes only left-button press coordinates, not release or wheel", () => {
-  expect(mousePresses("\x1b[<0;5;8M\x1b[<0;5;8m\x1b[<65;5;8M")).toEqual([{ x: 4, y: 7 }]);
+  expect(new MouseDecoder().push("\x1b[<0;5;8M\x1b[<0;5;8m\x1b[<65;5;8M").filter(e => e.kind === "press")).toEqual([{ x: 4, y: 7, kind: "press", button: "left" }]);
 });
 it("mouse clicks play a visible song row and retain keyboard selection", async () => {
   const store = makeStore({ region: "content", listRows: 10 }); store.config.mouseMode = "click";

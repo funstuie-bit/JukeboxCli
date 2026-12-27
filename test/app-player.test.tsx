@@ -596,3 +596,141 @@ describe("App player workflow", () => {
     expect(view.lastFrame()).toContain("Library");
   });
 });
+
+describe("launch and shutdown", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("opens a controllable player on first --play and keeps Escape local to queue confirmation", async () => {
+    startup.fresh = true;
+    const view = await renderReady(<App initialPlay="Song Title" />);
+    await vi.waitFor(() => expect(view.lastFrame()).toContain("Song Title"));
+    expect(view.lastFrame()).not.toContain("Welcome to JukeboxCli");
+    expect(startup.writes.at(-1)?.firstRunComplete).toBe(true);
+    await press(view, "m");
+    await press(view, "X");
+    expect(view.lastFrame()).toContain("Clear queue and stop?");
+    await press(view, "\x1b");
+    await vi.waitFor(() => expect(view.lastFrame()).not.toContain("Clear queue and stop?"));
+    expect(view.lastFrame()).toContain("NOW PLAYING");
+    await press(view, " ");
+    expect(view.lastFrame()).toContain("Paused · shuffle");
+  });
+
+  it("discards a late launch search when the user has already chosen a local song", async () => {
+    const music = await import("../src/sources/music");
+    const { trackFromUrl } = await import("../src/player/url");
+    const pending = Promise.withResolvers<import("../src/sources/music").MusicPage>();
+    const lookup = vi.spyOn(music, "searchMusic").mockReturnValueOnce(pending.promise);
+    const view = await renderReady(<App initialPlay="zzzzzzzzzz" />);
+    await vi.waitFor(() => expect(lookup).toHaveBeenCalledOnce());
+    await press(view, "1");
+    await press(view, "\x1b[B");
+    await press(view, "\r");
+    await press(view, "m");
+    expect(view.lastFrame()).toContain("Song Title");
+    const track = { ...trackFromUrl("https://example.test/late.mp3"), title: "Late fixture" };
+    await act(async () => { pending.resolve({ title: "Late", items: [{ id: "1", kind: "song", title: track.title, track }] }); });
+    expect(view.lastFrame()).not.toContain("Late fixture");
+    expect(view.lastFrame()).toContain("Playback queue · 8 tracks");
+  });
+
+  it("shows a settings failure before boot, retries, and reports an empty lookup in the player", async () => {
+    startup.fresh = true;
+    const { ConfigSession } = await import("../src/config/session");
+    const music = await import("../src/sources/music");
+    vi.spyOn(ConfigSession.prototype, "save").mockRejectedValueOnce(Error("private path"));
+    vi.spyOn(music, "searchMusic").mockResolvedValueOnce({ title: "Empty", items: [] });
+    const view = await renderReady(<App initialPlay="zzzzzzzzzz" />);
+    await vi.waitFor(() => expect(view.lastFrame()).toContain("Could not save settings"));
+    expect(view.lastFrame()).not.toContain("private path");
+    expect(view.lastFrame()).not.toContain("audio tools");
+    await press(view, "r");
+    await vi.waitFor(() => expect(view.lastFrame()).toContain("No songs found"));
+  });
+
+  it("keeps an unsaved-settings warning independent from player installation", async () => {
+    vi.stubEnv("JUKEBOXCLI_SYSTEM_TOOLS", "1");
+    const tools = await import("../src/bin/binaries");
+    const { ConfigSession } = await import("../src/config/session");
+    vi.spyOn(tools, "ensureBinaries").mockResolvedValueOnce({ mpv: null, ffmpeg: "", ffprobe: "", ytDlp: "" });
+    const view = await app();
+    vi.spyOn(ConfigSession.prototype, "save").mockRejectedValueOnce(Error("private path"));
+    await press(view, "m");
+    await press(view, "T");
+    await press(view, "\x1b");
+    await vi.waitFor(() => expect(view.lastFrame()).toContain("Player not ready"));
+    expect(view.lastFrame()).toContain("Could not save settings");
+    expect(view.lastFrame()).not.toContain("Setting up the player");
+  });
+
+  it("records a removed stream again on replay without restoring it on an ordinary tick", async () => {
+    const { Playback } = await import("../src/player/playback");
+    const { PlayHistory } = await import("../src/player/history");
+    const { trackFromUrl } = await import("../src/player/url");
+    const history = PlayHistory.empty();
+    vi.spyOn(PlayHistory, "load").mockResolvedValueOnce(history);
+    const select = vi.spyOn(Playback.prototype, "selectTrack");
+    const view = await renderReady(<App initialPlay="Song Title" />);
+    await vi.waitFor(() => expect(select).toHaveBeenCalled());
+    const playback = select.mock.contexts[0]!;
+    const song = { ...trackFromUrl("https://example.test/episode.mp3"), durationSec: 180 };
+    await act(async () => { await playback.selectTrack(song, [song]); });
+    expect(playback.getState()).toMatchObject({ track: { id: song.id }, engine: "mpv", loading: false, paused: false });
+    expect(history.getStream(song.id)).toBeDefined();
+    await act(async () => { history.remove(song.id); await playback.seekTo(15); });
+    expect(history.getStream(song.id)).toBeUndefined();
+    await act(async () => { await playback.stop(); await playback.selectTrack(song, [song]); await playback.seekTo(25); });
+    expect(playback.getState()).toMatchObject({ track: { id: song.id }, engine: "mpv", loading: false, paused: false });
+    expect(history.getStream(song.id)).toBeDefined();
+    expect(history.progress(song.id)?.position).toBe(25);
+    await act(async () => { view.unmount(); });
+  });
+
+  it("backfills a replacement row with the same ID and a newly discovered duration", async () => {
+    const { Playback } = await import("../src/player/playback");
+    const { Library } = await import("../src/library/library");
+    const { makeFakeLibrary, PLACEHOLDER_TRACKS } = await import("../scripts/fake-data");
+    const track = { ...PLACEHOLDER_TRACKS[0]!, durationSec: undefined };
+    const rows: import("../src/library/types").Track[] = [track];
+    const library = makeFakeLibrary(rows);
+    library.flushSync = vi.fn();
+    library.upsert = vi.fn(async t => { rows[0] = t; });
+    vi.spyOn(Library, "load").mockResolvedValueOnce(library);
+    const select = vi.spyOn(Playback.prototype, "selectTrack");
+    const view = await renderReady(<App initialPlay="Song Title" />);
+    await vi.waitFor(() => expect(select).toHaveBeenCalled());
+    const playback = select.mock.contexts[0]!;
+    const duration = (duration: number) => playback.emit("state", { ...playback.getState(), duration });
+    await act(async () => { duration(120); });
+    expect(rows[0]?.durationSec).toBe(120);
+    await act(async () => {
+      await playback.stop();
+      rows.splice(0, 1, { ...track });
+      await playback.selectTrack(rows[0]!, [rows[0]!]);
+      duration(180);
+    });
+    expect(rows[0]?.durationSec).toBe(180);
+    await act(async () => { view.unmount(); });
+  });
+
+  it("waits for all asynchronous stores on shutdown", async () => {
+    const { PlayHistory } = await import("../src/player/history");
+    const { WatchLaterStore, SavedPlaylistsStore } = await import("../src/player/saved-lists");
+    const { PodcastStore } = await import("../src/sources/podcasts");
+    const { MediaServerStore } = await import("../src/sources/media-server");
+    const pending = Promise.withResolvers<void>();
+    const writes = [PlayHistory, WatchLaterStore, SavedPlaylistsStore, PodcastStore, MediaServerStore]
+      .map(Store => vi.spyOn(Store.prototype, "flush").mockReturnValue(pending.promise));
+    let flush!: () => Promise<void>;
+    const view = await app({ registerFlush: fn => { flush = fn; } });
+    await act(async () => { view.unmount(); });
+    const done = vi.fn();
+    const draining = flush().then(done);
+    await Promise.resolve();
+    for (const write of writes) expect(write).toHaveBeenCalled();
+    expect(done).not.toHaveBeenCalled();
+    pending.resolve();
+    await draining;
+    expect(done).toHaveBeenCalledOnce();
+  });
+});
