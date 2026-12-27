@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { equalizerFilter, loudnessFilter, nextReplayGain, validEqualizer, validPlaybackSpeed, validReplayGain } from "../src/player/audio-tools";
 import { Playback } from "../src/player/playback";
+import { playbackFixture } from "./playback-fixture";
 import { trackFromUrl } from "../src/player/url";
 
 describe("Stage 1: loudness normalisation, playback speed and sleep-timer fade", () => {
@@ -29,14 +30,19 @@ describe("Stage 1: loudness normalisation, playback speed and sleep-timer fade",
   });
 
   it("keeps live radio speed at 1x while saving preferred speed for non-live tracks", async () => {
-    const p = new Playback(null);
+    const { p, mpv } = playbackFixture();
     await p.setSpeed(1.5);
     expect(p.getState().speed).toBe(1.5);
     const live = trackFromUrl("https://example.com/live", true);
-    (p as any).state = { ...p.getState(), track: live };
+    await p.play(live);
+    expect(mpv.setSpeed).toHaveBeenLastCalledWith(1);
     await p.setSpeed(1.75);
     expect(p.getState().speed).toBe(1);
     expect(p.getState().notice).toMatch(/live radio/i);
+    await p.play(trackFromUrl("https://example.com/audio.mp3"));
+    expect(mpv.setSpeed).toHaveBeenLastCalledWith(1.75);
+    expect(p.getState()).toMatchObject({ speed: 1.75, paused: false, error: undefined });
+    p.quit();
   });
 
   it("fades volume gently in the final 10 seconds of a sleep timer and restores volume after pausing", async () => {
