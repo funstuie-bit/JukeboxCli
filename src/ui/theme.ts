@@ -120,22 +120,9 @@ export const ACCENT_RAMP: readonly [string, string] = [
   COLOR.alt,
 ];
 
-/**
- * @inkjs/ui theme override so its Select and Spinner share our lavender accent
- * instead of their default green/blue. Without this the list cursor and
- * loading spinners would clash with the brand color.
- */
+/** Startup spinner, before PaletteProvider mounts. */
 export const uiTheme = extendTheme(defaultTheme, {
   components: {
-    Select: {
-      styles: {
-        focusIndicator: () => ({ color: COLOR.accent }),
-        selectedIndicator: () => ({ color: COLOR.accent }),
-        label: (props: { isFocused?: boolean; isSelected?: boolean } = {}) => ({
-          color: props.isFocused || props.isSelected ? COLOR.accent : undefined,
-        }),
-      },
-    },
     Spinner: {
       styles: {
         frame: () => ({ color: COLOR.accent }),

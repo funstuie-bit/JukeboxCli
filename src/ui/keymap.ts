@@ -1,9 +1,4 @@
 import { NAV } from "./navigation";
-// Single source of truth for keyboard shortcuts. The footer shows a tiny
-// context-relevant subset; the `?` overlay shows everything. Defining them once
-// here means the quick hint and the full cheatsheet can never drift apart, and
-// the UI never has to dump a wall of commands at the user.
-
 import type { PlaylistsDepth, Region, Section } from "./store";
 
 export interface Hint {
@@ -169,14 +164,20 @@ export const WIDE_QUEUE_HINTS: Hint[] = [
   { keys: "u/D", label: "Move" }, { keys: "x/X", label: "Remove/clear" },
   { keys: "S", label: "Search" }, ALWAYS,
 ];
-// tab is the one movement key the arrows can't cover (they belong to lists
-// and seeking), so every footer variant advertises it under the same name.
 const PANE: Hint = { keys: "tab", label: "Pane" };
 
-/**
- * The handful of hints worth showing inline for the current focus. Always ends
- * with "? Keys" so the full set is one keystroke away without crowding the bar.
- */
+function collectionHints(rename: boolean): Hint[] {
+  return [
+    { keys: "/", label: "Search" },
+    { keys: "[ ]", label: "Source" },
+    { keys: "d", label: "Delete" },
+    ...(rename ? [{ keys: "t", label: "Rename" }] : []),
+    PANE,
+    ALWAYS,
+  ];
+}
+
+/** Keep inline hints short and relevant to the current focus. */
 export function footerHints(
   region: Region,
   section: Section,
@@ -192,8 +193,6 @@ export function footerHints(
       { keys: "q", label: "Quit" },
     ];
   }
-  // In content, esc only mirrors tab (back to the sidebar), so the hint slot
-  // goes to tab; esc appears only where it means something else (songs depth).
   switch (section) {
     case "home":
       return [{ keys: "↑↓", label: "Choose" }, { keys: "↵", label: "Open" }, PANE, PLAYER, ALWAYS];
@@ -241,32 +240,18 @@ export function footerHints(
       }
       return [
         { keys: "↵", label: "Open" },
-        { keys: "/", label: "Search" },
-        { keys: "[ ]", label: "Source" },
-        { keys: "d", label: "Delete" },
-        { keys: "t", label: "Rename" },
-        PANE,
-        ALWAYS,
+        ...collectionHints(true),
       ];
     case "history":
       return [
         { keys: "↵", label: "Play" },
-        { keys: "/", label: "Search" },
-        { keys: "[ ]", label: "Source" },
-        { keys: "d", label: "Delete" },
-        PANE,
-        ALWAYS,
+        ...collectionHints(false),
       ];
     case "library":
       return [
         { keys: "↵", label: "Open/play" },
         { keys: "B", label: "Browse" },
-        { keys: "/", label: "Search" },
-        { keys: "[ ]", label: "Source" },
-        { keys: "d", label: "Delete" },
-        { keys: "t", label: "Rename" },
-        PANE,
-        ALWAYS,
+        ...collectionHints(true),
       ];
   }
 }
