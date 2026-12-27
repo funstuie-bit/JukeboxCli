@@ -113,6 +113,11 @@ fi
 
 echo "Installing global command..."
 install_stage=$(mktemp -d "${TMPDIR:-/tmp}/jukeboxcli-install.XXXXXX")
+# npm 12 reads <prefix>/etc/npmignore while packing. An unusable configured
+# prefix must be replaced before packing, including on explicit reinstalls.
+if [ -n "$install_prefix" ]; then
+  export npm_config_prefix="$install_prefix"
+fi
 install_archive=$(node --import tsx scripts/pack-install.ts "$install_stage")
 if [ -n "$install_prefix" ]; then
   npm install --global --ignore-scripts --prefix "$install_prefix" "$install_stage/$install_archive"
