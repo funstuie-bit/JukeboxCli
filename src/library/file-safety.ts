@@ -1,4 +1,26 @@
 import { constants, promises as fs, type Stats } from "node:fs";
+import path from "node:path";
+import type { Track } from "./types";
+
+/** Both wipe and conversion replace indexed paths. A local alias, an inferred
+ * match, or a second claim makes the original unsafe to remove. */
+export async function exclusiveDownloads(rows: readonly Track[]) {
+  const key = (file: string) => path.resolve(file).normalize().toLowerCase();
+  const owners = new Map<string, Track | null>();
+  for (const row of rows) {
+    const file = key(row.filePath);
+    const protectedFile = row.source === "local" || row.preserveOriginal || !row.fileSize;
+    owners.set(file, protectedFile || owners.has(file) ? null : row);
+    if (protectedFile) {
+      const real = await fs.realpath(row.filePath).catch(() => undefined);
+      if (real) owners.set(key(real), null);
+    }
+  }
+  return (track: Track, canonical: string) => {
+    const owner = owners.get(key(canonical));
+    return owners.get(key(track.filePath)) === track && (owner === undefined || owner === track);
+  };
+}
 
 /** Include dangling links as occupied. Only a missing path means vacant. */
 export async function entryAt(file: string): Promise<Stats | undefined> {
