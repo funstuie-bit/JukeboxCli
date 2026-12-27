@@ -399,6 +399,25 @@ export class Playback extends EventEmitter {
       volume: this.state.volume, shuffle: Boolean(this.state.shuffle), repeat: this.state.repeat };
   }
 
+  /**
+   * Read progress only while the rest of a saved session still matches.
+   * Queue edits and reshuffles replace list or order. History also changes
+   * in place, so compare its bounded contents, including repeated tracks.
+   */
+  sessionPositionReader(): () => number | undefined {
+    const { list, index, volume, shuffle, repeat } = this.state;
+    const order = this.order;
+    const history = [...this.backStack];
+    return () => {
+      const s = this.state;
+      if (list !== s.list || order !== this.order || index !== s.index ||
+          volume !== s.volume || shuffle !== s.shuffle || repeat !== s.repeat ||
+          history.length !== this.backStack.length ||
+          history.some((entry, i) => entry !== this.backStack[i])) return;
+      return isLive(s.track) ? 0 : s.position;
+    };
+  }
+
   async restoreSession(s: ListeningSession, resolve: (id: string) => LibraryTrack | undefined): Promise<void> {
     const list: Track[] = [];
     const map = new Map<number, number>();
