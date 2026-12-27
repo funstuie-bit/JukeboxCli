@@ -238,6 +238,10 @@ Press `i` to show/hide details for the highlighted track. Details sit beside the
 list in wide windows, below it in narrower windows, and hide in short windows.
 This is a text preview, so it also works in terminals without image support.
 
+In Playlists (`2`), press `I` to preview a [portable playlist](docs/library-and-diagnostics.md).
+Imports check up to 16 local files at a time and keep the original order and duplicates.
+A stream-only preview skips the local path index.
+
 ### Main controls
 
 Use `jukeboxcli --bar` for a status bar or `jukeboxcli --ctl status --json`
