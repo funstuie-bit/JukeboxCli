@@ -561,46 +561,61 @@ export class DownloadQueue extends EventEmitter {
   /** Pause one item (downloading → kill child but keep .part; pending → hold). */
   pause(id: string): void {
     const item = this.items.find((i) => i.id === id);
-    if (!item) return;
-    if (item.status === "downloading") {
-      this.pausing.add(id);
-      this.controllers.get(id)?.abort();
-    } else if (item.status === "pending") {
-      this.queuedKeys = undefined;
-      item.status = "paused";
-      item.percent = 0;
-      this.emit("update");
-      this.scheduleSave();
+    if (item) this.pauseItems([item]);
+  }
+
+  pauseAll(): void {
+    const bannerChanged = this.rateLimited;
+    this.rateLimited = false;
+    this.rateLimitReason = "";
+    this.pauseItems(this.items, bannerChanged);
+  }
+
+  // Pending rows change together. Active jobs publish their own final
+  // progress when the abort settles, keeping partial files resumable.
+  private pauseItems(items: readonly QueueItem[], bannerChanged = false): void {
+    let changed = bannerChanged;
+    for (const item of items) {
+      if (item.status === "downloading") {
+        this.pausing.add(item.id);
+        this.controllers.get(item.id)?.abort();
+      } else if (item.status === "pending") {
+        item.status = "paused";
+        item.percent = 0;
+        changed = true;
+      }
     }
+    if (!changed) return;
+    this.queuedKeys = undefined;
+    this.emit("update");
+    this.scheduleSave();
   }
 
   /** Resume one paused item. */
   resume(id: string): void {
     const item = this.items.find((i) => i.id === id);
-    if (!item || item.status !== "paused") return;
-    this.queuedKeys = undefined;
-    item.status = "pending";
-    item.error = undefined;
-    this.stopped = false;
-    this.rateLimited = false;
-    this.rateLimitReason = "";
-    this.consecutiveErrors = 0;
-    this.blockedUntilSuccess = false;
-    this.emit("update");
-    this.scheduleSave();
-    this.pump();
+    if (item) this.requeueItems([item], "paused");
+  }
+
+  resumeAll(): void {
+    this.requeueItems(this.items, "paused");
   }
 
   /** Re-queue everything that failed (clears the error). */
   retryFailed(): void {
+    this.requeueItems(this.items, "error");
+  }
+
+  // Make all eligible rows pending before notifying listeners or starting
+  // workers. Both otherwise scan the queue once per resumed track.
+  private requeueItems(items: readonly QueueItem[], from: "paused" | "error"): void {
     let any = false;
-    for (const i of this.items) {
-      if (i.status === "error") {
-        i.status = "pending";
-        i.error = undefined;
-        i.percent = 0;
-        any = true;
-      }
+    for (const item of items) {
+      if (item.status !== from) continue;
+      item.status = "pending";
+      item.error = undefined;
+      if (from === "error") item.percent = 0;
+      any = true;
     }
     if (!any) return;
     this.queuedKeys = undefined;
@@ -621,22 +636,11 @@ export class DownloadQueue extends EventEmitter {
    * whenever they're ready.
    */
   private onRateLimited(reason: string): void {
-    this.queuedKeys = undefined;
     this.rateLimited = true;
     this.rateLimitReason = reason;
     this.stopped = true;
     this.consecutiveErrors = 0;
-    for (const i of this.items) {
-      if (i.status === "pending") {
-        i.status = "paused";
-        i.percent = 0;
-      } else if (i.status === "downloading") {
-        this.pausing.add(i.id);
-        this.controllers.get(i.id)?.abort();
-      }
-    }
-    this.emit("update");
-    this.scheduleSave();
+    this.pauseItems(this.items, true);
   }
 
   /**
@@ -777,19 +781,6 @@ export class DownloadQueue extends EventEmitter {
     } catch {
       // offline or unresolvable: keep the id title, heal on a later attempt
     }
-  }
-
-  pauseAll(): void {
-    // A manual pause also clears the throttle banner.
-    this.rateLimited = false;
-    this.rateLimitReason = "";
-    for (const i of this.items) {
-      if (i.status === "pending" || i.status === "downloading") this.pause(i.id);
-    }
-  }
-
-  resumeAll(): void {
-    for (const i of this.items) if (i.status === "paused") this.resume(i.id);
   }
 
   /** Restore a persisted queue from a previous session. */

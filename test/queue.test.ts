@@ -532,6 +532,51 @@ describe("download queue pause/resume", () => {
     expect(q.stats().paused).toBe(0);
   });
 
+  it("publishes one complete pending-row change for a large batch and ignores no-ops", () => {
+    const q = new DownloadQueue(defaultConfig, fakeLib, 1, () => new Promise(() => {}));
+    const batch = Array.from({ length: 10_000 }, (_, i) => input("youtube", "song-" + i));
+    q.enqueue(batch);
+    const updates: number[] = [];
+    q.on("update", () => updates.push(q.stats().paused));
+    q.pauseAll();
+    q.pauseAll();
+    expect(updates).toEqual([9999]);
+    q.resumeAll();
+    q.resumeAll();
+    expect(updates).toEqual([9999, 0]);
+    expect(q.stats()).toMatchObject({ downloading: 1, pending: 9999 });
+  });
+
+  it("rebuilds duplicate keys after both bulk transitions", () => {
+    const q = new DownloadQueue(defaultConfig, fakeLib, 1, () => new Promise(() => {}));
+    const batch = ["a", "b", "c"].map(id => input("youtube", id));
+    q.enqueue(batch);
+    q.pauseAll();
+    expect(q.enqueue([batch[0]!, batch[1]!])).toMatchObject({ added: 1, skipped: 1 });
+    q.resumeAll();
+    expect(q.enqueue([batch[2]!]).added).toBe(0);
+  });
+
+  it("aborts a slow transfer, keeps partial progress and resumes within the worker limit", async () => {
+    let started!: () => void;
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    vi.mocked(downloadTrack).mockImplementationOnce(({ signal }, report) =>
+      new Promise(resolve => {
+        report?.({ status: "downloading", percent: 38 });
+        signal!.addEventListener("abort", () => resolve({ status: "canceled" }), { once: true });
+        started();
+      }),
+    );
+    const q = setup();
+    await ready;
+    q.pauseAll();
+    await vi.waitFor(() => expect(q.stats()).toMatchObject({ paused: 3, canceled: 0 }));
+    expect(q.getItems()[0]!.percent).toBe(38);
+    q.resumeAll();
+    expect(q.stats()).toMatchObject({ downloading: 1, pending: 2, paused: 0 });
+    expect(q.getItems()[0]!.track.id).toBe("a");
+  });
+
   it("paused items are excluded from activeCount and survive clearFinished", () => {
     const q = setup();
     const b = q.getItems().find((i) => i.track.id === "b")!;
