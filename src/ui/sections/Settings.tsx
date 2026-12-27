@@ -351,8 +351,8 @@ export function Settings() {
     { isActive: focused && mode === "menu" },
   );
 
-  // File operations capture all keyboard shortcuts to prevent navigation or
-  // launching a download while a song is being moved, converted or removed.
+  // Hold keyboard and mouse navigation until the file operation settles.
+  // Conversion still owns Escape so it can stop after the current song.
   const inSubPage = focused && mode !== "menu";
   const writingFiles = mode === "moving" || mode === "wiping" || (mode === "convert-run" && convertRunning);
   const isTextPage =
@@ -362,9 +362,8 @@ export function Settings() {
     mode === "spotify" ||
     mode === "folder" ||
     mode === "cookies-file" || mode === "cookies-browser" ||
-    writingFiles ||
     mode === "pacing" || mode === "theme-editor" || mode === "shortcuts" || (mode === "visualizer-install" && visualizerBusy);
-  const capture = !inSubPage ? "none" : mode === "moving" ? "busy" : isTextPage ? "text" : "picker";
+  const capture = writingFiles ? "busy" : !inSubPage ? "none" : isTextPage ? "text" : "picker";
   useEffect(() => {
     setCaptureMode(capture);
     return () => setCaptureMode("none");
