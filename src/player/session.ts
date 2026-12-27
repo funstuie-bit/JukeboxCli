@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import path from "node:path";
 import { paths } from "../config/paths";
 import type { Playback } from "./playback";
@@ -18,6 +18,23 @@ export interface ListeningSession {
   repeat: "off" | "all" | "one";
 }
 export const sessionFile = path.join(paths.data, "listening-session.json");
+
+// Bound the position difference for older players and damaged checkpoints.
+// Large seeks also refresh the complete v2 snapshot on the next save.
+const MAX_PROGRESS_SECONDS = 60;
+
+function readProgress(file: string, generation: string, position: number): number {
+  try {
+    const stat = lstatSync(file);
+    // A checkpoint contains only a UUID and a number. Skip links, pipes and
+    // oversized files before attempting a synchronous read during startup.
+    if (!stat.isFile() || stat.size > 256) return position;
+    const saved = JSON.parse(readFileSync(file, "utf8"));
+    if (saved.generation === generation && Number.isFinite(saved.position) && saved.position >= 0 &&
+        Math.abs(saved.position - position) < MAX_PROGRESS_SECONDS) return saved.position;
+  } catch { /* No usable checkpoint. */ }
+  return position;
+}
 
 export function readSession(file = sessionFile): ListeningSession | null {
   try {
@@ -53,12 +70,7 @@ export function readSession(file = sessionFile): ListeningSession | null {
       // Only a matching, fully written checkpoint can override the position.
       // A missing, damaged or older file leaves the snapshot usable on its own.
       if (typeof s.generation === "string") {
-        try {
-          const progress = JSON.parse(readFileSync(`${file}.progress`, "utf8"));
-          if (progress.generation === s.generation && Number.isFinite(progress.position) && progress.position >= 0) {
-            s.position = progress.position;
-          }
-        } catch { /* No usable checkpoint. */ }
+        s.position = readProgress(`${file}.progress`, s.generation, s.position);
         delete s.generation;
       }
     }
@@ -67,9 +79,16 @@ export function readSession(file = sessionFile): ListeningSession | null {
 }
 
 function writeAtomic(file: string, value: unknown) {
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
-  renameSync(tmp, file);
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(value), { mode: 0o600, flag: "wx" });
+    renameSync(tmp, file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+      try { unlinkSync(tmp); } catch { /* Preserve the original error. */ }
+    }
+    throw error;
+  }
 }
 
 /** Atomic, bounded-frequency saves. Caller flushes before quitting mpv. */
@@ -77,18 +96,21 @@ export function persistListeningSession(playback: Playback, file = sessionFile) 
   let timer: ReturnType<typeof setTimeout> | undefined;
   let lastError: string | null = null;
   const progressFile = `${file}.progress`;
-  let base: { generation: string; inode: number; position: () => number | undefined } | undefined;
+  let base: { generation: string; stat: Stats; saved: number; position: () => number | undefined } | undefined;
   const save = (closing: boolean) => {
     if (timer) clearTimeout(timer);
     timer = undefined;
     try {
       const position = closing ? undefined : base?.position();
-      if (base && position !== undefined && statSync(file, { throwIfNoEntry: false })?.ino === base.inode) {
+      if (base && position !== undefined && Math.abs(position - base.saved) < MAX_PROGRESS_SECONDS) {
         try {
-          writeAtomic(progressFile, { generation: base.generation, position });
-          lastError = null;
-          return;
-        } catch { /* If the checkpoint path is blocked, try a complete save. */ }
+          const stat = lstatSync(file);
+          if (stat.ino === base.stat.ino && stat.ctimeMs === base.stat.ctimeMs && stat.size === base.stat.size) {
+            writeAtomic(progressFile, { generation: base.generation, position });
+            lastError = null;
+            return;
+          }
+        } catch { /* Snapshot unavailable or checkpoint path blocked. Try a complete save. */ }
       }
       mkdirSync(path.dirname(file), { recursive: true });
       const snapshot = playback.session();
@@ -97,7 +119,7 @@ export function persistListeningSession(playback: Playback, file = sessionFile) 
       if (!closing && snapshot.ids.length >= 256) {
         const generation = randomUUID();
         writeAtomic(file, { ...snapshot, generation });
-        base = { generation, inode: statSync(file).ino, position: playback.sessionPositionReader() };
+        base = { generation, stat: lstatSync(file), saved: snapshot.position, position: playback.sessionPositionReader() };
       } else {
         writeAtomic(file, snapshot);
         if (base) {

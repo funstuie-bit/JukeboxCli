@@ -10,6 +10,10 @@ process.env.JUKEBOXCLI_HOME = profile;
 const { Playback } = await import(join(process.cwd(), "src/player/playback.ts"));
 const { persistListeningSession, readSession } = await import(join(process.cwd(), "src/player/session.ts"));
 
+// Pass 125 saves to include two periodic full snapshots during steady playback.
+const saves = Number(process.argv[2] ?? 25);
+assert(Number.isSafeInteger(saves) && saves > 0);
+
 function median(samples) {
   return samples.slice().sort((a, b) => a - b)[Math.floor(samples.length / 2)];
 }
@@ -28,7 +32,7 @@ async function measure(n) {
   const times = [], heapDeltas = [];
   const inodes = new Map();
   let bytes = 0;
-  for (let position = 1; position <= 25; position++) {
+  for (let position = 1; position <= saves; position++) {
     player.getState().position = position;
     player.emit("state", player.getState());
     const before = process.memoryUsage().heapUsed;
@@ -49,7 +53,7 @@ async function measure(n) {
   assert.deepEqual(readSession(file), player.session());
   saver.close();
   assert.deepEqual(readSession(file), player.session());
-  console.log({ tracks: n, medianMs: median(times), totalMs: times.reduce((a, b) => a + b, 0),
+  console.log({ tracks: n, saves, medianMs: median(times), totalMs: times.reduce((a, b) => a + b, 0),
     bytes, medianHeapDelta: median(heapDeltas) });
 }
 
