@@ -5,7 +5,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import { press, renderReady, act } from "./ink-input";
 import { StoreContext } from "../src/ui/store";
 import { makeStore } from "../scripts/fake-data";
-import { mouseEvents, mousePresses } from "../src/ui/mouse";
+import { mouseEvents, MouseDecoder } from "../src/ui/mouse";
 import { Discover } from "../src/ui/sections/Discover";
 import { trackFromUrl } from "../src/player/url";
 const fixture = vi.hoisted(() => ({ more: vi.fn(), browse: vi.fn(), videos: vi.fn(), suggest: vi.fn(async () => [] as string[]) }));
@@ -52,7 +52,7 @@ it("attaches continuation only on explicit play inside an opted-in collection", 
     await vi.waitFor(() => expect(view.lastFrame()).toContain("Inside album"));
     expect(store.playback.setContinuation).not.toHaveBeenCalled();
     await press(view, "A"); expect(store.playback.setContinuation).not.toHaveBeenCalled();
-    await press(view, "\r"); expect(store.playback.selectTrack).toHaveBeenCalledWith(song, [song]);
+    await press(view, "\r"); expect(store.playback.selectTrack).toHaveBeenCalledWith(song, [song], "audio");
     expect(store.playback.setContinuation).toHaveBeenCalledWith(enabled ? expect.any(Function) : undefined);
     view.unmount();
   }
@@ -67,7 +67,9 @@ it("opens actions by right click or keyboard without losing results, and plays v
   await press(view, "/"); await press(view, "album"); await press(view, "\r"); await press(view, "\r");
   await vi.waitFor(() => expect(view.lastFrame()).toContain("Video song"));
   const y = view.lastFrame()!.split("\n").findIndex(row => row.includes("Video song"));
-  await act(async () => { mouseEvents.emit("press", mousePresses(`\x1b[<2;3;${y + 1}M`)[0]); });
+  const [event] = new MouseDecoder().push(`\x1b[<2;3;${y + 1}M`);
+  expect(event).toMatchObject({ kind: "press", button: "right" });
+  await act(async () => { mouseEvents.emit("press", event); });
   expect(view.lastFrame()).toContain("Play video");
   expect(store.playback.selectTrack).not.toHaveBeenCalled();
   await press(view, "\x1b[B"); await press(view, "\r");
@@ -233,4 +235,45 @@ it("keeps header, search input, suggestions and status on separate rows when sea
   expect(lines[4]).not.toContain("[blade runner");
   expect(Math.max(...lines.map(stringWidth))).toBeLessThanOrEqual(100);
   view.unmount();
+});
+
+it("keeps the submitted query through a cancelled draft, then invalidates a pending page on Watch Later", async () => {
+  const { WatchLaterStore } = await import("../src/player/saved-lists");
+  const watchLater = WatchLaterStore.empty();
+  const pending = Promise.withResolvers<import("../src/sources/music").MusicPage>();
+  const more = vi.fn(() => pending.promise);
+  fixture.more.mockResolvedValueOnce({ title: "Results", items: [{ id: "two", title: "Second album", kind: "album" }], more });
+  const store = makeStore({ watchLater, contentWidth: 100 });
+  store.config.autoLoadMore = false;
+  const view = await renderReady(<StoreContext.Provider value={store}><Discover /></StoreContext.Provider>, 100);
+  for (const key of ["/", "submitted", "\r", "/", " draft", "\x1b"]) await press(view, key);
+  await vi.waitFor(() => expect(view.lastFrame()).not.toContain("Enter searches"));
+  await press(view, "L");
+  expect(view.lastFrame()).toContain("Second album");
+  expect(new SearchHistory().last(false)?.query).toBe("submitted");
+  await press(view, "L");
+  expect(more).toHaveBeenCalledOnce();
+  await press(view, "w");
+  await act(async () => { pending.resolve({ title: "Late results", items: [] }); });
+  expect(view.lastFrame()).toContain("Local Watch Later");
+  expect(view.lastFrame()).not.toContain("Late results");
+});
+
+it("updates queued badges when playback changes outside the video view", async () => {
+  const { Playback } = await import("../src/player/playback");
+  const { browseIcon } = await import("../src/ui/icons");
+  const track = trackFromUrl("https://www.youtube.com/watch?v=abcdefghijk");
+  fixture.videos.mockResolvedValueOnce({ title: "Videos", items: [{ id: "video", kind: "video", title: "Badge fixture", track }] });
+  const playback = new Playback(null);
+  const store = makeStore({ playback, contentWidth: 74 });
+  const view = await renderReady(<StoreContext.Provider value={store}><Discover videos /></StoreContext.Provider>);
+  await press(view, "fixture");
+  await press(view, "\r");
+  const queued = browseIcon("queued") + " Badge fixture";
+  expect(view.lastFrame()).not.toContain(queued);
+  await act(async () => { playback.enqueue(track, false); });
+  expect(view.lastFrame()).toContain(queued);
+  await act(async () => { await playback.stop(); });
+  expect(view.lastFrame()).not.toContain(queued);
+  playback.quit();
 });
