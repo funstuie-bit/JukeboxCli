@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Box, Text } from "ink";
 import { useActionInput as useInput } from "../hooks/useActionInput";
 import stringWidth from "string-width";
@@ -65,8 +65,11 @@ export function LyricsPanel({ width, height, active, expanded = false, onToggleE
   const currentWord = currentWords ? lyricIndex(currentWords, effectivePos) : -1;
   const dense = height < 9, rows = Math.max(0, height - (dense ? height >= 5 ? 4 : 3 : expanded ? 7 : 6));
   const inner = Math.max(2, width - 4);
-  const allRows = (synced ? lyrics.lines : (lyrics?.plain ?? []).map(text => ({ at: 0, text })))
-    .flatMap((line, i) => wrapLyric(line, i, inner - 2));
+  // Timing and scrolling select rows from the same cell-width layout.
+  const allRows = useMemo(() => {
+    const lines = synced ? lyrics.lines : (lyrics?.plain ?? []).map(text => ({ at: 0, text }));
+    return lines.flatMap((line, i) => wrapLyric(line, i, inner - 2));
+  }, [lyrics, synced, inner]);
   const maxStart = Math.max(0, allRows.length - rows);
   const focusWindow = expanded ? 5 : 2;
   const focusRows = allRows.filter(row => row.line >= Math.max(0, current - focusWindow) && row.line <= Math.max(0, current) + focusWindow);
