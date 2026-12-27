@@ -59,7 +59,6 @@ export function makeYoutube(input?: string): SourceAdapter {
           title: e.title,
           url: playlistUrlFromEntry(e),
           kind: "playlist" as const,
-          count: (e as unknown as Record<string, unknown>).n_entries as number | undefined,
         }));
     },
 

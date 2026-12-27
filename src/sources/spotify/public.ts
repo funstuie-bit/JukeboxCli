@@ -37,7 +37,7 @@ export type SpotifyLink =
 
 /** Parse a Spotify URL, URI, or bare id into a typed reference. */
 export function parseSpotifyInput(input: string): SpotifyLink {
-  const s = input.trim();
+  const s = input.trim().split(/[?#]/, 1)[0]!;
   const m = s.match(/(playlist|album|track|user)[/:]([A-Za-z0-9._-]+)/i);
   if (m?.[1] && m[2]) {
     const type = m[1].toLowerCase() as SpotifyLink["type"];

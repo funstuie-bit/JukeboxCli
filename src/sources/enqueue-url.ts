@@ -1,11 +1,10 @@
 // Resolve a pasted link into queue-ready tracks.
 
-import { enumerate } from "../ytdlp/ytdlp";
+import { enumerate, type YtEntry } from "../ytdlp/ytdlp";
 import { slugTitle } from "../util/format";
 import { ownerFromHandle } from "./handle";
 import { siteFromUrl } from "./detect";
 import type { SourceId } from "../library/types";
-import { SOURCE_LABELS } from "../library/types";
 import type { SourceTrack } from "./types";
 import { makeSpotify } from "./spotify/adapter";
 import { isSoundcloudTombstone } from "./soundcloud";
@@ -23,7 +22,9 @@ export function ownerFromTrackUrl(
 ): string | undefined {
   if (source !== "soundcloud") return undefined;
   try {
-    const seg = new URL(url).pathname.split("/").filter(Boolean)[0];
+    const parsed = new URL(url);
+    if (!/^(?:www\.|m\.)?soundcloud\.com$/.test(parsed.hostname)) return undefined;
+    const seg = parsed.pathname.split("/").filter(Boolean)[0];
     return seg ? ownerFromHandle(seg) : undefined;
   } catch {
     return undefined;
@@ -31,13 +32,7 @@ export function ownerFromTrackUrl(
 }
 
 function entryToTrack(
-  e: {
-    id: string;
-    title: string;
-    url?: string;
-    uploader?: string;
-    duration?: number;
-  },
+  e: YtEntry,
   source: SourceId,
   fallbackUrl: string,
   playlistTitle: string,
@@ -47,7 +42,7 @@ function entryToTrack(
   const downloadUrl =
     source === "youtube"
       ? youtubeVideoUrl(e.url ?? e.id)
-      : (e.url as string) ?? fallbackUrl;
+      : e.url ?? fallbackUrl;
 
   const title =
     e.title && !/^\d+$/.test(e.title)
@@ -87,9 +82,8 @@ export async function tracksFromUrl(
   if (source === "soundcloud") {
     entries = entries.filter((e) => !isSoundcloudTombstone(e));
   }
-  if (entries.length === 0) return [];
 
-  const site = source === "link" ? siteFromUrl(url) : undefined;
+  const owner = source === "link" ? siteFromUrl(url) : ownerFromTrackUrl(source, url);
   const playlistTitle =
     entries.length > 1 && col.title ? col.title : "Singles";
 
@@ -99,13 +93,9 @@ export async function tracksFromUrl(
       source,
       url,
       playlistTitle,
-      source === "link" ? site : ownerFromTrackUrl(source, url),
+      owner,
       // "Singles" is a synthetic bucket, not a feed, so it carries no order.
       playlistTitle === "Singles" ? undefined : i + 1,
     ),
   );
-}
-
-export function sourceLabel(source: SourceId): string {
-  return SOURCE_LABELS[source];
 }
