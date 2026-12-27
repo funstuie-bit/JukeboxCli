@@ -20,7 +20,12 @@ export function MouseRow({ children, active, onClick, onDrag, onContextMenu, mar
   const dragCallback = useRef(onDrag); dragCallback.current = onDrag;
   const contextCallback = useRef(onContextMenu); contextCallback.current = onContextMenu;
   useEffect(() => {
-    if (!active || (!allowDuringMenu && (rowMenu.menu || captureMode === "menu")) || config?.mouseMode !== "click" || (captureMode === "text" && !allowDuringText)) { setHovered(false); return; }
+    if (!active || captureMode === "busy" || config?.mouseMode !== "click" ||
+        (!allowDuringMenu && (rowMenu.menu || captureMode === "menu")) ||
+        (captureMode === "text" && !allowDuringText)) {
+      setHovered(false);
+      return;
+    }
     let dragging = false;
     let pending: number | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
