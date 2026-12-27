@@ -58,16 +58,6 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-function deferred<T>() {
-  let resolve!: (value: T | PromiseLike<T>) => void;
-  let reject!: (reason: unknown) => void;
-  const promise = new Promise<T>((done, fail) => {
-    resolve = done;
-    reject = fail;
-  });
-  return { promise, resolve, reject };
-}
-
 function input(source: SourceId, id: string, title = id, artist?: string): EnqueueInput {
   return {
     source,
@@ -613,7 +603,7 @@ describe("download queue pause/resume", () => {
   });
 
   it("settles a pause while tools are pending and ignores late readiness", async () => {
-    const ready = deferred<void>();
+    const ready = Promise.withResolvers<void>();
     const q = new DownloadQueue(defaultConfig, fakeLib, 2, () => ready.promise);
     const batch = ["a", "b", "c"].map(id => input("youtube", id));
     const download = vi.mocked(downloadTrack).mockClear();
@@ -629,7 +619,7 @@ describe("download queue pause/resume", () => {
   });
 
   it("finishes the batch before synchronous abort listeners can enqueue another track", async () => {
-    const ready = deferred<void>();
+    const ready = Promise.withResolvers<void>();
     const q = new DownloadQueue(defaultConfig, fakeLib, 1);
     const pending = input("youtube", "b");
     let added = 0;
@@ -651,8 +641,8 @@ describe("download queue pause/resume", () => {
   });
 
   it("honours a fast resume only after the previous worker releases its slot", async () => {
-    const ready = deferred<void>();
-    const stopped = deferred<{ status: "canceled" }>();
+    const ready = Promise.withResolvers<void>();
+    const stopped = Promise.withResolvers<{ status: "canceled" }>();
     const download = vi.mocked(downloadTrack).mockClear().mockImplementationOnce(() => {
       ready.resolve();
       return stopped.promise;
@@ -669,7 +659,7 @@ describe("download queue pause/resume", () => {
   });
 
   it("keeps canceled work canceled when an outstanding tool check fails", async () => {
-    const gate = deferred<void>();
+    const gate = Promise.withResolvers<void>();
     const q = new DownloadQueue(defaultConfig, fakeLib, 2, () => gate.promise);
     q.enqueue(["a", "b", "c"].map(id => input("youtube", id)));
     q.pauseAll();
@@ -1270,8 +1260,8 @@ describe("download queue tool gate", () => {
 describe("download queue source blocking (403)", () => {
   it("narrows to one concurrent start on a 403 and reopens after a success", async () => {
     vi.stubEnv("SOUNDCLI_BLOCKED_SCALE", "0");
-    const retry = deferred<void>();
-    const batch = deferred<void>();
+    const retry = Promise.withResolvers<void>();
+    const batch = Promise.withResolvers<void>();
     const starts: string[] = [];
     vi.mocked(downloadTrack).mockImplementation(async ({ url }) => {
       starts.push(url);
