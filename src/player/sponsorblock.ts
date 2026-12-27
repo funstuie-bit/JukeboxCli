@@ -92,7 +92,7 @@ export function createSponsorBlockClient(fetcher: typeof fetch = fetch, now = Da
       }
       if (!res.ok) return [];
       const data = await res.json();
-      const segments = parseSkipSegments(data);
+      const segments = parseSkipSegments(data).filter(segment => categories.includes(segment.category));
       if (cache.size >= 100) cache.delete(cache.keys().next().value!);
       cache.set(key, { expiresAt: now() + TTL, segments });
       return segments;

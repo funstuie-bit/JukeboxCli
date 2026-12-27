@@ -19,7 +19,6 @@ export function notificationCommand(
 ): { cmd: string; args: string[] } | null {
   const safeTitle = cleanText(title).slice(0, 120);
   const safeBody = cleanText(body).slice(0, 200);
-  if (!safeTitle) return null;
   if (platform === "darwin") {
     return {
       cmd: "osascript",
@@ -27,14 +26,14 @@ export function notificationCommand(
         "-e", "on run argv",
         "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
         "-e", "end run",
-        "--", safeTitle, safeBody || "JukeboxCli",
+        "--", safeTitle, safeBody,
       ],
     };
   }
   if (platform === "linux") {
     return {
       cmd: "notify-send",
-      args: ["--app-name=JukeboxCli", "--transient", "--", safeTitle, safeBody || "JukeboxCli"],
+      args: ["--app-name=JukeboxCli", "--transient", "--", safeTitle, safeBody],
     };
   }
   return null;

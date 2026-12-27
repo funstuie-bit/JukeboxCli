@@ -3,25 +3,28 @@ import { ffmpegPath } from "../bin/binaries";
 import type { CoverImage } from "./graphics";
 
 const images = new Map<string, Promise<CoverImage | null>>();
+function cachedImage(key: string, decode: () => Promise<CoverImage | null>) {
+  const cached = images.get(key);
+  if (cached) return cached;
+  const work = decode().catch(() => null);
+  if (images.size >= 12) images.delete(images.keys().next().value!);
+  images.set(key, work);
+  return work;
+}
+
 export type ArtworkFit = "cover" | "contain";
 /** Keep real image detail. Fit happens at placement, never by cropping the source. */
 export function loadCoverImage(source: string, maxSize = 1024): Promise<CoverImage | null> {
   const cacheKey = `${source}:${maxSize}`;
-  const cached = images.get(cacheKey); if (cached) return cached;
-  const work = (async () => {
-    try {
-      const { stdout } = await execa(ffmpegPath(), ["-nostdin", "-v", "error", "-i", source,
-        "-map", "0:v:0", "-frames:v", "1", "-vf", `scale=${maxSize}:${maxSize}:force_original_aspect_ratio=decrease`, "-pix_fmt", "rgb24",
-        "-f", "image2pipe", "-c:v", "png", "pipe:1"], { encoding: "buffer", timeout: 8000, maxBuffer: 5 * 1024 * 1024 });
-      const png = Buffer.from(stdout);
-      if (maxSize <= 480 && png.length > 740000) return null;
-      if (png.length < 24 || png.toString("hex", 0, 8) !== "89504e470d0a1a0a") return null;
-      return { png, width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
-    } catch { return null; }
-  })();
-  if (images.size >= 12) images.delete(images.keys().next().value!);
-  images.set(cacheKey, work);
-  return work;
+  return cachedImage(cacheKey, async () => {
+    const { stdout } = await execa(ffmpegPath(), ["-nostdin", "-v", "error", "-i", source,
+      "-map", "0:v:0", "-frames:v", "1", "-vf", `scale=${maxSize}:${maxSize}:force_original_aspect_ratio=decrease`, "-pix_fmt", "rgb24",
+      "-f", "image2pipe", "-c:v", "png", "pipe:1"], { encoding: "buffer", timeout: 8000, maxBuffer: 5 * 1024 * 1024 });
+    const png = Buffer.from(stdout);
+    if (maxSize <= 480 && png.length > 740000) return null;
+    if (png.length < 24 || png.toString("hex", 0, 8) !== "89504e470d0a1a0a") return null;
+    return { png, width: png.readUInt32BE(16), height: png.readUInt32BE(20) };
+  });
 }
 
 /** Encode a palette-reduced RGBA frame without losing its image-specific colours. */
@@ -91,23 +94,17 @@ export function loadSixelImage(
   fit: ArtworkFit = "cover",
 ): Promise<CoverImage | null> {
   const cacheKey = `sixel:${fit}:${source}:${width}x${height}`;
-  const cached = images.get(cacheKey); if (cached) return cached;
-  const work = (async () => {
-    try {
-      const { stdout } = await execa(ffmpegPath(), ["-nostdin", "-v", "error", "-i", source,
-        "-map", "0:v:0", "-frames:v", "1", "-vf",
-        `format=rgba,${artworkFilter(width, height, fit)}:color=black@0,split[a][b];` +
-        "[a]palettegen=stats_mode=single[palette];[b][palette]paletteuse=dither=sierra2_4a",
-        "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"],
-      { encoding: "buffer", timeout: 8000, maxBuffer: 8 * 1024 * 1024 });
-      const rgba = Buffer.from(stdout);
-      const sixel = encodeSixel(rgba, width, height);
-      return sixel ? { png: new Uint8Array(), width, height, sixel } : null;
-    } catch { return null; }
-  })();
-  if (images.size >= 12) images.delete(images.keys().next().value!);
-  images.set(cacheKey, work);
-  return work;
+  return cachedImage(cacheKey, async () => {
+    const { stdout } = await execa(ffmpegPath(), ["-nostdin", "-v", "error", "-i", source,
+      "-map", "0:v:0", "-frames:v", "1", "-vf",
+      `format=rgba,${artworkFilter(width, height, fit)}:color=black@0,split[a][b];` +
+      "[a]palettegen=stats_mode=single[palette];[b][palette]paletteuse=dither=sierra2_4a",
+      "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"],
+    { encoding: "buffer", timeout: 8000, maxBuffer: 8 * 1024 * 1024 });
+    const rgba = Buffer.from(stdout);
+    const sixel = encodeSixel(rgba, width, height);
+    return sixel ? { png: new Uint8Array(), width, height, sixel } : null;
+  });
 }
 
 /**
@@ -168,6 +165,7 @@ function entryFor(filePath: string): CacheEntry {
   if (!e || Date.now() - e.at > CACHE_TTL_MS) {
     e = { at: Date.now(), art: null, wave: null };
     cache.set(filePath, e);
+    trim();
   }
   return e;
 }
@@ -197,7 +195,6 @@ export async function loadCoverArt(
 ): Promise<CoverArt | null> {
   const e = entryFor(filePath);
   if (e.art && e.art.cols === cols && e.art.rows === rows && e.artFit === fit) return e.art;
-  // A different size or framing than cached: re-extract at selection changes.
   try {
     const px = rows * 2;
     const { stdout } = await execa(
@@ -212,7 +209,6 @@ export async function loadCoverArt(
         "0:v",
         "-frames:v",
         "1",
-        // Use the chosen framing, then fit the exact terminal pixel dimensions.
         "-vf",
         coverArtFilter(cols, rows, fit),
         "-f",
@@ -256,7 +252,6 @@ export async function loadCoverArt(
     };
     e.art = art;
     e.artFit = fit;
-    trim();
     return art;
   } catch {
     return null;
@@ -288,10 +283,7 @@ export async function loadWaveform(
         // Downsample first: RMS is amplitude, barely moved by 8kHz (~0.1dB on
         // a real track, invisible at waveform resolution), and it makes the
         // pass ~89x realtime so even a 10-minute track fits the timeout.
-        // Verified on the bundled ffmpeg: no asetnsrc filter exists (it was
-        // in an early draft and aborts the graph); `length=` on astats is
-        // ignored — readings arrive per codec frame (~20ms opus), which the
-        // bucketing below handles at any density. Output lands on stdout.
+        // astats emits one reading per codec frame, including silent frames.
         "-af",
         "aresample=8000," +
           "astats=metadata=1:reset=1," +
@@ -304,10 +296,9 @@ export async function loadWaveform(
     );
     const rms: number[] = [];
     for (const m of stdout.matchAll(
-      /lavfi\.astats\.Overall\.RMS_level=(-?[\d.]+)/g,
+      /lavfi\.astats\.Overall\.RMS_level=(-inf|-?[\d.]+)/g,
     )) {
-      const v = Number(m[1]);
-      // Silence prints "-inf" which Number() casts NaN; skip those frames.
+      const v = m[1] === "-inf" ? -120 : Number(m[1]);
       if (Number.isFinite(v)) rms.push(v);
     }
     if (rms.length < 4) return null;
@@ -326,10 +317,9 @@ export async function loadWaveform(
     }
     // Normalize to the track's own peak so quiet masters still show shape.
     const wave: Waveform = {
-      samples: samples.map((v) => Math.min(1, v / (max || 1))),
+      samples: samples.map((v) => Math.min(1, max > 0.06 ? v / max : v)),
     };
     e.wave = wave;
-    trim();
     return wave;
   } catch {
     return null;
