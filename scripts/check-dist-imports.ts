@@ -26,12 +26,23 @@ const pkg = JSON.parse(readFileSync("package.json", "utf8")) as {
 const declared = new Set(Object.keys(pkg.dependencies ?? {}));
 const builtins = new Set(builtinModules);
 
-const dist = ["dist/index.js", "dist/app.js", "dist/application.js"].map(file => readFileSync(file, "utf8")).join("\n");
+// Parse each file separately. Every emitted entry has its own shebang.
+// The CLI must remain usable when only its path helper and Node are available.
+const specifiers = new Set<string>();
+for (const file of ["dist/index.js", "dist/app.js", "dist/application.js"]) {
+  const imports = importedSpecifiers(readFileSync(file, "utf8"));
+  for (const spec of imports) {
+    specifiers.add(spec);
+    if (file !== "dist/application.js" && !spec.startsWith(".") && !spec.startsWith("node:") &&
+        !builtins.has(spec) && spec !== "env-paths") {
+      fail(`${file} loads ${spec} on the lightweight CLI path`);
+    }
+  }
+}
 for (const asset of ["main.mm", "Info.plist"]) {
   if (!existsSync(`dist/native/macos-visualizer/${asset}`)) fail(`optional Mac visualiser source missing from dist: ${asset}`);
 }
 if (!existsSync("dist/native/linux-visualizer/jukebox-capture.hpp")) fail("Linux capture source missing from dist");
-const specifiers = importedSpecifiers(dist);
 
 for (const spec of specifiers) {
   if (spec.startsWith(".") || spec.startsWith("node:")) continue;

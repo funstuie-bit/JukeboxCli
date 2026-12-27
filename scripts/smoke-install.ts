@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { execa } from "execa";
+import { HELP_TEXT } from "../src/cli/args";
 const root = path.resolve(import.meta.dirname, "..");
 const temp = await mkdtemp(path.join(tmpdir(), "jukeboxcli-install-check-"));
 const source = path.join(temp, "source checkout"), installHome = path.join(temp, "home"), prefix = path.join(installHome, ".local"), profile = path.join(temp, "profile");
@@ -29,12 +30,22 @@ const pkg = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
 const ui = path.join(prefix, "lib/node_modules/jukeboxcli/dist/application.js");
 await rename(ui, ui + ".hidden");
 try {
-  assert.equal((await execa(command, ["--version"], { env })).stdout.trim(), pkg.version);
-  assert.match((await execa(command, ["--help"], { env })).stdout, /--doctor/);
-  assert.equal((await execa(command, ["--bar"], { env })).stdout, "");
-  const status = await execa(command, ["--ctl", "status", "--json"], { env, reject: false });
-  assert.equal(status.exitCode, 1);
-  assert.deepEqual(JSON.parse(status.stdout), { running: false, state: "stopped" });
+  // Exercise the installed binary with pipes, preserving newlines and separating
+  // stdout (machine-readable responses) from stderr (diagnostics).
+  const check = async (args: string[], code: number, out: string, err = "") => {
+    const result = await execa(command, args, { env, stripFinalNewline: false, reject: false, timeout: 10000 });
+    assert.equal(result.exitCode, code, args.join(" "));
+    assert.equal(result.stdout, out);
+    assert.equal(result.stderr, err);
+  };
+  await check(["--version"], 0, pkg.version + "\n");
+  await check(["--format", "flac", "-v"], 0, pkg.version + "\n");
+  await check(["--help"], 0, HELP_TEXT + "\n");
+  await check(["-h"], 0, HELP_TEXT + "\n");
+  await check(["--bar"], 0, "\n");
+  await check(["--ctl", "status", "--json"], 1, '{"running":false,"state":"stopped"}\n');
+  await check(["--ctl", "next"], 1, "", "JukeboxCli is not running.\n");
+  await check(["--bad"], 1, "", `unknown argument: --bad\n\n${HELP_TEXT}\n`);
 } finally {
   await rename(ui + ".hidden", ui);
 }
