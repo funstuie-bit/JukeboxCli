@@ -15,7 +15,10 @@ vi.mock("../src/library/convert", async importOriginal => ({
   convertTracks: vi.fn(),
 }));
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.mocked(convertTracks).mockReset();
+  vi.restoreAllMocks();
+});
 
 function download(filePath: string, id = path.basename(filePath)): Track {
   return { id, title: id, source: "youtube", sourceTrackId: id, filePath, addedAt: "2026-01-01" };
@@ -91,7 +94,7 @@ it("stops conversion on unmount and holds the lock until the current file finish
   const convert = vi.mocked(convertTracks).mockReturnValueOnce(run);
   const first = await openSetting(store, "Convert library");
   await press(first, "\r");
-  expect(store.setCaptureMode).toHaveBeenLastCalledWith("text");
+  expect(store.setCaptureMode).toHaveBeenLastCalledWith("busy");
   const [tracks, , options] = convert.mock.calls[0]!;
   expect(tracks).toEqual([song]);
   expect(options?.shouldStop?.()).toBe(false);
@@ -107,4 +110,34 @@ it("stops conversion on unmount and holds the lock until the current file finish
   await press(second, "\r");
   expect(convert).toHaveBeenCalledTimes(2);
   expect(second.lastFrame()).toContain("operation interrupted");
+});
+
+it("keeps conversion locked after Escape until the current file finishes", async () => {
+  const store = makeStore({ library: makeFakeLibrary([download("song.flac")]), setCaptureMode: vi.fn() });
+  let finish!: (result: ConvertResult) => void;
+  const run = new Promise<ConvertResult>(resolve => { finish = resolve; });
+  const convert = vi.mocked(convertTracks).mockReturnValueOnce(run);
+  const view = await openSetting(store, "Convert library");
+  await press(view, "\r");
+  await press(view, "\x1b");
+  await vi.waitFor(() => expect(convert.mock.calls[0]![2]?.shouldStop?.()).toBe(true));
+  expect(store.setCaptureMode).toHaveBeenLastCalledWith("busy");
+  await act(async () => finish({ converted: 1, failed: [], stopped: true, missingEncoder: false }));
+  expect(store.setCaptureMode).toHaveBeenLastCalledWith("picker");
+});
+
+it("locks navigation during wipe and releases it on a playback failure", async () => {
+  const store = makeStore({ library: makeFakeLibrary([]), setCaptureMode: vi.fn() });
+  store.queue.clearAll = vi.fn();
+  let fail!: (reason: Error) => void;
+  const stopping = new Promise<void>((_, reject) => { fail = reject; });
+  store.playback.stop = vi.fn(() => stopping);
+  const view = await openSetting(store, "Wipe all");
+  await press(view, "\x1b[B");
+  await press(view, "\r");
+  expect(store.playback.stop).toHaveBeenCalledOnce();
+  expect(store.setCaptureMode).toHaveBeenLastCalledWith("busy");
+  await act(async () => fail(new Error("fixture")));
+  expect(store.setCaptureMode).toHaveBeenLastCalledWith("none");
+  expect(view.lastFrame()).toContain("operation interrupted");
 });
