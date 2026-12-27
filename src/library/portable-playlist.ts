@@ -2,6 +2,7 @@ import { promises as fs, constants } from "node:fs";
 import path from "node:path";
 import { isHttpUrl, isStream, type PlayableTrack } from "../player/media";
 import { trackFromUrl } from "../player/url";
+import { mapLimit } from "../util/map-limit";
 import type { Track } from "./types";
 
 const MAX_BYTES = 2 * 1024 * 1024;
@@ -58,12 +59,14 @@ export function decodePlaylist(raw: string, tracks: readonly Track[], root: stri
     }
   }
   if (entries.length > MAX_TRACKS) throw new Error("Maximum 10,000 playlist entries");
-  const byPath = new Map(tracks.map(t => [path.resolve(t.filePath), t]));
+  let byPath: Map<string, Track> | undefined;
   const result: PlaylistPreview = { tracks: [], missing: 0, invalid: 0, total: entries.length };
   for (const rawEntry of entries) {
     if (!rawEntry || typeof rawEntry !== "object") { result.invalid++; continue; }
     const e = rawEntry as Record<string, unknown>;
     if (e.kind === "local" && typeof e.path === "string" && relativeAudio(e.path)) {
+      // Stream-only playlists need no local path index.
+      byPath ??= new Map(tracks.map(t => [path.resolve(t.filePath), t]));
       const track = byPath.get(path.resolve(root, e.path));
       if (track) result.tracks.push(track); else result.missing++;
     } else if (e.kind === "stream" && isHttpUrl(e.url) && (e.type === undefined || ["radio", "direct", "extractor"].includes(String(e.type)))) {
@@ -85,12 +88,12 @@ export async function readPlaylist(file: string, tracks: readonly Track[], root:
     const buffer = Buffer.alloc(MAX_BYTES + 1);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
     const result = decodePlaylist(buffer.subarray(0, bytesRead).toString("utf8"), tracks, root);
-    const available: PlayableTrack[] = [];
-    for (const track of result.tracks) {
-      if (isStream(track) || await fs.stat(track.filePath).then(s => s.isFile()).catch(() => false)) available.push(track);
-      else result.missing++;
-    }
-    return { ...result, tracks: available };
+    if (result.tracks.every(isStream)) return result;
+    const present = await mapLimit(result.tracks, 16, async track =>
+      isStream(track) || fs.stat(track.filePath).then(s => s.isFile()).catch(() => false),
+    );
+    const available = result.tracks.filter((_, i) => present[i]);
+    return { ...result, tracks: available, missing: result.missing + (result.tracks.length - available.length) };
   } finally { await handle.close(); }
 }
 

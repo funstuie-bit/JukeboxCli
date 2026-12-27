@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { paths } from "../src/config/paths";
@@ -42,4 +42,65 @@ it("writes private files exclusively and reads the result", async () => {
   await expect(writePlaylist(file, [], "/music")).rejects.toThrow();
   expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
   expect((await readPlaylist(file, [], "/music")).missing).toBe(1);
+});
+
+it("doesn't inspect local paths when previewing streams", async () => {
+  await fs.mkdir(paths.temp, { recursive: true });
+  const file = path.join(paths.temp, "streams.m3u");
+  const stream = trackFromUrl("https://example.invalid/channel", true);
+  await writePlaylist(file, [stream, stream], paths.temp);
+  const local = { ...track(paths.temp), get filePath(): string { throw new Error("unexpected local lookup"); } };
+  const preview = await readPlaylist(file, [local], paths.temp);
+  expect(preview.tracks.map(t => t.id)).toEqual([stream.id, stream.id]);
+  expect(preview).toMatchObject({ missing: 0, invalid: 0, total: 2 });
+});
+
+it("bounds file checks and preserves mixed order and duplicates across a failed read", async () => {
+  const root = paths.temp;
+  await fs.mkdir(root, { recursive: true });
+  const file = path.join(root, "mixed.json");
+  const local = Array.from({ length: 32 }, (_, i) => ({
+    ...track(root), id: String(i), filePath: path.join(root, i + ".flac"),
+  }));
+  const stream = trackFromUrl("https://example.invalid/channel", true);
+  await writePlaylist(file, [local[0]!, stream, ...local, local[1]!], root);
+  const regular = await fs.stat(file), directory = await fs.stat(root);
+  const stat = vi.spyOn(fs, "stat");
+  let active = 0, peak = 0;
+  stat.mockImplementation(async pathName => {
+    peak = Math.max(peak, ++active);
+    try {
+      const base = path.basename(String(pathName));
+      // Let every active worker start, and finish the first song last.
+      await new Promise(resolve => setTimeout(resolve, base === "0.flac" ? 10 : 0));
+      if (base === "2.flac") throw Object.assign(new Error("offline"), { code: "EIO" });
+      return base === "3.flac" ? directory : regular;
+    } finally {
+      active--;
+    }
+  });
+  try {
+    // Simulate a separate library miss for the last track.
+    const preview = await readPlaylist(file, local.slice(0, -1), root);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(16);
+    expect(active).toBe(0);
+    expect(stat).toHaveBeenCalledTimes(33);
+    expect(preview).toMatchObject({ missing: 3, invalid: 0, total: 35 });
+    expect(preview.tracks.map(t => t.id)).toEqual([
+      "0", stream.id, "0", "1", ...local.slice(4, -1).map(t => t.id), "1",
+    ]);
+  } finally {
+    stat.mockRestore();
+  }
+});
+
+it("checks the playlist file before inspecting any local tracks", async () => {
+  await fs.mkdir(paths.temp, { recursive: true });
+  const file = path.join(paths.temp, "original.m3u");
+  const link = path.join(paths.temp, "linked.m3u");
+  await writePlaylist(file, [], paths.temp);
+  await fs.symlink(file, link);
+  await expect(readPlaylist(link, [], paths.temp)).rejects.toThrow();
+  await expect(readPlaylist(paths.temp, [], paths.temp)).rejects.toThrow();
 });
