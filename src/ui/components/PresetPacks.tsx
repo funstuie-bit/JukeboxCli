@@ -3,31 +3,38 @@ import { Box, Text } from "ink";
 import { PresetImport } from "./PresetImport";
 import { listImportedPacks, type ImportedPack } from "../../player/import-preset-pack";
 import { SelectField } from "./FormHelpers";
-import { creamInstalled, installCreamPack, downloadedPackInstalled, installPresetPack, DOWNLOADABLE_PACKS, type DownloadablePack, PRESET_PACKS, presetPackLabel, type PresetPack } from "../../player/linux-preset-packs";
+import { downloadedPackInstalled, installPresetPack, DOWNLOADABLE_PACKS, type DownloadablePack, PRESET_PACKS, presetPackLabel, type PresetPack } from "../../player/linux-preset-packs";
 
 export function PresetPacks({ selected, focused, onSelect, onBack, onTextMode = () => {} }: {
   selected: PresetPack; focused: boolean; onSelect: (pack: PresetPack) => void; onBack: () => void; onTextMode?: (text: boolean) => void;
 }) {
-  const [installed, setInstalled] = useState(false);
+  const [installed, setInstalled] = useState(new Set<DownloadablePack>());
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState<DownloadablePack | null>(null);
-  const [extras, setExtras] = useState<DownloadablePack[]>([]);
   const [imports, setImports] = useState<ImportedPack[]>([]);
   const [importing, setImporting] = useState(false);
   const [status, setStatus] = useState("");
   const guard = useRef(false);
-  useEffect(() => { let active = true; void creamInstalled().then(value => { if (active) { setInstalled(value); setLoading(false); } }); return () => { active = false; }; }, []);
-
-  useEffect(() => { void listImportedPacks().then(setImports); void Promise.all(DOWNLOADABLE_PACKS.filter(p => p !== "cream-of-the-crop").map(async p => await downloadedPackInstalled(p) ? p : null)).then(p => setExtras(p.filter(v => v !== null))); }, []);
+  useEffect(() => {
+    let active = true;
+    void listImportedPacks().then(packs => { if (active) setImports(packs); });
+    void Promise.all(DOWNLOADABLE_PACKS.map(async p => await downloadedPackInstalled(p) ? p : null))
+      .then(packs => {
+        if (!active) return;
+        setInstalled(new Set(packs.filter(p => p !== null)));
+        setLoading(false);
+      });
+    return () => { active = false; };
+  }, []);
   const download = async () => {
     if (!confirm) return;
     const pack = confirm;
     if (guard.current) return;
     guard.current = true; setBusy(true);
     try {
-      if (pack === "cream-of-the-crop") { await installCreamPack(setStatus); setInstalled(true); }
-      else { await installPresetPack(pack, setStatus); setExtras(previous => [...previous, pack]); }
+      await installPresetPack(pack, setStatus);
+      setInstalled(previous => new Set(previous).add(pack));
       onSelect(pack);
       setStatus(`${presetPackLabel(pack)} installed and selected. Close fullscreen, then press F again.`);
     } catch (error) { setStatus(error instanceof Error ? error.message : String(error)); }
@@ -43,17 +50,15 @@ export function PresetPacks({ selected, focused, onSelect, onBack, onTextMode = 
       confirm ? <SelectField key="confirm" focused={focused} title={`Download ${presetPackLabel(confirm)} and textures (${confirm === "cream-of-the-crop" ? "~14 MB download, ~140 MB disk" : confirm === "en-d" ? "~6 MB download" : "~4 MB download"})?`}
         options={[{ label: "Back", value: "back" }, { label: "Download and select", value: "download" }]}
         onSelect={value => { if (value === "download") void download(); else setConfirm(null); }} onCancel={() => setConfirm(null)} /> :
-        <SelectField key={`packs-${installed}-${selected}`} focused={focused} title="MilkDrop packs"
+        <SelectField key={`packs-${installed.size}-${selected}`} focused={focused} title="MilkDrop packs"
           options={[
-            ...PRESET_PACKS.filter(p => p === "classic" || ((p === "combined" || p === "cream-of-the-crop") && installed) || extras.includes(p as DownloadablePack)).map(p => ({ label: `${presetPackLabel(p)}${p === selected ? " · selected" : ""}`, value: p })),
-            ...(!installed ? [{ label: "Download Cream of the Crop…", value: "download" }] : []),
-            ...DOWNLOADABLE_PACKS.filter(p => p !== "cream-of-the-crop" && !extras.includes(p)).map(p => ({ label: `Download ${presetPackLabel(p)}…`, value: `download:${p}` })),
+            ...PRESET_PACKS.filter(p => p === "classic" || installed.has(p === "combined" ? "cream-of-the-crop" : p)).map(p => ({ label: `${presetPackLabel(p)}${p === selected ? " · selected" : ""}`, value: p })),
+            ...DOWNLOADABLE_PACKS.filter(p => !installed.has(p)).map(p => ({ label: `Download ${presetPackLabel(p)}…`, value: `download:${p}` })),
             ...imports.map(p => ({ label: `${p.name}${p.id === selected ? " · selected" : ""}`, value: p.id })),
             { label: "Import ZIP or folder…", value: "import" },
             { label: "Back", value: "back" },
           ]} onSelect={value => {
-            if (value === "download") setConfirm("cream-of-the-crop");
-            else if (value.startsWith("download:")) setConfirm(value.slice(9) as DownloadablePack);
+            if (value.startsWith("download:")) setConfirm(value.slice(9) as DownloadablePack);
             else if (value === "import") setImporting(true);
             else if (value === "back") onBack();
             else { onSelect(value as PresetPack); setStatus("Selected. Close any open fullscreen window, then press F again."); }

@@ -5,6 +5,7 @@ import { renderReady, act } from "./ink-input";
 import { ThemeProvider } from "@inkjs/ui";
 import { uiTheme } from "../src/ui/theme";
 import { mouseEvents } from "../src/ui/mouse";
+import { saveLocalLrc } from "../src/player/lyrics";
 import { App } from "../src/ui/App";
 import { readSession, sessionFile } from "../src/player/session";
 import { rmSync } from "node:fs";
@@ -49,7 +50,7 @@ vi.mock("../src/player/art", () => ({
 }));
 vi.mock("../src/player/lyrics", async importOriginal => {
   const actual = await importOriginal<typeof import("../src/player/lyrics")>();
-  return { ...actual, loadLyrics: actual.createLyricsService({ spacing: 0, fetcher: async (input, init) => {
+  return { ...actual, saveLocalLrc: vi.fn(async () => "fixture.lrc"), loadLyrics: actual.createLyricsService({ spacing: 0, fetcher: async (input, init) => {
     const url = new URL(String(input)), params = url.searchParams;
     if (params.get("q") === "slow") return new Promise<Response>((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(Error("Cancelled")), { once: true }));
     if (url.hostname === "api.lyrics.ovh") return Response.json({ lyrics: "Other provider fixture" });
@@ -375,6 +376,9 @@ describe("App player workflow", () => {
     await press(view, "\u001b[B"); await press(view, "x");
     expect(view.lastFrame()).toContain("Line-synced · browsing");
     await press(view, "f"); expect(view.lastFrame()).toContain("following playback");
+    await press(view, "s");
+    expect(saveLocalLrc).toHaveBeenCalledOnce();
+    expect(view.lastFrame()).toContain("shuffle off");
     Object.defineProperty(view.stdout, "columns", { configurable: true, value: 60 });
     Object.defineProperty(view.stdout, "rows", { configurable: true, value: 18 });
     view.stdout.emit("resize"); await tick();

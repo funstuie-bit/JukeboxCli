@@ -27,7 +27,6 @@ export function ThemeEditor({ focused, onBack }: { focused: boolean; onBack: () 
     if (row === 3) setDraft(d => ({ ...d, highContrast: !d.highContrast }));
     if (row === 4) setDraft(d => ({ ...d, accent: cycle(accents, d.accent, delta) }));
     if (row === 5) setDraft({ theme: config.playerTheme, ...validAppearance({}) });
-    if (row === 6) { const { theme, ...appearance } = draft; setConfig({ ...config, playerTheme: theme, appearance }); onBack(); }
   };
   useInput((input, key) => {
     if (editingAccent) { if (key.escape) { setEditingAccent(false); setError(""); } return; }
@@ -35,6 +34,11 @@ export function ThemeEditor({ focused, onBack }: { focused: boolean; onBack: () 
     if (input === "#" && row === 4) { setEditingAccent(true); return; }
     if (key.upArrow) setRow(r => Math.max(0, r - 1));
     else if (key.downArrow) setRow(r => Math.min(6, r + 1));
+    else if (key.return && row === 6) {
+      const { theme, ...appearance } = draft;
+      setConfig({ ...config, playerTheme: theme, appearance });
+      onBack();
+    }
     else if (key.return || key.rightArrow || input === "+") change(1);
     else if (key.leftArrow || input === "-") change(-1);
   }, { isActive: focused });

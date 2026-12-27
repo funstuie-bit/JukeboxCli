@@ -42,7 +42,7 @@ export function PortablePlaylist({ mode, tracks, focused, onBack }: {
     <Text wrap="truncate-end">JSON / M3U · local paths are relative to your music folder.</Text>
     <Text color={COLOR.warn} wrap="truncate-end">Exports include track names and full stream URLs. Review before sharing.</Text>
     {!preview && !done ? <TextField isDisabled={!focused || busy} placeholder="Full playlist filename…" onSubmit={v => { void submit(v); }} /> : null}
-    {preview ? <>
+    {preview && !done ? <>
       <Text>{preview.tracks.length}/{preview.total} available · {preview.missing} missing · {preview.invalid} unsupported</Text>
       <Text color={COLOR.alt}>A Append · P Queue next · missing/unsupported entries are skipped</Text>
       {preview.tracks.slice(0, Math.max(0, listRows - 8)).map((t, i) => <Text key={i} wrap="truncate-end">{i + 1}. {cleanText(t.title)}</Text>)}

@@ -117,7 +117,6 @@ export async function flattenPack(presetSource: string, textureSource: string, d
 }
 
 let installing: Promise<void> | undefined;
-export function installCreamPack(progress: (message: string) => void = () => {}): Promise<void> { return installPresetPack("cream-of-the-crop", progress); }
 export function installPresetPack(pack: DownloadablePack, progress: (message: string) => void = () => {}): Promise<void> {
   if (process.platform !== "linux") return Promise.reject(Error("This preset installer currently supports Linux only."));
   if (installing) return Promise.reject(Error("Another preset download is already running."));

@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { createHash } from "node:crypto";
-import { creamInstalled, downloadVerified, flattenPack, PACK_SOURCES, preparePresetPack, installCreamPack } from "../src/player/linux-preset-packs";
+import { creamInstalled, downloadVerified, flattenPack, PACK_SOURCES, preparePresetPack, installPresetPack } from "../src/player/linux-preset-packs";
 import { paths } from "../src/config/paths";
 
 const temp = () => fs.mkdtemp(path.join(os.tmpdir(), "jukeboxcli-packs-"));
@@ -80,7 +80,7 @@ describe("optional Linux preset packs", () => {
     await fs.unlink(path.join(dir, "presets", "texture.jpg"));
     const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("corrupt"));
     try {
-      await expect(installCreamPack()).rejects.toThrow("checksum");
+      await expect(installPresetPack("cream-of-the-crop")).rejects.toThrow("checksum");
       expect(await fs.readFile(path.join(dir, "presets", "test.milk"), "utf8")).toBe("fixture");
       expect((await fs.readdir(base)).filter(n => n.startsWith(".install-"))).toEqual([]);
     } finally { fetcher.mockRestore(); }
