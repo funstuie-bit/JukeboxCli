@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { execa } from "execa";
-import { binDir } from "../config/paths";
+import { binDir, paths } from "../config/paths";
 import { findOnPath } from "../util/exec";
 import { fetchResilient, USER_AGENT, type FetchImpl } from "../util/net";
 import { ytDlpProvider, type YtDlpProvider } from "./ytdlp-policy";
@@ -129,6 +129,48 @@ async function probeBinary(dest: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+// Running --version can unpack an entire standalone build. Only reuse a
+// successful startup check for an unchanged native executable. Scripts and
+// zipapps may depend on a separately updated interpreter, so always run them.
+async function nativeIdentity(file: string): Promise<string | undefined> {
+  try {
+    const stat = await fs.stat(file, { bigint: true });
+    if (!stat.isFile()) return;
+    const handle = await fs.open(file, "r");
+    try {
+      const header = Buffer.alloc(4);
+      if ((await handle.read(header, 0, 4, 0)).bytesRead !== 4) return;
+      // ELF, 64-bit Mach-O or universal Mach-O.
+      if (![0x7f454c46, 0xcffaedfe, 0xcafebabe, 0xcafebabf].includes(header.readUInt32BE())) return;
+    } finally {
+      await handle.close();
+    }
+    return [path.resolve(file), stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs, stat.mode].join(":");
+  } catch { return; } // Unreadable executable or metadata: fall back to the live probe.
+}
+
+async function startupProbe(file: string): Promise<boolean> {
+  const identity = await nativeIdentity(file);
+  if (!identity) return probeBinary(file);
+  const cache = path.join(paths.cache, "system-ytdlp-probe.json");
+  try {
+    const saved = JSON.parse(await fs.readFile(cache, "utf8"));
+    const age = Date.now() - saved.checkedAt;
+    if (saved.identity === identity && age >= 0 && age < 15 * 60_000) return true;
+  } catch { /* No usable previous check. */ }
+
+  if (!await probeBinary(file)) return false;
+  if (identity === await nativeIdentity(file)) {
+    try {
+      await fs.mkdir(paths.cache, { recursive: true });
+      const tmp = `${cache}.${process.pid}.tmp`;
+      await fs.writeFile(tmp, JSON.stringify({ identity, checkedAt: Date.now() }), { mode: 0o600 });
+      await fs.rename(tmp, cache);
+    } catch { /* A failed cache write must not block startup. */ }
+  }
+  return true;
 }
 
 /**
@@ -260,7 +302,9 @@ export function ensureYtDlp(onStatus?: (msg: string) => void, channel: YtDlpChan
 async function doEnsure(onStatus?: (msg: string) => void, channel: YtDlpChannel = "stable", provider?: YtDlpProvider): Promise<string> {
   if (resolvedYtDlp) return resolvedYtDlp;
   if (ytDlpProvider(provider) === "system") {
-    const system = await detectSystemYtDlp();
+    // Resolve PATH and check execute permission on every launch. Only the
+    // system-provider boot path can use the cached check.
+    const system = await detectSystemYtDlp(findOnPath, startupProbe);
     if (!system) throw new Error("System yt-dlp is missing. Install it with your package manager (on Mac: brew install yt-dlp).");
     resolvedYtDlp = system;
     return system;
