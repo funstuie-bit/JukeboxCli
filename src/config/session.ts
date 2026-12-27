@@ -13,6 +13,8 @@ export class ConfigSession {
 
   get(): Config { return { ...this.effective }; }
 
+  flush(): Promise<void> { return this.writing; }
+
   save(next: Config): Promise<void> {
     // Callers pass the whole visible config. Save only fields they changed,
     // not unchanged CLI values carried along by object spreading.
