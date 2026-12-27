@@ -1,3 +1,4 @@
+import { replaceDirectory } from "./replace-directory";
 import { promises as fs, createReadStream, createWriteStream } from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -150,12 +151,7 @@ export async function installMacVisualizer(progress: (message: string) => void =
     await execa("/usr/bin/codesign", ["--force", "--sign", "-", dylib]);
     await execa("/usr/bin/codesign", ["--force", "--sign", "-", path.dirname(contents)]);
     await execa(executable, ["--check"], { timeout: 15_000 });
-    const previous = path.join(stage, "previous");
-    let backedUp = false;
-    try { await fs.rename(p.current, previous); backedUp = true; }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    try { await fs.rename(payload, p.current); }
-    catch (error) { if (backedUp) await fs.rename(previous, p.current); throw error; }
+    await replaceDirectory(payload, p.current);
     progress("Installed: projectM + Cream of the Crop + MilkDrop textures. Play music, then press F in Now Playing. macOS may ask for audio-recording permission.");
   } finally {
     try { if (stage) await fs.rm(stage, { recursive: true, force: true }); }
