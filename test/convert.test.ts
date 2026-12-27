@@ -110,7 +110,6 @@ describe("convert: runs", () => {
     expect(converted).toEqual([
       { id: "t-a.opus", newPath: path.join(dir, "a.mp3") },
     ]);
-    // New file in place, old file gone, no .tmp left behind.
     expect(await fs.readFile(path.join(dir, "a.mp3"), "utf8")).toBe(
       "new-bytes",
     );
@@ -165,22 +164,19 @@ describe("convert: runs", () => {
     const tracks = [trackAt(path.join(dir, "a.opus")), trackAt(path.join(dir, "b.opus"))];
     // Both originals exist on disk: the untouched one must survive the stop.
     for (const t of tracks) await fs.writeFile(t.filePath, "orig");
-    let stopped = false;
     let calls = 0;
     const exec: ConvertExec = async (_file, args) => {
       calls++;
       await fs.writeFile(args[args.length - 1]!, "x");
-      if (calls >= 1) stopped = true;
       return { ok: true, errText: "" };
     };
     const res = await convertTracks(tracks, "mp3", {
       exec,
-      shouldStop: () => stopped,
+      shouldStop: () => calls > 0,
     });
     expect(calls).toBe(1);
     expect(res.stopped).toBe(true);
     expect(res.converted).toBe(1);
-    // The untouched original is still there.
     expect(await fs.stat(tracks[1]!.filePath)).toBeTruthy();
   });
 });

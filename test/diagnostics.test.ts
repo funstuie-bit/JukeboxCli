@@ -9,8 +9,10 @@ it("redacts URLs, credentials, paths, emails and terminal escapes", () => {
 });
 it("serialises and bounds logs, exports privately without overwriting", async () => {
   await Promise.all([logEvent("player", "Playback disconnected"), logEvent("download", "HTTP 403 https://example.com/private")]);
-  expect(await diagnosticReport()).toContain("Playback disconnected");
-  expect(await diagnosticReport()).not.toContain("example.com");
+  const report = await diagnosticReport();
+  expect(report).toContain("Playback disconnected");
+  expect(report).toContain("HTTP 403");
+  expect(report).not.toContain("example.com");
   await fs.writeFile(sessionLogFile, "x".repeat(300000));
   await logEvent("app", "After rotation");
   expect((await fs.stat(sessionLogFile)).size).toBeLessThan(1000);
