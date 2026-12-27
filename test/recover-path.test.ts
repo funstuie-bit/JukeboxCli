@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { promises as fs } from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { tempDir } from "./temp-dir";
 import {
   findDownloadedFile,
   mangledNameToRegex,
@@ -40,122 +40,86 @@ describe("Windows filename recovery", () => {
   it.runIf(win32)(
     "recovers the single matching file in the directory",
     async () => {
-      const dir = await fs.mkdtemp(path.join(os.tmpdir(), "soundcli-rec-"));
-      try {
-        const real = path.join(dir, "song é mix.opus");
-        await fs.writeFile(real, "x");
-        const got = await findDownloadedFile(path.join(dir, "song ? mix.opus"));
-        expect(got).toBe(real);
-      } finally {
-        await fs.rm(dir, { recursive: true, force: true });
-      }
+      const dir = await tempDir();
+      const real = path.join(dir, "song é mix.opus");
+      await fs.writeFile(real, "x");
+      const got = await findDownloadedFile(path.join(dir, "song ? mix.opus"));
+      expect(got).toBe(real);
     },
   );
 
   it.runIf(win32)("refuses when more than one file matches", async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "soundcli-rec-"));
-    try {
-      await fs.writeFile(path.join(dir, "song a.opus"), "x");
-      await fs.writeFile(path.join(dir, "song b.opus"), "x");
-      const got = await findDownloadedFile(path.join(dir, "song ?.opus"));
-      expect(got).toBe(undefined);
-    } finally {
-      await fs.rm(dir, { recursive: true, force: true });
-    }
+    const dir = await tempDir();
+    await fs.writeFile(path.join(dir, "song a.opus"), "x");
+    await fs.writeFile(path.join(dir, "song b.opus"), "x");
+    const got = await findDownloadedFile(path.join(dir, "song ?.opus"));
+    expect(got).toBe(undefined);
   });
 });
 
 describe("findDownloadedFile", () => {
   it("returns the exact path when the file is right where reported", async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "soundcli-find-"));
-    try {
-      const real = path.join(dir, "Artist - Song.opus");
-      await fs.writeFile(real, "x");
-      expect(await findDownloadedFile(real)).toBe(real);
-    } finally {
-      await fs.rm(dir, { recursive: true, force: true });
-    }
+    const dir = await tempDir();
+    const real = path.join(dir, "Artist - Song.opus");
+    await fs.writeFile(real, "x");
+    expect(await findDownloadedFile(real)).toBe(real);
   });
 
   it("recovers the same stem under a different audio extension (-x mismatch)", async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "soundcli-find-"));
-    try {
-      const real = path.join(dir, "Artist - Song.opus");
-      await fs.writeFile(real, "x");
-      // yt-dlp printed the pre-extraction container extension.
-      const got = await findDownloadedFile(path.join(dir, "Artist - Song.m4a"));
-      expect(got).toBe(real);
-    } finally {
-      await fs.rm(dir, { recursive: true, force: true });
-    }
+    const dir = await tempDir();
+    const real = path.join(dir, "Artist - Song.opus");
+    await fs.writeFile(real, "x");
+    // yt-dlp printed the pre-extraction container extension.
+    const got = await findDownloadedFile(path.join(dir, "Artist - Song.m4a"));
+    expect(got).toBe(real);
   });
 
   it("ignores non-audio siblings with the same stem", async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "soundcli-find-"));
-    try {
-      await fs.writeFile(path.join(dir, "Artist - Song.jpg"), "x"); // thumbnail
-      const got = await findDownloadedFile(path.join(dir, "Artist - Song.m4a"));
-      expect(got).toBe(undefined);
-    } finally {
-      await fs.rm(dir, { recursive: true, force: true });
-    }
+    const dir = await tempDir();
+    await fs.writeFile(path.join(dir, "Artist - Song.jpg"), "x"); // thumbnail
+    const got = await findDownloadedFile(path.join(dir, "Artist - Song.m4a"));
+    expect(got).toBe(undefined);
   });
 
   it("refuses when two audio files share the stem (never mis-assign)", async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "soundcli-find-"));
-    try {
-      await fs.writeFile(path.join(dir, "Song.opus"), "x");
-      await fs.writeFile(path.join(dir, "Song.mp3"), "x");
-      const got = await findDownloadedFile(path.join(dir, "Song.m4a"));
-      expect(got).toBe(undefined);
-    } finally {
-      await fs.rm(dir, { recursive: true, force: true });
-    }
+    const dir = await tempDir();
+    await fs.writeFile(path.join(dir, "Song.opus"), "x");
+    await fs.writeFile(path.join(dir, "Song.mp3"), "x");
+    const got = await findDownloadedFile(path.join(dir, "Song.m4a"));
+    expect(got).toBe(undefined);
   });
 
   it("returns undefined when nothing matches", async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "soundcli-find-"));
-    try {
-      const got = await findDownloadedFile(path.join(dir, "Missing.opus"));
-      expect(got).toBe(undefined);
-    } finally {
-      await fs.rm(dir, { recursive: true, force: true });
-    }
+    const dir = await tempDir();
+    const got = await findDownloadedFile(path.join(dir, "Missing.opus"));
+    expect(got).toBe(undefined);
   });
 
   it("matches by title when yt-dlp dropped the artist from the reported path", async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "soundcli-find-"));
-    try {
-      const real = path.join(
-        dir,
-        "𝔡𝔲𝔪 - d3mo tr4ck.mp166 ZZZZZ.m4a",
-      );
-      await fs.writeFile(real, "x");
-      const got = await findDownloadedFile(
-        path.join(dir, "- d3mo tr4ck.mp166 ZZZZZ.m4a"),
-        { title: "d3mo tr4ck.mp166 ZZZZZ" },
-      );
-      expect(got).toBe(real);
-    } finally {
-      await fs.rm(dir, { recursive: true, force: true });
-    }
+    const dir = await tempDir();
+    const real = path.join(
+      dir,
+      "𝔡𝔲𝔪 - d3mo tr4ck.mp166 ZZZZZ.m4a",
+    );
+    await fs.writeFile(real, "x");
+    const got = await findDownloadedFile(
+      path.join(dir, "- d3mo tr4ck.mp166 ZZZZZ.m4a"),
+      { title: "d3mo tr4ck.mp166 ZZZZZ" },
+    );
+    expect(got).toBe(real);
   });
 
   it("matches by title when unicode symbols were stripped from the reported stem", async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "soundcli-find-"));
-    try {
-      const real = path.join(
-        dir,
-        "Murmurlin Archive 5 - 𖤐Dj X_Demo𖤐 Playtyme ＊2020＊.m4a",
-      );
-      await fs.writeFile(real, "x");
-      const got = await findDownloadedFile(
-        path.join(dir, "Murmurlin Archive 5 - Dj X_Demo Playtyme 2020.m4a"),
-        { title: "𖤐Dj X_Demo𖤐 Playtyme *2020*" },
-      );
-      expect(got).toBe(real);
-    } finally {
-      await fs.rm(dir, { recursive: true, force: true });
-    }
+    const dir = await tempDir();
+    const real = path.join(
+      dir,
+      "Murmurlin Archive 5 - 𖤐Dj X_Demo𖤐 Playtyme ＊2020＊.m4a",
+    );
+    await fs.writeFile(real, "x");
+    const got = await findDownloadedFile(
+      path.join(dir, "Murmurlin Archive 5 - Dj X_Demo Playtyme 2020.m4a"),
+      { title: "𖤐Dj X_Demo𖤐 Playtyme *2020*" },
+    );
+    expect(got).toBe(real);
   });
 });
