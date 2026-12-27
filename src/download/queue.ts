@@ -40,7 +40,7 @@ export interface QueueItem {
   id: string;
   source: SourceId;
   sourceLabel: string;
-  track: SourceTrack;
+  track: Readonly<SourceTrack>;
   status: QueueStatus;
   percent: number;
   speed?: number; // bytes/sec
@@ -331,7 +331,8 @@ export class DownloadQueue extends EventEmitter {
     this.config = config;
   }
 
-  getItems(): QueueItem[] {
+  /** Read-only live rows. Change membership and status through queue methods. */
+  getItems(): readonly Readonly<QueueItem>[] {
     return this.items;
   }
 
@@ -772,7 +773,7 @@ export class DownloadQueue extends EventEmitter {
       );
       // Carry the healed name onto the item so a materialize copy that
       // follows indexes it too (and the queue row reads human).
-      item.track = { ...item.track, title, artist: item.track.artist ?? artist };
+      item.track = Object.freeze({ ...item.track, title, artist: item.track.artist ?? artist });
       this.queuedKeys = undefined;
     } catch {
       // offline or unresolvable: keep the id title, heal on a later attempt
@@ -800,7 +801,7 @@ export class DownloadQueue extends EventEmitter {
         id: `q${++counter}`,
         source: p.source,
         sourceLabel: p.sourceLabel,
-        track: p.track,
+        track: Object.freeze({ ...p.track }),
         status: p.status,
         percent: 0,
         unverifiedMatch: p.unverifiedMatch,
@@ -826,7 +827,6 @@ export class DownloadQueue extends EventEmitter {
 
   /** Abort everything in flight and drop anything still pending. */
   cancelAll(): void {
-    this.queuedKeys = undefined;
     this.stopped = true;
     // Stop the UI's in-flight playlist enumeration from re-feeding the queue.
     this.gatherController?.abort();
@@ -836,6 +836,9 @@ export class DownloadQueue extends EventEmitter {
         item.percent = 0;
       }
     }
+    // A gather abort listener can synchronously enqueue a batch. Invalidate
+    // after marking rows canceled so that listener cannot leave stale keys.
+    this.queuedKeys = undefined;
     for (const c of this.controllers.values()) c.abort();
     // Fold the freshly canceled rows into the counters right away: items that
     // never reached run() have no other path through clearIfFinished, and a
@@ -944,8 +947,11 @@ export class DownloadQueue extends EventEmitter {
     // re-lists every playlist, so each pass self-heals stored order for free.
     const heals: Track[] = [];
     for (const inp of inputs) {
-      const id = libId(inp.source, inp.track.id, inp.track.owner);
-      const sig = trackSignature({ ...inp.track, source: inp.source });
+      // Adapters may reuse a track object. Key and store our own copy so a
+      // later change to the caller's metadata cannot desynchronise the index.
+      const track = { ...inp.track };
+      const id = libId(inp.source, track.id, track.owner);
+      const sig = trackSignature({ ...track, source: inp.source });
       const inLibrary = this.library.has(id);
       const existing = inLibrary ? this.library.get(id) : undefined;
       if (
@@ -982,16 +988,16 @@ export class DownloadQueue extends EventEmitter {
       } else {
         newTracks++;
       }
-      blocked.add(id);
-      signatures.add(sig);
       this.items.push({
         id: `q${++counter}`,
         source: inp.source,
         sourceLabel: inp.sourceLabel,
-        track: inp.track,
+        track: Object.freeze(track),
         status: "pending",
         percent: 0,
       });
+      blocked.add(id);
+      signatures.add(sig);
       added++;
     }
 
