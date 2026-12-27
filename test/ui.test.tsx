@@ -621,6 +621,39 @@ describe("settings move music folder", () => {
     }
   });
 
+  it("keeps the old folder and index when the source volume is offline", async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), "jukebox-offline-"));
+    const oldRoot = path.join(base, "offline");
+    const newRoot = path.join(base, "new");
+    const other = path.join(newRoot, "Song.mp3");
+    const setConfig = vi.fn();
+    const library = Library.empty();
+    try {
+      await fs.mkdir(newRoot);
+      await fs.writeFile(other, "unrelated");
+      await library.upsert({
+        id: "youtube:abc", source: "youtube", sourceTrackId: "abc", title: "Song",
+        filePath: path.join(oldRoot, "Song.mp3"), addedAt: "2026-01-01",
+      });
+      const { stdin, lastFrame } = render(wrap(<Settings />, makeStore({
+        library, setConfig, config: { ...defaultConfig, libraryDir: oldRoot },
+      })));
+      await openFolderPage(stdin);
+      for (const key of [CTRL_U, newRoot, "\r"]) { stdin.write(key); await tick(); }
+      await vi.waitFor(() => expect(lastFrame()).toContain("Move everything"));
+      await tick();
+      stdin.write(DOWN);
+      await tick();
+      stdin.write("\r");
+      await vi.waitFor(() => expect(lastFrame()).toContain("Move cancelled"));
+      expect(setConfig).not.toHaveBeenCalled();
+      expect(library.get("youtube:abc")?.filePath).toBe(path.join(oldRoot, "Song.mp3"));
+      expect(await fs.readFile(other, "utf8")).toBe("unrelated");
+    } finally {
+      await fs.rm(base, { recursive: true, force: true });
+    }
+  });
+
   it("moves the files and retargets the library end to end", async () => {
     const base = await fs.mkdtemp(path.join(os.tmpdir(), "sndcli-ui-e2e-"));
     const oldRoot = path.join(base, "old");

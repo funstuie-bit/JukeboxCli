@@ -448,17 +448,19 @@ export function Settings() {
       // Stop playback first: on Windows a folder rename fails while mpv
       // holds a file inside it open.
       await playback.stop();
-      // Point config at the new root BEFORE moving files: if the app dies
-      // mid-move, the next scan walks the new folder and relinks everything
-      // that already moved (by basename, then size), while unmoved tracks
-      // keep their still-valid old paths. Config-last would instead prune
-      // every moved track on a hard interrupt.
-      setConfig({ ...config, libraryDir: newRoot });
+      let started = false;
       let note: string | null = null;
       try {
         let lastTick = 0;
         const result = await moveLibraryDir(oldRoot, newRoot, {
           overwrite,
+          indexedTracks: library.all(),
+          onReady: () => {
+            // Switch only after verifying the source, but before moving
+            // files so a crash can still be recovered by the next scan.
+            setConfig({ ...currentConfig.current, libraryDir: newRoot });
+            started = true;
+          },
           onProgress: (p) => {
             // Big libraries tick per file; ~10 updates a second is plenty.
             const now = Date.now();
@@ -467,19 +469,18 @@ export function Settings() {
             setMoveProgress(p);
           },
         });
-        if (result.failures.length) {
-          note = `Moved ${result.movedFiles} of ${result.totalFiles} files. The rest stayed in the old folder.`;
+        if (started) {
+          if (result.failures.length) {
+            note = `Moved ${result.movedFiles} of ${result.totalFiles} files. The rest stayed in the old folder.`;
+          }
+          const changed = await retargetTracks(library.all(), result);
+          if (changed.length) await library.upsertMany(changed);
+          library.flushSync();
         }
       } catch {
-        note = "Move interrupted. The library heals itself on the next scan.";
+        note = "Move interrupted. Check the music folders before retrying.";
       }
-      try {
-        const changed = await retargetTracks(library.all(), oldRoot, newRoot);
-        if (changed.length) await library.upsertMany(changed);
-        library.flushSync();
-      } catch {
-        note ??= "Move interrupted. The library heals itself on the next scan.";
-      }
+      if (!started) note = "Move cancelled. Check that the original folder and songs are available.";
       setLibraryNote(note);
       setMoveProgress(null);
       setMode("menu");
