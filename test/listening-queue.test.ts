@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { Playback } from "../src/player/playback";
+import { Playback, type PlaybackState } from "../src/player/playback";
 import { readSession, persistListeningSession, sessionFile } from "../src/player/session";
 import { writeFileSync } from "node:fs";
 import type { Track } from "../src/library/types";
@@ -48,7 +48,7 @@ describe("listening queue", () => {
   it("publishes shuffle order before notifying subscribers", async () => {
     const p = new Playback(null, () => {}); await p.play(list[0]!, list);
     let notifications = 0;
-    p.on("state", state => {
+    p.on("state", (state: PlaybackState) => {
       notifications++;
       const { order } = p.session();
       expect([...order].sort((a, b) => a - b)).toEqual(state.list.map((_, i) => i));

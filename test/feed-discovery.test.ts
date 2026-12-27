@@ -48,7 +48,7 @@ describe("bounded feed detection", () => {
     await expect(discoverFeeds("https://radio.garden/listen/other/12345678", true, signal(), fetcher)).rejects.toThrow(/not recognised/);
   });
   it("fetches a canonical website and returns feeds without fetching artwork or audio", async () => {
-    const fetcher = vi.fn(async () => new Response(`<meta property='og:image' content='/logo.png'><audio src='https://audio.example/live'>`, { headers: { "content-type": "text/html" } }));
+    const fetcher = vi.fn<typeof fetch>(async () => new Response(`<meta property='og:image' content='/logo.png'><audio src='https://audio.example/live'>`, { headers: { "content-type": "text/html" } }));
     const result = await discoverFeeds("https://ibizastardustradio.com/", false, signal(), fetcher);
     expect(result.tracks).toHaveLength(1); expect(fetcher).toHaveBeenCalledTimes(1);
     expect(fetcher.mock.calls[0]?.[0]).toBe("https://www.ibizastardustradio.com/");
