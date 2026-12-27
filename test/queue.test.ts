@@ -643,6 +643,102 @@ describe("download queue pause/resume", () => {
     expect(q.getItems()[0]!.track.id).toBe("a");
   });
 
+  it("matches individual controls on mixed queues, including worker capacity and order", () => {
+    for (const limit of [1, 3, 8]) {
+      const make = () => {
+        const q = new DownloadQueue(defaultConfig, fakeLib, limit, () => new Promise(() => {}));
+        q.enqueue(Array.from({ length: 50 }, (_, i) => input("youtube", "song-" + i)));
+        q.getItems().forEach((item, i) => {
+          if (i > limit && i % 5 === 0) q.cancel(item.id);
+          else if (i > limit && i % 7 === 0) q.pause(item.id);
+        });
+        return q;
+      };
+      const bulk = make();
+      const single = make();
+      const states = (q: DownloadQueue) =>
+        q.getItems().map(i => [i.track.id, i.status, i.percent, i.error]);
+      for (let i = 0; i < 4; i++) {
+        bulk.pauseAll();
+        for (const row of single.getItems()) single.pause(row.id);
+        expect(states(bulk)).toEqual(states(single));
+        bulk.resumeAll();
+        for (const row of single.getItems()) single.resume(row.id);
+        expect(states(bulk)).toEqual(states(single));
+        expect(bulk.stats()).toMatchObject({ downloading: limit, paused: 0 });
+      }
+    }
+  });
+
+  it("settles a pause while tools are pending and ignores late readiness", async () => {
+    const ready = Promise.withResolvers<void>();
+    const q = new DownloadQueue(defaultConfig, fakeLib, 2, () => ready.promise);
+    const batch = ["a", "b", "c"].map(id => input("youtube", id));
+    const download = vi.mocked(downloadTrack).mockClear();
+    q.enqueue(batch);
+    q.pauseAll();
+    await vi.waitFor(() => expect(q.stats().paused).toBe(3));
+    ready.resolve();
+    await new Promise(r => setImmediate(r));
+    expect(download).not.toHaveBeenCalled();
+    q.resumeAll();
+    await vi.waitFor(() => expect(download).toHaveBeenCalledTimes(2));
+    expect(q.stats()).toMatchObject({ downloading: 2, pending: 1, paused: 0 });
+  });
+
+  it("finishes the batch before synchronous abort listeners can enqueue another track", async () => {
+    const ready = Promise.withResolvers<void>();
+    const q = new DownloadQueue(defaultConfig, fakeLib, 1);
+    const pending = input("youtube", "b");
+    let added = 0;
+    vi.mocked(downloadTrack).mockImplementationOnce(({ signal }) =>
+      new Promise((_, reject) => {
+        signal!.addEventListener("abort", () => {
+          added = q.enqueue([pending]).added;
+          reject(new Error("connection reset by peer"));
+        }, { once: true });
+        ready.resolve();
+      }),
+    );
+    q.enqueue([input("youtube", "a"), pending]);
+    await ready.promise;
+    q.pauseAll();
+    expect(added).toBe(1);
+    await vi.waitFor(() => expect(q.stats()).toMatchObject({ paused: 2, downloading: 1, failed: 0 }));
+    expect(q.enqueue([pending]).added).toBe(0);
+  });
+
+  it("honours a fast resume only after the previous worker releases its slot", async () => {
+    const ready = Promise.withResolvers<void>();
+    const stopped = Promise.withResolvers<{ status: "canceled" }>();
+    const download = vi.mocked(downloadTrack).mockClear().mockImplementationOnce(() => {
+      ready.resolve();
+      return stopped.promise;
+    });
+    const q = setup();
+    await ready.promise;
+    q.pauseAll();
+    q.resumeAll();
+    expect(download).toHaveBeenCalledTimes(1);
+    stopped.resolve({ status: "canceled" });
+    await vi.waitFor(() => expect(download).toHaveBeenCalledTimes(2));
+    expect(q.getItems().map(i => i.status)).toEqual(["downloading", "pending", "pending"]);
+    q.cancelAll();
+  });
+
+  it("keeps canceled work canceled when an outstanding tool check fails", async () => {
+    const gate = Promise.withResolvers<void>();
+    const q = new DownloadQueue(defaultConfig, fakeLib, 2, () => gate.promise);
+    q.enqueue(["a", "b", "c"].map(id => input("youtube", id)));
+    q.pauseAll();
+    q.resumeAll();
+    q.cancelAll();
+    gate.reject(new Error("connection reset by peer"));
+    await vi.waitFor(() => expect(q.stats()).toMatchObject({
+      rateLimited: false, pending: 0, paused: 0, downloading: 0, canceled: 3,
+    }));
+  });
+
   it("paused items are excluded from activeCount and survive clearFinished", () => {
     const q = setup();
     const b = q.getItems().find((i) => i.track.id === "b")!;
