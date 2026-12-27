@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
-import { render, cleanup } from "ink-testing-library";
+import { renderReady, press } from "./ink-input";
 import { makeStore } from "../scripts/fake-data";
 import { StoreContext } from "../src/ui/store";
 import { Settings } from "../src/ui/sections/Settings";
@@ -12,8 +12,7 @@ vi.mock("../src/bin/ytdlp-update", () => ({ updateYtDlpNow: vi.fn() }));
 vi.mock("../src/bin/ytdlp-fetch", async original => ({
   ...await original<typeof import("../src/bin/ytdlp-fetch")>(), detectSystemYtDlp: vi.fn(),
 }));
-afterEach(() => { cleanup(); vi.resetAllMocks(); vi.unstubAllEnvs(); });
-const wait = () => new Promise(resolve => setTimeout(resolve, 40));
+afterEach(() => { vi.resetAllMocks(); vi.unstubAllEnvs(); });
 async function open(initial: Partial<Config> = {}) {
   vi.stubEnv("JUKEBOXCLI_SYSTEM_TOOLS", "1");
   const save = vi.fn();
@@ -23,10 +22,9 @@ async function open(initial: Partial<Config> = {}) {
       binaries: { mpv: "mpv", ffmpeg: "ffmpeg", ffprobe: "ffprobe", ytDlp: "/fixture/system/yt-dlp" },
       setConfig: next => { save(next); setConfig(next); } })}><Settings /></StoreContext.Provider>;
   }
-  const view = render(<Fixture />);
-  await wait();
-  for (let i = 0; i < 6; i++) { view.stdin.write("\u001b[B"); await wait(); }
-  view.stdin.write("\r"); await wait();
+  const view = await renderReady(<Fixture />);
+  for (let i = 0; i < 6; i++) await press(view, "\x1b[B");
+  await press(view, "\r");
   await vi.waitFor(() => expect(view.lastFrame()).toContain("Active this launch: system"));
   return { view, save };
 }
@@ -35,7 +33,7 @@ it("allows Homebrew users to stage nightly without claiming it is already active
   vi.mocked(updateYtDlpNow).mockResolvedValue("2026.09.14.123");
   const { view, save } = await open();
   expect(view.lastFrame()).toContain("Next launch: system");
-  view.stdin.write("\r");
+  await press(view, "\r");
   await vi.waitFor(() => expect(save).toHaveBeenCalledWith(expect.objectContaining({ ytdlpProvider: "managed", ytdlpChannel: "nightly" })));
   expect(updateYtDlpNow).toHaveBeenCalledWith("nightly");
   await vi.waitFor(() => expect(view.lastFrame()).toContain("Restart JukeboxCli to apply"));
@@ -46,16 +44,30 @@ it("allows Homebrew users to stage nightly without claiming it is already active
 it("keeps preferences unchanged when an update fails", async () => {
   vi.mocked(updateYtDlpNow).mockRejectedValue(Error("Could not download update"));
   const { view, save } = await open();
-  view.stdin.write("\r");
+  await press(view, "\r");
   await vi.waitFor(() => expect(view.lastFrame()).toContain("Could not download update"));
   expect(save).not.toHaveBeenCalled();
 });
 
-it("switches back to system only after confirming a runnable system binary", async () => {
-  vi.mocked(detectSystemYtDlp).mockResolvedValue("/fixture/system/yt-dlp");
+async function selectSystem(path: string | null) {
+  vi.mocked(detectSystemYtDlp).mockResolvedValue(path);
   const { view, save } = await open({ ytdlpProvider: "managed" });
-  for (let i = 0; i < 2; i++) { view.stdin.write("\u001b[B"); await wait(); }
-  view.stdin.write("\r");
+  await press(view, "\x1b[B");
+  await press(view, "\x1b[B");
+  await press(view, "\r");
+  expect(detectSystemYtDlp).toHaveBeenCalledTimes(1);
+  return { view, save };
+}
+
+it("switches back to system only after confirming a runnable system binary", async () => {
+  const { save } = await selectSystem("/fixture/system/yt-dlp");
   await vi.waitFor(() => expect(save).toHaveBeenCalledWith(expect.objectContaining({ ytdlpProvider: "system" })));
+  expect(updateYtDlpNow).not.toHaveBeenCalled();
+});
+
+it("keeps managed preferences if the system binary is missing", async () => {
+  const { view, save } = await selectSystem(null);
+  await vi.waitFor(() => expect(view.lastFrame()).toContain("System yt-dlp not found"));
+  expect(save).not.toHaveBeenCalled();
   expect(updateYtDlpNow).not.toHaveBeenCalled();
 });

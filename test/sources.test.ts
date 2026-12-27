@@ -15,6 +15,10 @@ import {
 } from "../src/sources/soundcloud";
 import { tracksFromUrl } from "../src/sources/enqueue-url";
 
+beforeEach(() => {
+  enumerateMock.mockReset();
+});
+
 describe("youtubeVideoUrl", () => {
   it("passes through full URLs", () => {
     expect(youtubeVideoUrl("https://www.youtube.com/watch?v=abc")).toBe(
@@ -89,10 +93,6 @@ describe("isSoundcloudTombstone", () => {
 });
 
 describe("soundcloud tombstone filtering", () => {
-  beforeEach(() => {
-    enumerateMock.mockReset();
-  });
-
   const likes = {
     title: "Likes",
     entries: [
@@ -178,10 +178,6 @@ describe("soundcloud tombstone filtering", () => {
 });
 
 describe("pasted collection keeps its real fetched name", () => {
-  beforeEach(() => {
-    enumerateMock.mockReset();
-  });
-
   it("youtube single link stores col.title, not the guessed label", async () => {
     enumerateMock.mockResolvedValue({
       title: "Real Playlist Name",
