@@ -103,7 +103,7 @@ describe("lyrics service", () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
   it("contacts the alternate provider only on explicit online request and caches unverified plain text", async () => {
-    const fetcher = vi.fn(async () => Response.json({ lyrics: "Other fixture" }));
+    const fetcher = vi.fn<typeof fetch>(async () => Response.json({ lyrics: "Other fixture" }));
     const service = createLyricsService({ cacheFile: cacheFile(), fetcher, spacing: 0 });
     const alternate = { artist: "Artist / Name", title: "Title ?" };
     await service(song, { ...options(false), alternate }); expect(fetcher).not.toHaveBeenCalled();

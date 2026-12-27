@@ -68,7 +68,7 @@ describe("lyrics panel boundaries", () => {
     const view = await renderReady(<StoreContext.Provider value={store}><LyricsPanel width={35} height={14} active /></StoreContext.Provider>);
     await flushDebounce(); const rows = view.lastFrame()!.split("\n");
     expect(view.lastFrame()).toContain("Word-synced"); expect(view.lastFrame()).toContain("longlonglongword");
-    expect(rows.length).toBeLessThanOrEqual(14); expect(Math.max(...rows.map(stringWidth))).toBeLessThanOrEqual(35);
+    expect(rows.length).toBeLessThanOrEqual(14); expect(Math.max(...rows.map(line => stringWidth(line)))).toBeLessThanOrEqual(35);
   });
   it("never invents radio sync even when timed lyrics are available", async () => {
     vi.mocked(loadLyrics).mockResolvedValue(fixture);
@@ -107,7 +107,7 @@ describe("lyrics panel boundaries", () => {
         expect(frame).toContain(text);
         const rows = frame.split("\n");
         expect(rows.length).toBeLessThanOrEqual(height);
-        expect(Math.max(...rows.map(stringWidth))).toBeLessThanOrEqual(width);
+        expect(Math.max(...rows.map(line => stringWidth(line)))).toBeLessThanOrEqual(width);
       };
       await flushDebounce();
       check("Loading lyrics");

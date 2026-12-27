@@ -690,7 +690,8 @@ describe("launch and shutdown", () => {
     const select = vi.spyOn(Playback.prototype, "selectTrack");
     const view = await renderReady(<App initialPlay="Song Title" />);
     await vi.waitFor(() => expect(select).toHaveBeenCalled());
-    const playback = select.mock.contexts[0]!;
+    const playback = select.mock.contexts[0];
+    if (!(playback instanceof Playback)) throw Error("Expected App's Playback instance");
     const song = { ...trackFromUrl("https://example.test/episode.mp3"), durationSec: 180 };
     await act(async () => { await playback.selectTrack(song, [song]); });
     expect(playback.getState()).toMatchObject({ track: { id: song.id }, engine: "mpv", loading: false, paused: false });
@@ -717,7 +718,8 @@ describe("launch and shutdown", () => {
     const select = vi.spyOn(Playback.prototype, "selectTrack");
     const view = await renderReady(<App initialPlay="Song Title" />);
     await vi.waitFor(() => expect(select).toHaveBeenCalled());
-    const playback = select.mock.contexts[0]!;
+    const playback = select.mock.contexts[0];
+    if (!(playback instanceof Playback)) throw Error("Expected App's Playback instance");
     const duration = (duration: number) => playback.emit("state", { ...playback.getState(), duration });
     await act(async () => { duration(120); });
     expect(rows[0]?.durationSec).toBe(120);

@@ -130,7 +130,7 @@ it("fits compact video results and offers plain icon fallbacks", async () => {
     await press(view,"live"); await press(view,"\r");
     const frame=view.lastFrame()!;
     expect(frame).toContain("LIVE"); expect(frame).not.toContain("▶"); expect(frame).toContain("*  Video title");
-    expect(Math.max(...frame.split("\n").map(stringWidth))).toBeLessThanOrEqual(40);
+    expect(Math.max(...frame.split("\n").map(line => stringWidth(line)))).toBeLessThanOrEqual(40);
     expect(frame.split("\n").length).toBeLessThanOrEqual(12); view.unmount();
   } finally { vi.unstubAllEnvs(); }
 });
@@ -203,7 +203,7 @@ it("keeps a responsive preview beside results, follows selection and suspends it
   store.contentWidth = 40; store.listRows = 12;
   await act(async () => view.rerender(node()));
   expect(view.lastFrame()).not.toContain("Video preview");
-  expect(Math.max(...view.lastFrame()!.split("\n").map(stringWidth))).toBeLessThanOrEqual(40);
+  expect(Math.max(...view.lastFrame()!.split("\n").map(line => stringWidth(line)))).toBeLessThanOrEqual(40);
   expect(view.lastFrame()!.split("\n").length).toBeLessThanOrEqual(12);
 });
 
@@ -233,7 +233,7 @@ it("keeps header, search input, suggestions and status on separate rows when sea
   expect(lines[3]).toContain("[blade runner 2099]");
   expect(lines[4]).toContain("Editing search");
   expect(lines[4]).not.toContain("[blade runner");
-  expect(Math.max(...lines.map(stringWidth))).toBeLessThanOrEqual(100);
+  expect(Math.max(...lines.map(line => stringWidth(line)))).toBeLessThanOrEqual(100);
   view.unmount();
 });
 
