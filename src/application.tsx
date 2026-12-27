@@ -91,12 +91,13 @@ export async function runApplication(command: ApplicationCommand, altLeave: stri
     const { probeGraphics, enableGraphics } = await import("./player/graphics");
     if (await probeGraphics()) enableGraphics();
     const graphics = await import("./player/graphics");
+    let flushStores: (() => Promise<void>) | undefined;
     let app: ReturnType<typeof render> | undefined;
     const renderer = graphics.createGraphicsRenderer(() => app?.waitUntilRenderFlush() ?? Promise.resolve(), () => graphics.graphicsPainter);
     try {
       app = render(
         <ThemeProvider theme={uiTheme}>
-          <App initialAdd={command.initialAdd} initialPlay={command.initialPlay} initialOverrides={command.overrides} />
+          <App registerFlush={flush => { flushStores = flush; }} initialAdd={command.initialAdd} initialPlay={command.initialPlay} initialOverrides={command.overrides} />
         </ThemeProvider>,
         {
           // Sixel images occupy terminal cells. Updating only changed text lines
@@ -107,6 +108,8 @@ export async function runApplication(command: ApplicationCommand, altLeave: stri
         },
       );
       await app.waitUntilExit();
+      // Ink can also exit directly (Ctrl+C). Drain pending writes before process.exit.
+      await flushStores?.();
     } finally { renderer.dispose(); graphics.graphicsPainter?.clear(); }
   } finally {
     stopMemoryLogging();

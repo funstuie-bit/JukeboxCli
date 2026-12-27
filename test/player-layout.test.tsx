@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render } from "ink-testing-library";
 import { StoreContext } from "../src/ui/store";
 import { NowPlaying, playerLayout } from "../src/ui/views/NowPlaying";
-import { fitRow, queueContentWidth, queueRow, ListeningQueue } from "../src/ui/views/ListeningQueue";
+import { fitRow, queueRow, ListeningQueue } from "../src/ui/views/ListeningQueue";
 import { makeStore, makeFakePlayback } from "../scripts/fake-data";
 import { trackFromUrl } from "../src/player/url";
 import { playerPalette } from "../src/ui/theme";
@@ -162,8 +162,9 @@ describe("responsive listening layout", () => {
       expect(stringWidth(queueRow("東京 🎵".repeat(8), "Long title".repeat(20), "1:23:45", width, "›▶", "LIVE"))).toBe(width);
     }
     expect(playerLayout(180, 50).waveRows).toBe(7);
-    expect(queueContentWidth(90)).toBe(90);
-    expect(queueContentWidth(140)).toBe(140);
+    for (const width of [90, 140]) {
+      expect(stringWidth(queueRow("ARTIST", "TITLE", "TIME", width, "  ", "TYPE"))).toBe(width);
+    }
   });
   it("puts wide player and queue controls below the panels with an aligned divider", () => {
     const store = makeStore();
