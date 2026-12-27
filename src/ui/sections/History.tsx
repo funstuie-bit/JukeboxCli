@@ -10,24 +10,17 @@ import {
   usePlaybackSelector,
 } from "../store";
 import { Header } from "../components/Header";
-import { SourceTabs, type SourceFilter } from "../components/SourceTabs";
-import { TextField } from "../components/TextField";
+import { SourceTabs } from "../components/SourceTabs";
 import { SongList } from "../components/SongList";
-import { COLOR, ICON } from "../theme";
+import { ICON } from "../theme";
 import { cleanText, formatDuration } from "../../util/format";
 import { fuzzyFilter } from "../../util/fuzzy";
-import { deleteTracks } from "../../library/delete";
+import { deleteLocalTrack } from "../delete-local-track";
+import { useSourceTabs } from "../hooks/useSourceTabs";
+import { SearchRow } from "../components/SearchRow";
 import { displaySource } from "../../library/drift";
 import { type SourceId } from "../../library/types";
 import { isStream, isLive, type PlayableTrack as Track } from "../../player/media";
-
-const SOURCE_ORDER: SourceId[] = [
-  "youtube",
-  "soundcloud",
-  "spotify",
-  "link",
-  "local",
-];
 
 /**
  * Recently played, newest first. Replays float a track back to the top
@@ -39,6 +32,7 @@ const SOURCE_ORDER: SourceId[] = [
 import { usePalette } from "../palette";
 export function History() {
   const COLOR = usePalette();
+  const store = useStore();
   const {
     library,
     config,
@@ -49,7 +43,7 @@ export function History() {
     setSection,
     setCaptureMode,
     compact,
-  } = useStore();
+  } = store;
   const histVersion = useHistory(history);
   const libVersion = useLibrary(library);
   const playingId = usePlaybackSelector(playback, (s) => s.track?.id);
@@ -58,7 +52,6 @@ export function History() {
   // Text search + a source tab filter, same controls as the Library.
   const [q, setQ] = useState("");
   const [editing, setEditing] = useState(false);
-  const [filter, setFilter] = useState<SourceFilter>("all");
   const searching = q.trim().length > 0;
   // Pending one-song delete, shown as a y/esc confirm in the search row.
   const [confirm, setConfirm] = useState<{ id: string; title: string } | null>(
@@ -85,38 +78,11 @@ export function History() {
     return (t: Track): SourceId => m.get(t.id) ?? t.source;
   }, [tracks, config.libraryDir]);
 
-  // Sources present in the history, in canonical order, for the filter tabs.
-  const presentSources = useMemo(() => {
-    const set = new Set(tracks.map(srcOf));
-    return SOURCE_ORDER.filter((s) => set.has(s));
-  }, [tracks, srcOf]);
-  const tabs = useMemo<SourceFilter[]>(
-    () => ["all", ...presentSources],
-    [presentSources],
-  );
-
-  // Per-source totals beside each tab; counts reflect the whole history.
-  const countBySource = useMemo(() => {
-    const m = new Map<SourceId, number>();
-    for (const t of tracks) {
-      const s = srcOf(t);
-      m.set(s, (m.get(s) ?? 0) + 1);
-    }
-    return m;
-  }, [tracks, srcOf]);
-  const tabCount = (tb: SourceFilter): number =>
-    tb === "all" ? tracks.length : countBySource.get(tb) ?? 0;
-
-  // If the active source disappears (its last play left the library), fall back.
+  const { filter, tabs, tabCount, inSource, stepSourceTab } = useSourceTabs(tracks, srcOf);
   useEffect(() => {
-    if (filter !== "all" && !presentSources.includes(filter)) setFilter("all");
-  }, [filter, presentSources]);
+    if (!tracks.length) setEditing(false);
+  }, [tracks.length]);
 
-  const inSource = useMemo(
-    () =>
-      filter === "all" ? tracks : tracks.filter((t) => srcOf(t) === filter),
-    [filter, tracks, srcOf],
-  );
   // Memoized: fuzzy search must run on query/tab/data changes only, never on
   // playback-tick or cursor re-renders.
   const visible = useMemo(
@@ -155,25 +121,15 @@ export function History() {
   // "/" opens search; "[" / "]" step the source tabs.
   useInput(
     (input) => {
-      if (input === "/") {
+      if (input === "/" && tracks.length) {
         setEditing(true);
         return;
       }
       if (input === "[" || input === "]") {
-        const dir = input === "]" ? 1 : -1;
-        const i = tabs.indexOf(filter);
-        setFilter(tabs[(i + dir + tabs.length) % tabs.length]!);
+        stepSourceTab(input === "]" ? 1 : -1);
       }
     },
     { isActive: focused && !editing && !confirm },
-  );
-
-  // esc closes the search box (back to browsing), without leaving the section.
-  useInput(
-    (_input, key) => {
-      if (key.escape) setEditing(false);
-    },
-    { isActive: focused && editing },
   );
 
   // y commits the pending delete, esc keeps the song. Playback stops first
@@ -187,10 +143,7 @@ export function History() {
         setConfirm(null);
         if (!t) return;
         if (isStream(t)) { history.remove(t.id); return; }
-        void (async () => {
-          if (playingId === t.id) await playback.stop();
-          await deleteTracks(library, [t], config.libraryDir);
-        })();
+        void deleteLocalTrack(store, t);
       }
     },
     { isActive: focused && confirm !== null },
@@ -250,19 +203,8 @@ export function History() {
               {`${library.has(confirm.id) ? "Delete" : "Remove from history"} '${cleanText(confirm.title)}'?  y Confirm  ${ICON.dot}  esc Keep`}
             </Text>
           ) : (
-            <>
-              <Text dimColor>{`${ICON.pointer} `}</Text>
-              {focused && editing ? (
-                <TextField
-                  defaultValue={q}
-                  placeholder="Search by name…"
-                  onChange={setQ}
-                  onSubmit={() => setEditing(false)}
-                />
-              ) : (
-                <Text dimColor>{q || "Press / to search…"}</Text>
-              )}
-            </>
+            <SearchRow editing={focused && editing} query={q} placeholder="Search by name…"
+              hint="Press / to search…" onChange={setQ} onClose={() => setEditing(false)} />
           )}
         </Box>
       ) : null}

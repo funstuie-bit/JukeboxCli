@@ -84,14 +84,25 @@ export function NowPlaying({ embedded = false, onDownload = () => {} }: { embedd
   const cleanLeft = clean && baseLayout.split ? Math.min(64, Math.max(38, Math.floor(width * .43))) : baseLayout.left;
   const layout = { ...baseLayout, left: cleanLeft, right: width - cleanLeft - 1 };
   const inner = layout.left - 4;
+  const visible = !store.uiObscured && (!embedded || store.region !== "help");
   const source = st.track && isStream(st.track) ? st.track.thumbnailUrl : st.track?.filePath;
-  const COLOR = useArtworkPalette(store.config.playerTheme, store.config.artworkColours, source, store.config.appearance);
+  const COLOR = useArtworkPalette(store.config.playerTheme, store.config.artworkColours && visible, source, store.config.appearance);
   const [menuAnchor, setMenuAnchor] = useState<{ x: number; y: number }>();
   const [menuOpen, setMenuOpen] = useState(false);
   const [artVisible, setArtVisible] = useState(true);
   const [lyricsVisible, setLyricsVisible] = useState(false);
   const [lyricsExpanded, setLyricsExpanded] = useState(false);
   const [searchVisible, setSearchVisible] = useState(false);
+  const [fullscreenStatus, setFullscreenStatus] = useState("");
+  const fullscreen = async () => {
+    setFullscreenStatus("Opening fullscreen effects…");
+    try {
+      const result = await launchFullscreenVisualizer(store.playback.mpvProcessId);
+      setFullscreenStatus(result.message);
+    } catch {
+      setFullscreenStatus("Could not launch fullscreen effects.");
+    }
+  };
   useEffect(() => {
     const action = store.pendingPlayerAction;
     if (!action || !(!embedded || store.region === "content")) return;
@@ -103,11 +114,10 @@ export function NowPlaying({ embedded = false, onDownload = () => {} }: { embedd
     if (action === "theme") store.setConfig({ ...store.config, playerTheme: nextPlayerTheme(store.config.playerTheme) });
     if (action === "motion") store.setConfig({ ...store.config, reducedMotion: !(store.config.reducedMotion ?? true) });
     if (action === "visualizer") store.setConfig({ ...store.config, visualizerMode: nextSpectrumMode(store.config.visualizerMode ?? "classic") });
-    if (action === "fullscreen") void launchFullscreenVisualizer(store.playback.mpvProcessId);
+    if (action === "fullscreen") void fullscreen();
     store.setPendingPlayerAction?.(undefined);
   }, [store.pendingPlayerAction]);
   const [wave, setWave] = useState<{ file: string; data: Waveform | null }>();
-  const [fullscreenStatus, setFullscreenStatus] = useState("");
   const visualizer = visualizerEnabled();
   const visualizerMode = store.config.visualizerMode ?? "classic";
   // App unmounts expanded player for help; hidden embedded views get region=help.
@@ -120,7 +130,6 @@ export function NowPlaying({ embedded = false, onDownload = () => {} }: { embedd
   useShortcutInput(input => {
     if (menuOpen) return;
     if (input === "c" && !searchVisible && !lyricsVisible) { setMenuAnchor(undefined); setMenuOpen(true); return; }
-    if (store.captureMode === "text") return;
     if (input === "S" || (input === "/" && !lyricsVisible)) { setSearchVisible(true); return; }
     if (input === "W") { void store.playback.setPlaybackMode(st.mode === "video" ? "audio" : "video"); return; }
     if (input === "b") setArtVisible(v => !v);
@@ -129,13 +138,12 @@ export function NowPlaying({ embedded = false, onDownload = () => {} }: { embedd
     if (input === "V") store.setConfig({ ...store.config, reducedMotion: !(store.config.reducedMotion ?? true) });
     if (input === "v" && visualizer) store.setConfig({ ...store.config, visualizerMode: nextSpectrumMode(visualizerMode) });
     if (input === "F" && ["linux", "darwin"].includes(process.platform)) {
-      setFullscreenStatus("Opening fullscreen effects…");
-      void launchFullscreenVisualizer(store.playback.mpvProcessId).then(result => setFullscreenStatus(result.message));
+      void fullscreen();
     }
   }, "player", active);
   // FFmpeg decodes the entire file for a static waveform. The live spectrum
   // has its own data source, and compact layouts have no waveform panel.
-  const file = !visualizer && (layout.split || layout.showcase) && !isLive(st.track)
+  const file = visible && !visualizer && (layout.split || layout.showcase) && !isLive(st.track)
     ? st.track?.filePath : undefined;
   useEffect(() => {
     if (!file) return;
@@ -151,7 +159,7 @@ export function NowPlaying({ embedded = false, onDownload = () => {} }: { embedd
   const t = st.track;
   const live = isLive(t);
   const infoRows = height >= 23 ? 2 : 0;
-  const artRows = Math.max(0, (clean && layout.split ? Math.max(2, height - 11 - (visualizer ? layout.waveRows : 0))
+  const artRows = Math.max(0, (clean && layout.split ? Math.max(2, height - 11 - (visualizer || samples ? layout.waveRows : 0))
     : playerLayout(width, height, live, visualizer || !!samples).artRows) - infoRows);
   const heading = <Box flexDirection="column" width={inner}>
     <Text color={COLOR.accent} bold wrap="truncate-end">{t ? cleanText(trackDisplayTitle(t)) : "Nothing playing"}</Text>
@@ -199,9 +207,7 @@ export function NowPlaying({ embedded = false, onDownload = () => {} }: { embedd
     ...(st.mode === "video" ? [{ label: st.onTop ? "Picture-in-Picture: off" : "Picture-in-Picture: on top", disabled: unavailable, run: () => perform(() => store.playback.setOnTop(!st.onTop)) }] : []),
     ...(youtubeVideoId(t) ? [{ label: "Start song radio (similar tracks)", disabled: unavailable, run: () => perform(() => store.playback.startSongRadio(t!)) }] : []),
     ...(t && store.watchLater ? [{ label: store.watchLater.has(t.id) ? "Remove from Watch Later" : "Save to Watch Later", run: () => perform(() => { store.watchLater?.toggle(t); }) }] : []),
-    { label: "Fullscreen effects", disabled: unavailable || !["linux", "darwin"].includes(process.platform), run: () => perform(async () => {
-      const result = await launchFullscreenVisualizer(store.playback.mpvProcessId); setFullscreenStatus(result.message);
-    }) },
+    { label: "Fullscreen effects", disabled: unavailable || !["linux", "darwin"].includes(process.platform), run: () => perform(fullscreen) },
   ];
   if ((layout.showcase || lyricsExpanded) && (lyricsVisible || searchVisible)) return <Box width={width} height={height}>
     {searchVisible ? <PlayerSearch height={height} width={width} active={active} onClose={() => setSearchVisible(false)} onDownload={onDownload} />
@@ -212,7 +218,7 @@ export function NowPlaying({ embedded = false, onDownload = () => {} }: { embedd
       {layout.split && !clean ? <Box justifyContent="space-between"><Text bold color={COLOR.alt}>NOW PLAYING</Text><Text color={COLOR.muted}>{st.index >= 0 ? `${store.playback.queueEntries().findIndex(e => e.index === st.index) + 1}/${st.list.length}` : ""}</Text></Box> : null}
       {heading}
       {layout.split || layout.showcase ? <Box alignItems="center" justifyContent="center" flexShrink={0}>
-        <Cover source={source} cols={clean ? inner : Math.min(inner, layout.balanced ? 56 : layout.split ? 40 : 28)} rows={artRows} visible={artVisible} suppressGraphics={menuOpen}
+        <Cover source={source} cols={clean ? inner : Math.min(inner, layout.balanced ? 56 : layout.split ? 40 : 28)} rows={artRows} visible={visible && artVisible} suppressGraphics={menuOpen}
           toggleHint={shortcutLabel("b", store.config.keybindings, "player")}
           repaintKey={live ? `${Boolean(st.loading)}:${st.paused}:${st.broadcastTitle ?? ""}` : undefined}
           fallback={<RadioFallback live={live} rows={artRows} palette={COLOR} simple={simpleArtwork()}
@@ -225,7 +231,7 @@ export function NowPlaying({ embedded = false, onDownload = () => {} }: { embedd
     </Box>
     {!layout.showcase ? <Box flexDirection="column" marginLeft={layout.split ? 1 : 0} width={layout.split ? layout.right : width} height={layout.split ? height : Math.max(3, height - 6)}>
       <Box display={lyricsVisible || searchVisible ? "none" : "flex"}>
-        <ListeningQueue height={(layout.split ? height : Math.max(3, height - 6)) - 1} width={layout.split ? layout.right : width} active={active && !menuOpen && !lyricsVisible && !searchVisible} framed={!clean} upcoming={clean} controlsOutside={layout.balanced} />
+        <ListeningQueue embedded visible={visible && !lyricsVisible && !searchVisible} height={(layout.split ? height : Math.max(3, height - 6)) - 1} width={layout.split ? layout.right : width} active={active && !menuOpen && !lyricsVisible && !searchVisible} framed={!clean} upcoming={clean} controlsOutside={layout.balanced} />
       </Box>
       {lyricsVisible ? <Box display={searchVisible ? "none" : "flex"}><LyricsPanel height={(layout.split ? height : Math.max(3, height - 6)) - 1} width={layout.split ? layout.right : width} active={active && !searchVisible} expanded={lyricsExpanded} onToggleExpand={() => setLyricsExpanded(v => !v)} /></Box> : null}
       {!searchVisible && !layout.balanced ? <Text color={COLOR.alt} wrap="truncate-end">{shortcutLabel("S", store.config.keybindings, "player")} Search · l: local / s: songs / v: videos</Text> : null}
