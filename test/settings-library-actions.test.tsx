@@ -41,18 +41,21 @@ it("wipes only tracked downloads in the root and preserves failed entries", asyn
     const escaped = { ...download(path.join(root, "Links", "other.mp3"), "escaped"), fileSize: 7 };
     const locked = { ...download(path.join(folder, "locked.mp3")), fileSize: 7 };
     const changed = { ...download(path.join(folder, "changed.mp3")), fileSize: 300 };
+    const shared = { ...song, filePath: path.join(folder, "shared.mp3"), id: "shared" };
+    const alias = { ...local, filePath: path.join(folder, "alias.mp3"), id: "alias" };
+    await fs.symlink(shared.filePath, alias.filePath);
     const untracked = path.join(folder, "untracked.mp3");
-    const paths = [song.filePath, local.filePath, other.filePath, locked.filePath, changed.filePath, inferred.filePath, unknown.filePath, untracked];
+    const paths = [song.filePath, local.filePath, other.filePath, locked.filePath, changed.filePath, inferred.filePath, unknown.filePath, shared.filePath, untracked];
     await Promise.all(paths.map(file => fs.writeFile(file, "fixture")));
     const unlink = fs.unlink.bind(fs);
     vi.spyOn(fs, "unlink").mockImplementation(async file => {
       if (String(file).endsWith("locked.mp3")) throw new Error("locked");
       return unlink(file);
     });
-    const tracks = [song, local, other, escaped, locked, changed, inferred, unknown];
+    const tracks = [song, local, other, escaped, locked, changed, inferred, unknown, shared, alias];
     const library = makeFakeLibrary(tracks);
     library.removeMany = vi.fn(async () => {});
-    expect(await wipeDownloads(library, tracks, root)).toEqual({ removed: 1, skipped: 5, failed: 1 });
+    expect(await wipeDownloads(library, tracks, root)).toEqual({ removed: 1, skipped: 6, failed: 1 });
     expect(library.removeMany).toHaveBeenCalledWith([song.id]);
     await expect(fs.stat(song.filePath)).rejects.toMatchObject({ code: "ENOENT" });
     for (const file of paths.slice(1)) expect(await fs.readFile(file, "utf8")).toBe("fixture");
