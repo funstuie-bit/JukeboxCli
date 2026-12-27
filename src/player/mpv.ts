@@ -15,9 +15,7 @@ interface Pending {
   reject: (err: Error) => void;
 }
 
-/** How long to wait for the IPC socket/pipe before giving up on mpv. */
 const CONNECT_TIMEOUT_MS = 5000;
-/** Delay between connection retries while mpv is still warming up. */
 const CONNECT_RETRY_MS = 100;
 
 /**
@@ -37,21 +35,23 @@ export class MpvPlayer extends EventEmitter {
   private loudnessNorm = false;
   private normChain: Promise<void> = Promise.resolve();
   private speed = 1;
+  private async replaceFilter(label: string, filter: string | null, previous: string | null, failure: string): Promise<void> {
+    await this.command(["af", "remove", label]).catch(() => {});
+    if (!filter) return;
+    try {
+      await this.command(["af", "add", filter]);
+    } catch {
+      if (previous) await this.command(["af", "add", previous]).catch(() => {});
+      throw Error(failure);
+    }
+  }
   async setEqualizer(value: Equalizer): Promise<void> {
     const next = validEqualizer(value);
     if (!this.processId) { this.equalizer = next; return; }
     const work = this.eqChain.then(async () => {
-      const previous = this.equalizer;
-      const filter = equalizerFilter(next);
-      await this.command(["af", "remove", "@jukebox-eq"]).catch(() => {});
-      try {
-        if (filter) await this.command(["af", "add", filter]);
-        this.equalizer = next;
-      } catch {
-        const restore = equalizerFilter(previous);
-        if (restore) await this.command(["af", "add", restore]).catch(() => {});
-        throw Error("This mpv build could not apply the equaliser. Previous settings retained.");
-      }
+      await this.replaceFilter("@jukebox-eq", equalizerFilter(next), equalizerFilter(this.equalizer),
+        "This mpv build could not apply the equaliser. Previous settings retained.");
+      this.equalizer = next;
     });
     this.eqChain = work.catch(() => {});
     return work;
@@ -66,17 +66,9 @@ export class MpvPlayer extends EventEmitter {
     const next = enabled === true;
     if (!this.processId) { this.loudnessNorm = next; return; }
     const work = this.normChain.then(async () => {
-      const previous = this.loudnessNorm;
-      const filter = loudnessFilter(next);
-      await this.command(["af", "remove", "@jukebox-norm"]).catch(() => {});
-      try {
-        if (filter) await this.command(["af", "add", filter]);
-        this.loudnessNorm = next;
-      } catch {
-        const restore = loudnessFilter(previous);
-        if (restore) await this.command(["af", "add", restore]).catch(() => {});
-        throw Error("This mpv build could not apply loudness normalisation. Previous setting retained.");
-      }
+      await this.replaceFilter("@jukebox-norm", loudnessFilter(next), loudnessFilter(this.loudnessNorm),
+        "This mpv build could not apply loudness normalisation. Previous setting retained.");
+      this.loudnessNorm = next;
     });
     this.normChain = work.catch(() => {});
     return work;
@@ -101,8 +93,7 @@ export class MpvPlayer extends EventEmitter {
   private ready: Promise<void> | null = null;
   /** Initial volume (0..100) applied every time mpv (re)starts. */
   private initialVolume = 100;
-  /** Set once quit() runs so a stray exit event is not treated as a crash. */
-  private quitting = false;
+  private cancelStartup?: (error: Error) => void;
   /**
    * True only while a file is actually loaded. mpv replies "error running
    * command" if it gets a seek / pause while idle (between tracks, mid-load,
@@ -133,20 +124,18 @@ export class MpvPlayer extends EventEmitter {
       : path.join(os.tmpdir(), `soundcli-mpv-${tag}.sock`);
   }
 
-  /**
-   * Set the volume mpv should start at. Takes effect on the next (re)spawn and,
-   * if mpv is already running, is applied immediately (best effort).
-   */
   setInitialVolume(volume: number): void {
     this.initialVolume = Math.max(0, Math.min(100, Math.round(volume)));
-    if (this.sock) void this.write(["set_property", "volume", this.initialVolume]).catch(() => undefined);
   }
 
   /**
    * Forget the current process/socket so the next command starts mpv fresh.
    * Used both on an unexpected exit (auto-respawn) and during teardown.
    */
-  private resetConnection(): void {
+  private resetConnection(reason: "exit" | "failed" | "quit"): void {
+    const proc = this.proc;
+    this.cancelStartup?.(Error("mpv quit"));
+    this.proc = null;
     this.nextEntry = null;
     this.currentEntryId = null;
     this.lastAdvancedToken = null;
@@ -154,7 +143,7 @@ export class MpvPlayer extends EventEmitter {
     if (this.spectrumTimer) clearTimeout(this.spectrumTimer);
     this.spectrumTimer = null;
     this.meters.forEach(m => m.clear());
-    if (this.spectrumEnabled) this.emit("spectrum", BANDS.map(() => -120));
+    if (reason !== "quit" && this.spectrumEnabled) this.emit("spectrum", BANDS.map(() => -120));
     if (this.sock) {
       try {
         this.sock.destroy();
@@ -166,12 +155,18 @@ export class MpvPlayer extends EventEmitter {
     this.ready = null;
     this.buf = "";
     // Fail any in-flight requests so awaiters do not hang forever.
-    for (const [, p] of this.pending) { clearTimeout(p.timer); p.reject(new Error("mpv connection reset")); }
+    for (const p of this.pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(new Error(reason === "quit" ? "mpv quit" : "mpv connection reset"));
+    }
     this.pending.clear();
-    // On unix the socket file lingers; best-effort unlink before the next spawn.
+    if (proc && reason !== "exit") {
+      if (reason === "quit") proc.once("exit", () => { if (!this.proc) this.emit("quit"); });
+      try { proc.kill(); } catch { /* already gone */ }
+      if (reason === "failed") for (const pipe of proc.stdio) pipe?.destroy();
+    }
     this.unlinkSocket();
-    // Each respawn gets a brand-new endpoint to avoid colliding with a stale one.
-    this.ipcPath = MpvPlayer.makeIpcPath();
+    if (reason !== "quit") this.ipcPath = MpvPlayer.makeIpcPath();
   }
 
   /** Best-effort removal of the unix socket file (no-op on Windows pipes). */
@@ -186,9 +181,7 @@ export class MpvPlayer extends EventEmitter {
 
   private ensureStarted(): Promise<void> {
     if (this.ready) return this.ready;
-    this.quitting = false;
-    this.ready = new Promise<void>((resolve, reject) => {
-      let settled = false;
+    const ready = new Promise<void>((resolve, reject) => {
       // mpv quits on EOF of this inherited IPC pipe, including when Node is
       // killed and cannot run React cleanup or signal/exit handlers. Keep it
       // separate from the reconnectable command socket and spectrum pipes.
@@ -222,6 +215,7 @@ export class MpvPlayer extends EventEmitter {
       if (process.platform !== "win32") proc.stdio[lifetimeFd]?.on("data", () => {});
       if (this.spectrumEnabled) BANDS.forEach((_, i) => {
         proc.stdio[i + 3]?.on("data", (chunk: Buffer) => {
+          if (this.proc !== proc) return;
           this.meters[i]!.push(chunk.toString());
           if (this.spectrumTimer) return;
           this.spectrumTimer = setTimeout(() => {
@@ -230,36 +224,42 @@ export class MpvPlayer extends EventEmitter {
           }, 50);
         });
       });
-      proc.on("error", (err) => {
-        if (settled) return;
-        settled = true;
-        reject(err instanceof Error ? err : new Error(String(err)));
-      });
-      proc.on("exit", () => {
-        // Distinguish a clean shutdown from a mid-session crash.
-        if (this.quitting) {
-          this.emit("quit");
-          return;
-        }
-        // Unexpected exit: drop state so the next command respawns mpv.
-        this.resetConnection();
+      let connecting: net.Socket | undefined;
+      let retry: ReturnType<typeof setTimeout> | undefined;
+      const deadline = setTimeout(() => fail(Error("could not connect to mpv IPC (timed out)")), CONNECT_TIMEOUT_MS);
+      const finish = () => {
+        clearTimeout(deadline);
+        clearTimeout(retry);
+        this.cancelStartup = undefined;
+      };
+      const fail = (error: Error) => {
+        if (this.proc !== proc || !this.cancelStartup) return;
+        finish();
+        connecting?.destroy();
+        reject(error);
+      };
+      this.cancelStartup = fail;
+      proc.on("error", fail);
+      proc.once("exit", () => {
+        // A timed-out child may exit after another attempt has connected.
+        if (this.proc !== proc) return;
+        fail(Error("mpv exited before IPC connected"));
+        this.resetConnection("exit");
         this.emit("quit");
       });
 
-      const deadline = Date.now() + CONNECT_TIMEOUT_MS;
       const tryConnect = (): void => {
-        if (settled) return;
         const sock = net.connect(this.ipcPath);
+        connecting = sock;
         sock.on("connect", () => {
-          if (settled) {
+          if (this.proc !== proc || !this.cancelStartup) {
             sock.destroy();
             return;
           }
-          settled = true;
+          finish();
           this.sock = sock;
           sock.setEncoding("utf8");
           sock.on("data", (d: string) => this.onData(d));
-          sock.on("error", () => undefined);
           this.setupObservers();
           // Make sure the configured volume is honored even if --volume was ignored.
           void this.write(["set_property", "volume", this.initialVolume]).catch(
@@ -270,22 +270,16 @@ export class MpvPlayer extends EventEmitter {
         });
         sock.on("error", () => {
           sock.destroy();
-          if (settled) return;
-          if (Date.now() >= deadline) {
-            settled = true;
-            reject(new Error("could not connect to mpv IPC (timed out)"));
-            return;
-          }
-          setTimeout(tryConnect, CONNECT_RETRY_MS);
+          if (this.proc === proc && this.cancelStartup) retry = setTimeout(tryConnect, CONNECT_RETRY_MS);
         });
       };
       tryConnect();
     });
-    // If the start fails, clear the cached promise so a later call can retry.
-    this.ready.catch(() => {
-      if (this.ready) this.ready = null;
+    this.ready = ready;
+    ready.catch(() => {
+      if (this.ready === ready) this.resetConnection("failed");
     });
-    return this.ready;
+    return ready;
   }
 
   private onData(chunk: string): void {
@@ -345,14 +339,11 @@ export class MpvPlayer extends EventEmitter {
   }
 
   private setupObservers(): void {
-    this.write(["observe_property", 1, "time-pos"]).catch(() => undefined);
-    this.write(["observe_property", 2, "duration"]).catch(() => undefined);
-    this.write(["observe_property", 3, "pause"]).catch(() => undefined);
     // Observe volume too, so external volume changes surface in the now-playing bar.
-    this.write(["observe_property", 4, "volume"]).catch(() => undefined);
-    this.write(["observe_property", 5, "seekable"]).catch(() => undefined);
-    this.write(["observe_property", 6, "metadata"]).catch(() => undefined);
-    ["audio-codec-name", "audio-params", "audio-out-params", "audio-bitrate", "chapter-list", "chapter", "track-list", "sub-visibility", "ontop"].forEach((name, i) => {
+    ["time-pos", "duration", "pause", "volume", "seekable", "metadata"].forEach((name, i) => {
+      this.write(["observe_property", 1 + i, name]).catch(() => undefined);
+    });
+    ["audio-codec-name", "audio-params", "audio-out-params", "audio-bitrate", "chapter-list", "track-list", "sub-visibility", "ontop"].forEach((name, i) => {
       this.write(["observe_property", 20 + i, name]).catch(() => undefined);
     });
   }
@@ -424,6 +415,8 @@ export class MpvPlayer extends EventEmitter {
       await this.command(["set_property", "pause", startPaused]);
       if (epoch !== this.loadEpoch) throw new Error("mpv load cancelled");
       this.loaded = false;
+      await this.command(["set_property", "replaygain", this.replayGain === "off" ? "no" : this.replayGain]).catch(() => {});
+      if (epoch !== this.loadEpoch) throw new Error("mpv load cancelled");
       let timer: ReturnType<typeof setTimeout>;
       let loaded: () => void;
       let cancelled: () => void;
@@ -435,7 +428,6 @@ export class MpvPlayer extends EventEmitter {
         timer = setTimeout(() => reject(new Error("mpv file load timed out")), 10000);
       });
       try {
-        await this.command(["set_property", "replaygain", this.replayGain === "off" ? "no" : this.replayGain]).catch(() => {});
         await Promise.all([this.command(this.mediaCommand(media, "replace")), ready]);
         await this.setEqualizer(this.equalizer).catch(() => {
           this.equalizer = validEqualizer(undefined);
@@ -579,35 +571,11 @@ export class MpvPlayer extends EventEmitter {
    * and (on unix) unlink the socket file. Safe to call more than once.
    */
   quit(): void {
-    this.nextEntry = null;
     this.loadEpoch++;
     this.emit("load-cancelled");
-    this.quitting = true;
-    this.loaded = false;
-    if (this.spectrumTimer) clearTimeout(this.spectrumTimer);
-    this.spectrumTimer = null;
-    this.meters.forEach(m => m.clear());
     try {
       this.sock?.write(JSON.stringify({ command: ["quit"] }) + "\n");
-    } catch {
-      // ignore
-    }
-    try {
-      this.sock?.destroy();
-    } catch {
-      // ignore
-    }
-    this.sock = null;
-    for (const [, p] of this.pending) { clearTimeout(p.timer); p.reject(new Error("mpv quit")); }
-    this.pending.clear();
-    try {
-      this.proc?.kill();
-    } catch {
-      // ignore
-    }
-    this.proc = null;
-    this.ready = null;
-    this.buf = "";
-    this.unlinkSocket();
+    } catch { /* already disconnected */ }
+    this.resetConnection("quit");
   }
 }
