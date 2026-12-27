@@ -601,6 +601,10 @@ npm run build
 The codebase is TypeScript, React and Ink. mpv handles playback; yt-dlp and ffmpeg
 handle online media and conversion.
 
+Run `TERM=xterm-256color NODE_ENV=production node --import tsx scripts/bench-row-rendering.tsx`
+to time queue redraws and video row formatting with generated data. Add
+`--max-opt=0` before `--import` to run the same checks with V8 optimisations disabled.
+
 The live visualiser is enabled by default on Mac and Linux. Press lowercase `v` in
 Now Playing to cycle styles; uppercase `V` controls decorative motion instead. See
 the [visualiser notes](docs/visualiser-prototype.md) for how it works and its

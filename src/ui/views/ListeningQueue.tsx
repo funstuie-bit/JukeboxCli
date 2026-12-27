@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Box, Text } from "ink";
 import { useStore, usePlayback } from "../store";
 import { cleanText, formatDuration, trackDisplayTitle } from "../../util/format";
-import stringWidth from "string-width";
+import { fitCells } from "../cells";
 import { RULE } from "../theme";
 import { isLive, isStream } from "../../player/media";
 import { useArtworkPalette } from "../hooks/useArtworkPalette";
@@ -98,10 +98,7 @@ export function ListeningQueue({ height, width, active, framed = false, controls
 /** Pad/truncate by terminal cells, so emoji and CJK cannot displace duration. */
 export function queueContentWidth(width: number): number { return Math.max(0, width); }
 export function fitRow(text: string, width: number): string {
-  const limit = Math.max(0, width);
-  let out = "";
-  for (const ch of text) { if (stringWidth(out + ch) > limit) break; out += ch; }
-  return out + " ".repeat(Math.max(0, limit - stringWidth(out)));
+  return fitCells(text, width, { pad: true });
 }
 export function queueRow(artist: string, title: string, time: string, width: number, marker = "  ", source = ""): string {
   const sourceW = source ? 5 : 0;
