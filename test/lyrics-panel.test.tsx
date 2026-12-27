@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render, cleanup } from "ink-testing-library";
 import stringWidth from "string-width";
+import * as layout from "../src/ui/components/lyric-layout";
 import { LyricsPanel } from "../src/ui/components/LyricsPanel";
 import { StoreContext } from "../src/ui/store";
 import { makeStore, makeFakePlayback } from "../scripts/fake-data";
@@ -9,7 +10,7 @@ import { loadLyrics, type LyricsResult } from "../src/player/lyrics";
 vi.mock("../src/player/lyrics", async original => ({ ...await original<typeof import("../src/player/lyrics")>(), loadLyrics: vi.fn() }));
 const fixture: LyricsResult = { message: "", lyrics: { source: "LRCLIB", lines: [{ at: 0, text: "Fixture line" }], plain: ["Fixture line"] } };
 const wait = (ms = 450) => new Promise(r => setTimeout(r, ms));
-afterEach(() => { cleanup(); vi.resetAllMocks(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.resetAllMocks(); });
 describe("lyrics panel boundaries", () => {
   it("centres a small neighbourhood around the active line instead of showing the whole song", async () => {
     const lines = Array.from({ length: 20 }, (_, i) => ({ at: i, text: `Fixture number ${i}` }));
@@ -24,6 +25,35 @@ describe("lyrics panel boundaries", () => {
     view.stdin.write("\u001b[A"); await wait(30); expect(view.lastFrame()).toContain("browsing");
     view.stdin.write("f"); await wait(30); expect(view.lastFrame()).toContain("following playback");
     expect(loadLyrics).toHaveBeenCalledTimes(1);
+  });
+  it("moves the highlight without rewrapping until width, sync mode or lyrics change", async () => {
+    const lines = Array.from({ length: 100 }, (_, i) => ({ at: i, text: `Fixture ${i} 東京` }));
+    vi.mocked(loadLyrics).mockResolvedValueOnce({ message: "", lyrics: { source: "Local LRC", lines, plain: ["Plain version"] } })
+      .mockResolvedValueOnce(fixture);
+    const wrap = vi.spyOn(layout, "wrapLyric");
+    const playback = makeFakePlayback({ position: 7 });
+    const store = makeStore({ playback });
+    const node = (width = 70) => <StoreContext.Provider value={store}><LyricsPanel width={width} height={14} active /></StoreContext.Provider>;
+    const view = render(node());
+    await vi.waitFor(() => expect(view.lastFrame()).toContain("› Fixture 7 東京"), { timeout: 3000 });
+    expect(wrap).toHaveBeenCalledTimes(lines.length);
+    wrap.mockClear();
+    for (const position of [8, 87, 4]) {
+      playback.getState().position = position;
+      view.rerender(node());
+      expect(view.lastFrame()).toContain(`› Fixture ${position} 東京`);
+    }
+    expect(wrap).not.toHaveBeenCalled();
+    view.rerender(node(35));
+    expect(wrap).toHaveBeenCalledTimes(lines.length);
+    expect(view.lastFrame()).toContain("› Fixture 4 東京");
+    playback.getState().engine = "external";
+    view.rerender(node(35));
+    expect(view.lastFrame()).toContain("Plain version");
+    playback.getState().track = { ...playback.getState().track!, id: "replacement" };
+    view.rerender(node(35));
+    await vi.waitFor(() => expect(view.lastFrame()).toContain("Fixture line"), { timeout: 3000 });
+    expect(view.lastFrame()).not.toContain("Plain version");
   });
   it("wraps long active lines within a narrow panel and shows genuine word-sync status", async () => {
     const words = [{ at: 0, text: "First" }, { at: 1, text: "second" }, { at: 2, text: "東京🎵" }, { at: 3, text: "longlonglongword" }];
