@@ -1,3 +1,4 @@
+import { shuffledOrder } from "../../player/order";
 import type { PlaybackMode } from "../../player/media";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Box, Text } from "ink";
@@ -5,46 +6,30 @@ import { useActionInput as useInput } from "../hooks/useActionInput";
 import { Select } from "../components/Select";
 import {
   useStore,
-  useQueueDoneCount,
   useLibrary,
   usePlaybackSelector,
 } from "../store";
 import { Header } from "../components/Header";
-import { SourceTabs, type SourceFilter } from "../components/SourceTabs";
+import { SourceTabs } from "../components/SourceTabs";
 import { TextField } from "../components/TextField";
 import { SongList, type SongGroup } from "../components/SongList";
-import { COLOR, ICON } from "../theme";
+import { ICON } from "../theme";
 import { BrowsePreview } from "../components/BrowsePreview";
 import { cleanText, formatDuration } from "../../util/format";
-import { deleteTracks } from "../../library/delete";
+import { deleteLocalTrack } from "../delete-local-track";
+import { useSourceTabs } from "../hooks/useSourceTabs";
+import { SearchRow } from "../components/SearchRow";
 import { displaySource } from "../../library/drift";
 import { renameTrack } from "../../library/rename";
 import { SOURCE_LABELS, type SourceId, type Track } from "../../library/types";
 import { libraryCollections, type BrowseMode } from "../../library/browse";
 import path from "node:path";
 
-const SOURCE_ORDER: SourceId[] = [
-  "youtube",
-  "soundcloud",
-  "spotify",
-  "link",
-  "local",
-];
-
-/** Fisher-Yates shuffle (returns a new array). */
-function shuffle<T>(arr: T[]): T[] {
-  const out = [...arr];
-  for (let i = out.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [out[i], out[j]] = [out[j]!, out[i]!];
-  }
-  return out;
-}
-
 /** Source/search filters shared by song, artist and album browsing. */
 import { usePalette } from "../palette";
 export function Library() {
   const COLOR = usePalette();
+  const store = useStore();
   const {
     library,
     config,
@@ -52,23 +37,20 @@ export function Library() {
     region,
     setSection,
     setCaptureMode,
-    queue,
     playback,
     pendingSearch,
     setPendingSearch,
     compact,
     contentWidth,
     listRows,
-  } = useStore();
-  const doneCount = useQueueDoneCount(queue);
-  const libVersion = useLibrary(library);
+  } = store;
+  useLibrary(library);
   const playingId = usePlaybackSelector(playback, (s) => s.track?.id);
   const focused = region === "content";
 
   // Text search + a source tab filter.
   const [q, setQ] = useState("");
   const [editing, setEditing] = useState(false);
-  const [filter, setFilter] = useState<SourceFilter>("all");
   const [browseMode, setBrowseMode] = useState<BrowseMode>("songs");
   const [collectionId, setCollectionId] = useState<string | null>(null);
   const [details, setDetails] = useState(true);
@@ -81,13 +63,7 @@ export function Library() {
   const [renamingTrackId, setRenamingTrackId] = useState<string | null>(null);
   const [newTrackTitle, setNewTrackTitle] = useState("");
 
-  const songs = useMemo(
-    // library.all() is already newest-first (addedAt desc); recompute on new
-    // downloads and on drift cleanup (prune/merge).
-    () => library.all(),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [library, doneCount, libVersion],
-  );
+  const songs = library.all();
 
   // Tabs group by where each file sits on disk, not where it was downloaded
   // from, so re-sorting music between the top-level folders re-tabs it.
@@ -97,39 +73,10 @@ export function Library() {
     return (t: Track): SourceId => m.get(t.id) ?? t.source;
   }, [songs, config.libraryDir]);
 
-  // Sources that actually have songs, in canonical order, for the filter tabs.
-  const presentSources = useMemo(() => {
-    const set = new Set(songs.map(srcOf));
-    return SOURCE_ORDER.filter((s) => set.has(s));
-  }, [songs, srcOf]);
-  const tabs = useMemo<SourceFilter[]>(
-    () => ["all", ...presentSources],
-    [presentSources],
-  );
-
-  // Per-source totals shown beside each tab, so the bar reads as a real
-  // segmented control. Counts reflect the whole library, not the search.
-  const countBySource = useMemo(() => {
-    const m = new Map<SourceId, number>();
-    for (const t of songs) {
-      const s = srcOf(t);
-      m.set(s, (m.get(s) ?? 0) + 1);
-    }
-    return m;
-  }, [songs, srcOf]);
-  const tabCount = (tb: SourceFilter): number =>
-    tb === "all" ? songs.length : countBySource.get(tb) ?? 0;
-
-  // If the active source disappears (e.g. its last song is removed), fall back.
+  const { filter, tabs, tabCount, inSource, stepSourceTab, presentSources } = useSourceTabs(songs, srcOf);
   useEffect(() => {
-    if (filter !== "all" && !presentSources.includes(filter)) setFilter("all");
-  }, [filter, presentSources]);
-
-  // Tracks narrowed to the active source tab.
-  const inSource = useMemo(
-    () => (filter === "all" ? songs : songs.filter((t) => srcOf(t) === filter)),
-    [filter, songs, srcOf],
-  );
+    if (!songs.length) setEditing(false);
+  }, [songs.length]);
 
   // Memoized: fuzzy search over the whole library must run on query/tab/data
   // changes only, never on playback-tick or cursor re-renders.
@@ -169,8 +116,7 @@ export function Library() {
             title: `${SOURCE_LABELS[src]}  ${ICON.dot}  ${tracks.length}`,
             items: tracks.map(toItem),
           };
-        })
-        .filter((g) => g.items.length > 0);
+        });
     }
     return [{ items: visible.map(toItem) }];
   }, [searching, visible, filter, presentSources, inSource, srcOf, browsingCollections, collections, collectionId]);
@@ -208,9 +154,9 @@ export function Library() {
   useEffect(() => {
     if (pendingSearch && focused) {
       setPendingSearch(false);
-      setEditing(true);
+      if (songs.length && !confirm && !renaming) setEditing(true);
     }
-  }, [pendingSearch, focused, setPendingSearch]);
+  }, [pendingSearch, focused, setPendingSearch, songs.length, confirm, renaming]);
 
   // Browsing keys:
   //   "/" opens search
@@ -224,26 +170,16 @@ export function Library() {
       }
       if (input === "i") { setDetails(v => !v); return; }
       if (key.escape && collectionId !== null) { setCollectionId(null); return; }
-      if (input === "/") {
+      if (input === "/" && songs.length) {
         setEditing(true);
         return;
       }
       if (input === "[" || input === "]") {
-        const dir = input === "]" ? 1 : -1;
-        const i = tabs.indexOf(filter);
-        setFilter(tabs[(i + dir + tabs.length) % tabs.length]!);
+        stepSourceTab(input === "]" ? 1 : -1);
         setCollectionId(null);
       }
     },
     { isActive: focused && !editing && !confirm && !renaming },
-  );
-
-  // esc closes the search box (back to browsing), without leaving the section.
-  useInput(
-    (_input, key) => {
-      if (key.escape) setEditing(false);
-    },
-    { isActive: focused && editing },
   );
 
   // esc cancels rename.
@@ -279,10 +215,7 @@ export function Library() {
         const t = library.get(confirm.id);
         setConfirm(null);
         if (!t) return;
-        void (async () => {
-          if (playingId === t.id) await playback.stop();
-          await deleteTracks(library, [t], config.libraryDir);
-        })();
+        void deleteLocalTrack(store, t);
       }
     },
     { isActive: focused && confirm !== null },
@@ -301,7 +234,7 @@ export function Library() {
     (value: string, mode?: PlaybackMode) => {
       if (browsingCollections) { setCollectionId(value); return; }
       if (value === "__shuffle__") {
-        const shuffled = shuffle(visible);
+        const shuffled = shuffledOrder(visible.length, -1).map(i => visible[i]!);
         if (shuffled.length > 0) playTrack(shuffled[0]!, shuffled);
         return;
       }
@@ -349,7 +282,7 @@ export function Library() {
   const reserveRows = 1 + (showBrowseRow ? 1 : 0) + (showSearchRow ? (compact ? 1 : 2) : 0);
   // Keep at least three song rows; hide details in short terminals.
   const artworkPreview = config.browseArtwork && contentWidth >= 100 && !compact && listRows - reserveRows >= 10;
-  const showDetails = (details || artworkPreview) && !compact && listRows - reserveRows >= 7;
+  const showDetails = details && !compact && listRows - reserveRows >= 7;
   const preview = showDetails ? (id: string | undefined) => {
     if (browsingCollections) {
       const c = collections.find(item => item.id === id);
@@ -394,19 +327,8 @@ export function Library() {
               />
             </>
           ) : (
-            <>
-              <Text dimColor>{`${ICON.pointer} `}</Text>
-              {focused && editing ? (
-                <TextField
-                  defaultValue={q}
-                  placeholder="Search by name…"
-                  onChange={setQ}
-                  onSubmit={() => setEditing(false)}
-                />
-              ) : (
-                <Text dimColor>{q || "Press / to search…"}</Text>
-              )}
-            </>
+            <SearchRow editing={focused && editing} query={q} placeholder="Search by name…"
+              hint="Press / to search…" onChange={setQ} onClose={() => setEditing(false)} />
           )}
         </Box>
       ) : null}

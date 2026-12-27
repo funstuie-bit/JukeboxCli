@@ -138,27 +138,19 @@ export function useQueueItems(queue: DownloadQueue): QueueItem[] {
   return items;
 }
 
-/** Subscribe to library changes (prune / merge), returning a version counter. */
-export function useLibrary(library: Library): number {
-  const [version, setVersion] = useState<number>(() => library.getVersion());
+/** Subscribe to library or play-history changes, returning a version counter. */
+function useVersion(store: Library | PlayHistory): number {
+  const [version, setVersion] = useState<number>(() => store.getVersion());
   useEffect(() => {
-    const off = library.onChange(() => setVersion(library.getVersion()));
-    setVersion(library.getVersion());
+    const off = store.onChange(() => setVersion(store.getVersion()));
+    setVersion(store.getVersion());
     return off;
-  }, [library]);
+  }, [store]);
   return version;
 }
 
-/** Subscribe to play-history changes, returning a version counter. */
-export function useHistory(history: PlayHistory): number {
-  const [version, setVersion] = useState<number>(() => history.getVersion());
-  useEffect(() => {
-    const off = history.onChange(() => setVersion(history.getVersion()));
-    setVersion(history.getVersion());
-    return off;
-  }, [history]);
-  return version;
-}
+export const useLibrary = useVersion;
+export const useHistory = useVersion;
 
 /**
  * Subscribe to a single slice of playback state. Re-renders only when the
@@ -206,14 +198,5 @@ export function useQueueDoneCount(queue: DownloadQueue): number {
 
 /** Subscribe to playback state (now-playing bar). */
 export function usePlayback(playback: Playback): PlaybackState {
-  const [state, setState] = useState<PlaybackState>(() => playback.getState());
-  useEffect(() => {
-    const on = (s: PlaybackState): void => setState(s);
-    playback.on("state", on);
-    setState(playback.getState());
-    return () => {
-      playback.off("state", on);
-    };
-  }, [playback]);
-  return state;
+  return usePlaybackSelector(playback, state => state);
 }
