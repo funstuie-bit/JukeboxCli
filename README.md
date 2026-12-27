@@ -400,7 +400,9 @@ profile files as private.
 
 With 256 or more queue entries, JukeboxCli saves position changes in a small
 `listening-session.json.progress` file alongside the queue. Normal exit saves
-the complete session. After a crash, the player uses the latest valid position
+up to 50,000 queue entries. For longer queues the player shows a notice
+and saves the current track and upcoming tracks in play order, filling any
+remaining space with previous tracks. After a crash, the player uses the latest valid position
 that matches the saved queue. The full snapshot refreshes whenever the saved
 position changes by a minute, so older versions or a missing progress file
 leave you within a minute of the last successful save.

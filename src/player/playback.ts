@@ -11,8 +11,10 @@ import { MpvPlayer } from "./mpv";
 import { dispatchMediaAction } from "./media-keys";
 import { onEndedDecision, shuffledOrder, stepIndex } from "./order";
 import { openPath } from "../util/open-path";
-import type { ListeningSession } from "./session";
+import { MAX_SESSION_TRACKS, type ListeningSession } from "./session";
 import { QueueContinuation, type QueueLoader } from "./continuation";
+
+const SESSION_LIMIT_NOTICE = `Only ${MAX_SESSION_TRACKS.toLocaleString("en-US")} queue entries will be restored next time`;
 
 export type Engine = "mpv" | "external";
 /**
@@ -393,9 +395,23 @@ export class Playback extends EventEmitter {
   }
 
   session(): ListeningSession {
-    const streams = Object.fromEntries(this.state.list.filter(isStream).map(t => [t.id, streamMetadata(t)]));
-    return { version: 2, streams, ids: this.state.list.map(t => t.id), index: this.state.index,
-      order: [...this.order], backStack: [...this.backStack], position: isLive(this.state.track) ? 0 : this.state.position,
+    let { list, index } = this.state;
+    let { order, backStack } = this;
+    if (order.length > MAX_SESSION_TRACKS) {
+      // Keep the next entries in play order, filling spare room with previous
+      // entries. Preserve underlying list order when shuffle is turned off.
+      const start = Math.max(0, Math.min(order.indexOf(index), order.length - MAX_SESSION_TRACKS));
+      const window = order.slice(start, start + MAX_SESSION_TRACKS);
+      const kept = [...window].sort((a, b) => a - b);
+      const remap = new Map(kept.map((original, i) => [original, i]));
+      list = kept.map(i => list[i]!);
+      index = remap.get(index) ?? -1;
+      order = window.map(i => remap.get(i)!);
+      backStack = backStack.filter(i => remap.has(i)).map(i => remap.get(i)!);
+    }
+    const streams = Object.fromEntries(list.filter(isStream).map(t => [t.id, streamMetadata(t)]));
+    return { version: 2, streams, ids: list.map(t => t.id), index,
+      order: [...order], backStack: [...backStack], position: isLive(this.state.track) ? 0 : this.state.position,
       volume: this.state.volume, shuffle: Boolean(this.state.shuffle), repeat: this.state.repeat };
   }
 
@@ -421,7 +437,11 @@ export class Playback extends EventEmitter {
   async restoreSession(s: ListeningSession, resolve: (id: string) => LibraryTrack | undefined): Promise<void> {
     const list: Track[] = [];
     const map = new Map<number, number>();
-    s.ids.forEach((id, i) => { const t = resolve(id) ?? s.streams?.[id]; if (t) { map.set(i, list.length); list.push(t); } });
+    const streams = s.version === 2 ? s.streams : undefined;
+    s.ids.forEach((id, i) => {
+      const t = resolve(id) ?? (streams && Object.hasOwn(streams, id) ? streams[id] : undefined);
+      if (t) { map.set(i, list.length); list.push(t); }
+    });
     const remap = (xs: number[]) => xs.flatMap(i => map.has(i) ? [map.get(i)!] : []);
     this.order = remap(s.order);
     this.backStack = remap(s.backStack);
@@ -537,6 +557,8 @@ export class Playback extends EventEmitter {
   private update(patch: Partial<PlaybackState>): void {
     if (patch.error && patch.error !== this.state.error) void logEvent("player", patch.error);
     this.state = { ...this.state, ...patch };
+    if (this.state.list.length > MAX_SESSION_TRACKS) this.state.notice ??= SESSION_LIMIT_NOTICE;
+    else if (this.state.notice === SESSION_LIMIT_NOTICE) this.state.notice = undefined;
     if (patch.track !== undefined || patch.broadcastTitle !== undefined || patch.loading === false) {
       const track = this.state.track;
       this.mpv?.setMediaTitle?.(track ? [track.artist, track.title, this.state.broadcastTitle].filter(Boolean).join(" · ") : "JukeboxCli");

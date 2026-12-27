@@ -3,7 +3,7 @@ import { lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSy
 import path from "node:path";
 import { paths } from "../config/paths";
 import type { Playback } from "./playback";
-import { isHttpUrl, streamMetadata, type StreamTrack } from "./media";
+import { readStreamMetadata, type StreamTrack } from "./media";
 
 export interface ListeningSession {
   version: 1 | 2;
@@ -17,6 +17,7 @@ export interface ListeningSession {
   shuffle: boolean;
   repeat: "off" | "all" | "one";
 }
+export const MAX_SESSION_TRACKS = 50_000;
 export const sessionFile = path.join(paths.data, "listening-session.json");
 
 // Bound the position difference for older players and damaged checkpoints.
@@ -39,7 +40,7 @@ function readProgress(file: string, generation: string, position: number): numbe
 export function readSession(file = sessionFile): ListeningSession | null {
   try {
     const s = JSON.parse(readFileSync(file, "utf8"));
-    if (![1, 2].includes(s.version) || (s.version === 2 && (!s.streams || typeof s.streams !== "object")) || !Array.isArray(s.ids) || s.ids.length > 10000 ||
+    if (![1, 2].includes(s.version) || (s.version === 2 && (!s.streams || typeof s.streams !== "object")) || !Array.isArray(s.ids) || s.ids.length > MAX_SESSION_TRACKS ||
         !s.ids.every((id: unknown) => typeof id === "string") ||
         !Number.isInteger(s.index) || s.index < -1 || s.index >= s.ids.length ||
         !Array.isArray(s.order) || s.order.length !== s.ids.length ||
@@ -51,20 +52,12 @@ export function readSession(file = sessionFile): ListeningSession | null {
         !Number.isFinite(s.volume) || s.volume < 0 || s.volume > 100 ||
         typeof s.shuffle !== "boolean" || !["off", "all", "one"].includes(s.repeat)) return null;
     if (s.version === 2) {
-      if (Array.isArray(s.streams) || Object.keys(s.streams).length > 10000) return null;
+      if (Array.isArray(s.streams) || Object.keys(s.streams).length > MAX_SESSION_TRACKS) return null;
       const streams: Record<string, StreamTrack> = {};
       for (const [id, value] of Object.entries(s.streams)) {
-        const t = value as StreamTrack;
-        if (!t || t.kind !== "stream" || t.id !== id || !id.startsWith("stream:") ||
-            typeof t.title !== "string" || typeof t.sourceTrackId !== "string" ||
-            !["youtube", "soundcloud", "link"].includes(t.source) || !isHttpUrl(t.streamUrl) ||
-            [t.artist, t.album, t.playlist, t.addedAt].some(v => v !== undefined && typeof v !== "string") ||
-            (t.thumbnailUrl !== undefined && !isHttpUrl(t.thumbnailUrl)) ||
-            (t.stationWebsite !== undefined && !isHttpUrl(t.stationWebsite)) ||
-            (t.streamType !== undefined && !["extractor", "direct", "radio"].includes(t.streamType)) ||
-            (t.isLive !== undefined && typeof t.isLive !== "boolean") ||
-            (t.durationSec !== undefined && (!Number.isFinite(t.durationSec) || t.durationSec < 0))) return null;
-        streams[id] = streamMetadata(t);
+        const stream = readStreamMetadata(id, value);
+        if (!stream || !id.startsWith("stream:") || !["youtube", "soundcloud", "link"].includes(stream.source)) return null;
+        streams[id] = stream;
       }
       s.streams = streams;
       // Only a matching, fully written checkpoint can override the position.
@@ -73,6 +66,8 @@ export function readSession(file = sessionFile): ListeningSession | null {
         s.position = readProgress(`${file}.progress`, s.generation, s.position);
         delete s.generation;
       }
+    } else {
+      delete s.streams;
     }
     return s as ListeningSession;
   } catch { return null; }
