@@ -6,6 +6,51 @@ const audioCodecs = new Map([
   ["m4a", "aac"], ["aac", "aac"], ["opus", "libopus"], ["vorbis", "libvorbis"],
 ]);
 
+const audioMuxers = new Map([
+  ["mp3", "mp3"], ["flac", "flac"], ["wav", "wav"],
+  ["m4a", "ipod"], ["aac", "adts"], ["opus", "opus"], ["vorbis", "ogg"],
+]);
+
+const aacVbrBitrates = ["256k", "224k", "192k", "160k", "144k", "128k", "112k", "96k", "80k", "64k", "48k"];
+const opusVbrBitrates = ["192k", "160k", "144k", "128k", "112k", "96k", "80k", "64k", "56k", "48k", "32k"];
+
+/**
+ * Build single-pass ffmpeg re-encode arguments when yt-dlp skips ExtractAudio
+ * because the downloaded stream already matches the requested container.
+ */
+export function ffmpegReencodeSpec(
+  format: string,
+  quality = "0",
+): { codec: string; muxer: string; args: string[] } | undefined {
+  const codec = audioCodecs.get(format);
+  const muxer = audioMuxers.get(format);
+  if (!codec || !muxer) return undefined;
+
+  const q = quality.trim() || "0";
+  const isBitrate = /^\d+[kKmM]$/.test(q);
+  const level = Math.max(0, Math.min(10, Math.round(Number(q))));
+  const qualityArgs: string[] = [];
+  if (format === "mp3") {
+    qualityArgs.push(...(isBitrate ? ["-b:a", q] : ["-q:a", String(Number.isFinite(Number(q)) ? level : 0)]));
+  } else if (format === "vorbis") {
+    qualityArgs.push(...(isBitrate ? ["-b:a", q] : ["-q:a", String(Number.isFinite(Number(q)) ? 10 - level : 10)]));
+  } else if (format === "m4a" || format === "aac") {
+    qualityArgs.push("-b:a", isBitrate ? q : aacVbrBitrates[Number.isFinite(Number(q)) ? level : 0]!);
+  } else if (format === "opus") {
+    qualityArgs.push("-b:a", isBitrate ? q : opusVbrBitrates[Number.isFinite(Number(q)) ? level : 0]!);
+  }
+
+  const keepCover = format === "mp3" || format === "m4a" || format === "flac";
+  const args = [
+    ...(keepCover ? ["-map", "0", "-c:v", "copy"] : ["-map", "0:a", "-vn"]),
+    "-map_metadata", "0",
+    "-c:a", codec,
+    ...qualityArgs,
+    ...(format === "mp3" ? ["-id3v2_version", "3"] : []),
+  ];
+  return { codec, muxer, args };
+}
+
 /** yt-dlp audio extraction args: configurable format + quality. */
 export function audioFormatArgs(config?: Pick<Config, "audioFormat" | "audioQuality" | "formatString" | "reencodeAudio">): string[] {
   const args = ["-x"];

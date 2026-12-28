@@ -11,6 +11,7 @@ import { MouseRow } from "../components/MouseRow";
 import { playerBackground, playerBorder } from "../appearance";
 import { useShortcutInput } from "../hooks/useShortcutInput";
 import { shortcutLabel } from "../shortcuts";
+import { MAX_SESSION_TRACKS } from "../../player/session";
 
 export function ListeningQueue({ height, width, active, embedded = false, visible = true, framed = false, controlsOutside = false, upcoming = false }: {
   height?: number; width?: number; active?: boolean; embedded?: boolean; visible?: boolean; framed?: boolean; controlsOutside?: boolean; upcoming?: boolean;
@@ -28,7 +29,8 @@ export function ListeningQueue({ height, width, active, embedded = false, visibl
   const cols = (width ?? store.contentWidth) - (framed ? 4 : 0);
   const dense = (height ?? store.listRows) < 10;
   const columns = cols >= 48 && !dense;
-  const rows = Math.max(1, (height ?? store.listRows) - (framed ? dense ? 3 : 5 : dense ? 1 : 3) - (columns ? 1 : 0) - (!dense && state.continuationStatus ? 1 : 0));
+  const overSessionLimit = allEntries.length > MAX_SESSION_TRACKS;
+  const rows = Math.max(1, (height ?? store.listRows) - (framed ? dense ? 3 : 5 : dense ? 1 : 3) - (columns ? 1 : 0) - (!dense && (state.continuationStatus || overSessionLimit) ? 1 : 0));
   const selected = Math.min(cursor, Math.max(0, entries.length - 1));
   const focused = active ?? store.region === "content";
   useEffect(() => {
@@ -94,7 +96,8 @@ export function ListeningQueue({ height, width, active, embedded = false, visibl
       </Text></MouseRow>;
     })}
     {!dense ? <><Box flexGrow={1} />
-    {state.continuationStatus ? <Text color={COLOR.muted} wrap="truncate-end">{state.continuationStatus}</Text> : null}
+    {state.continuationStatus ? <Text color={COLOR.muted} wrap="truncate-end">{state.continuationStatus}</Text>
+      : overSessionLimit ? <Text color={COLOR.muted} wrap="truncate-end">{`Only ${MAX_SESSION_TRACKS.toLocaleString("en-US")} queue entries will be restored next time`}</Text> : null}
     {!controlsOutside ? <Text color={COLOR.muted} wrap="truncate-end">{upcoming ? "6 full queue · selected rows remain editable" : entries.length ? `› selected · ▶ playing / Ⅱ paused · 8 saved stations` : "6 Queue · 7 Discover"}</Text> : null}</> : null}
   </Box>;
 }

@@ -1,0 +1,424 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { promises as fs } from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { defaultConfig, loadConfig, saveConfig, consumeConfigNotice } from "../src/config/config";
+import { configFile } from "../src/config/paths";
+import { DownloadQueue } from "../src/download/queue";
+import { Library } from "../src/library/library";
+import { migrateOwnerLayout } from "../src/library/migrate";
+import { reconcileLibrary } from "../src/library/reconcile";
+import { renameTrack } from "../src/library/rename";
+import { libId, type Track } from "../src/library/types";
+import { sanitizeBindings, validBindings } from "../src/ui/shortcuts";
+import { detectInput } from "../src/sources/detect";
+import { normalizeHandle, ownerFromHandle } from "../src/sources/handle";
+import { feedsFromPlaylist } from "../src/player/feeds";
+import { readStations, saveStation, stationTrack } from "../src/player/stations";
+import { trackFromUrl } from "../src/player/url";
+import { MAX_SESSION_TRACKS } from "../src/player/session";
+import { Playback } from "../src/player/playback";
+import { ffmpegReencodeSpec } from "../src/ytdlp/args";
+import { downloadTrack } from "../src/ytdlp/ytdlp";
+import * as binaries from "../src/bin/binaries";
+import * as ytdlpFetch from "../src/bin/ytdlp-fetch";
+
+let root: string;
+
+beforeEach(async () => {
+  root = await fs.mkdtemp(path.join(os.tmpdir(), "jukebox-review-"));
+});
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await fs.rm(root, { recursive: true, force: true });
+});
+
+function hasRealTool(cmd: string): boolean {
+  try {
+    execFileSync(cmd, [cmd.endsWith("ffmpeg") ? "-version" : "--version"], { stdio: "ignore", timeout: 5000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+describe("Finding 1: concurrent title repairs never overwrite distinct recordings", () => {
+  async function runGatedRenameRace(mode: "restore" | "enqueue") {
+    const library = Library.empty();
+    const f1 = path.join(root, "111.mp3");
+    const f2 = path.join(root, "222.mp3");
+    await fs.writeFile(f1, "111");
+    await fs.writeFile(f2, "222");
+    const now = new Date().toISOString();
+    await library.upsert({
+      id: "youtube:111", source: "youtube", sourceTrackId: "111",
+      title: "111", filePath: f1, addedAt: now,
+    });
+    await library.upsert({
+      id: "youtube:222", source: "youtube", sourceTrackId: "222",
+      title: "222", filePath: f2, addedAt: now,
+    });
+
+    // Deterministically align both workers at the destination existence check
+    // (entryAt -> fs.lstat) before either publishes New title.mp3.
+    const realLstat = fs.lstat.bind(fs);
+    let arrived = 0;
+    let releaseBoth!: () => void;
+    const barrier = new Promise<void>(resolve => { releaseBoth = resolve; });
+    vi.spyOn(fs, "lstat").mockImplementation((async (p: Parameters<typeof fs.lstat>[0], opts?: Parameters<typeof fs.lstat>[1]) => {
+      if (String(p).endsWith("New title.mp3")) {
+        arrived++;
+        if (arrived === 2) releaseBoth();
+        else await barrier;
+      }
+      return realLstat(p, opts as never);
+    }) as typeof fs.lstat);
+
+    const queue = new DownloadQueue({ ...defaultConfig, libraryDir: root }, library, 2);
+    const inputs = [
+      { source: "youtube" as const, sourceLabel: "YouTube", track: { id: "111", title: "New title", downloadUrl: "fixture" } },
+      { source: "youtube" as const, sourceLabel: "YouTube", track: { id: "222", title: "New title", downloadUrl: "fixture" } },
+    ];
+    if (mode === "restore") {
+      queue.restore(inputs.map(i => ({ ...i, status: "pending" as const })));
+    } else {
+      queue.enqueue(inputs);
+    }
+
+    await vi.waitFor(() => expect(queue.activeCount).toBe(0), { timeout: 5000 });
+    queue.suspend();
+
+    expect(arrived).toBe(2);
+    const files = (await fs.readdir(root)).sort();
+    expect(files).toHaveLength(2);
+    const contents = (await Promise.all(files.map(name => fs.readFile(path.join(root, name), "utf8")))).sort();
+    expect(contents).toEqual(["111", "222"]);
+
+    const indexed = library.all();
+    expect(indexed).toHaveLength(2);
+    const paths = new Set(indexed.map(t => t.filePath));
+    expect(paths.size).toBe(2);
+    for (const track of indexed) {
+      expect(await fs.readFile(track.filePath, "utf8")).toBe(track.sourceTrackId);
+    }
+  }
+
+  it("preserves both recordings under a gated two-worker race on restore", async () => {
+    await runGatedRenameRace("restore");
+  });
+
+  it("preserves both recordings under a gated two-worker race on direct enqueue", async () => {
+    await runGatedRenameRace("enqueue");
+  });
+});
+
+describe("Finding 2: automatic jobs never move or rename preserveOriginal files", () => {
+  it("keeps inferred match at original path across two restarts and pending title repair", async () => {
+    const library = Library.empty();
+    const cfg = { ...defaultConfig, libraryDir: root, youtubeHandle: "alice" };
+    const oldDir = path.join(root, "YouTube", "Singles");
+    const targetDir = path.join(root, "YouTube", "alice", "Singles");
+    await fs.mkdir(oldDir, { recursive: true });
+    await fs.mkdir(targetDir, { recursive: true });
+
+    const originalSrc = path.join(oldDir, "12345.mp3");
+    const conflict = path.join(targetDir, "12345.mp3");
+    await fs.writeFile(originalSrc, "1234567890");
+    await fs.writeFile(conflict, "existing-conflict");
+
+    await library.upsert({
+      id: "youtube:12345",
+      source: "youtube",
+      sourceTrackId: "12345",
+      title: "12345",
+      filePath: originalSrc,
+      fileSize: 10,
+      addedAt: new Date().toISOString(),
+    });
+
+    // Blocked migration sets pendingOwnerMove: true.
+    await migrateOwnerLayout(library, cfg);
+    expect(library.get("youtube:alice:12345")?.pendingOwnerMove).toBe(true);
+
+    // Source and conflict disappear; an unrelated user file of the same size exists.
+    await fs.unlink(originalSrc);
+    await fs.unlink(conflict);
+    const userFile = path.join(root, "user.mp3");
+    await fs.writeFile(userFile, "USER-AUDIO"); // same 10-byte length
+    await reconcileLibrary(library, new Map(), root);
+
+    const relinked = library.get("youtube:alice:12345")!;
+    expect(relinked.filePath).toBe(userFile);
+    expect(relinked.preserveOriginal).toBe(true);
+    expect(relinked.pendingOwnerMove).toBeUndefined();
+
+    // Restart 1 + Restart 2 + restored pending title repair must leave user.mp3 untouched.
+    for (let restart = 0; restart < 2; restart++) {
+      await migrateOwnerLayout(library, cfg);
+      await reconcileLibrary(library, new Map(), root);
+      const queue = new DownloadQueue(cfg, library, 1);
+      queue.restore([{
+        source: "youtube",
+        sourceLabel: "YouTube",
+        track: { id: "12345", title: "Repaired Title", owner: "alice", downloadUrl: "fixture" },
+        status: "pending",
+      }]);
+      await vi.waitFor(() => expect(queue.activeCount).toBe(0));
+      queue.suspend();
+
+      expect(await fs.readFile(userFile, "utf8")).toBe("USER-AUDIO");
+      expect(library.get("youtube:alice:12345")?.filePath).toBe(userFile);
+      expect(library.get("youtube:alice:12345")?.title).toBe("12345");
+    }
+  });
+});
+
+describe("Finding 4: cancellation keeps disk and library index synchronized", () => {
+  it("honors abort before rename publication and finishes indexing if abort lands during publication", async () => {
+    const library = Library.empty();
+    const oldPath = path.join(root, "old.mp3");
+    const newPath = path.join(root, "New title.mp3");
+    await fs.writeFile(oldPath, "audio-bytes");
+    const track: Track = {
+      id: "youtube:old", source: "youtube", sourceTrackId: "old",
+      title: "old", filePath: oldPath, addedAt: new Date().toISOString(),
+    };
+    await library.upsert(track);
+
+    // Abort BEFORE publication: disk and index stay unchanged.
+    const pre = new AbortController();
+    pre.abort();
+    expect(await renameTrack(library, track, "New title", pre.signal)).toBe("failed");
+    expect(await fs.readFile(oldPath, "utf8")).toBe("audio-bytes");
+    await expect(fs.stat(newPath)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(library.get(track.id)?.filePath).toBe(oldPath);
+
+    // Abort DURING publication (right after fs.link succeeds): index MUST still update.
+    const mid = new AbortController();
+    const realLink = fs.link.bind(fs);
+    vi.spyOn(fs, "link").mockImplementationOnce(async (src, dst) => {
+      await realLink(src, dst);
+      mid.abort();
+    });
+    expect(await renameTrack(library, track, "New title", mid.signal)).toBe("renamed");
+    expect(await fs.readFile(newPath, "utf8")).toBe("audio-bytes");
+    await expect(fs.stat(oldPath)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(library.get(track.id)?.filePath).toBe(newPath);
+    expect(library.get(track.id)?.title).toBe("New title");
+  });
+
+  it("finishes indexing a playlist copy when cancellation lands after publication", async () => {
+    const library = Library.empty();
+    const src = path.join(root, "saved.mp3");
+    await fs.writeFile(src, "copy-bytes");
+    await library.upsert({
+      id: "youtube:saved", source: "youtube", sourceTrackId: "saved",
+      title: "Saved Song", filePath: src, addedAt: new Date().toISOString(),
+    });
+    const queue = new DownloadQueue({ ...defaultConfig, libraryDir: root }, library, 1);
+
+    const realLink = fs.link.bind(fs);
+    vi.spyOn(fs, "link").mockImplementationOnce(async (from, to) => {
+      await realLink(from, to);
+      queue.cancelAll();
+    });
+
+    queue.enqueue([{
+      source: "youtube", sourceLabel: "YouTube",
+      track: { id: "saved", title: "Saved Song", downloadUrl: "fixture", playlistTitle: "Set" },
+    }]);
+    await vi.waitFor(() => expect(queue.activeCount).toBe(0));
+    queue.suspend();
+
+    const target = path.join(root, "YouTube", "Set", "saved.mp3");
+    expect(await fs.readFile(target, "utf8")).toBe("copy-bytes");
+    expect(library.all().some(t => t.filePath === target)).toBe(true);
+    expect(queue.stats().done).toBe(1);
+    expect(queue.stats().canceled).toBe(0);
+  });
+});
+
+describe("Finding 5: one reserved shortcut drops only that key and keeps valid ones", () => {
+  it("preserves unrelated valid shortcuts, warns, and survives save/reload", async () => {
+    const raw = { volumeUp: "w", next: "ctrl+t", repeat: "%" };
+    const sanitized = sanitizeBindings(raw);
+    expect(sanitized.bindings).toEqual({ next: "ctrl+t", repeat: "%" });
+    expect(sanitized.dropped).toHaveLength(1);
+    expect(sanitized.dropped[0]).toMatchObject({ id: "volumeUp", key: "w" });
+    expect(validBindings(raw)).toEqual({ next: "ctrl+t", repeat: "%" });
+
+    // Round-trip through config.json: load -> warn -> save unrelated setting -> reload.
+    await fs.mkdir(path.dirname(configFile), { recursive: true });
+    const prior = await fs.readFile(configFile, "utf8").catch(() => null);
+    try {
+      await fs.writeFile(configFile, JSON.stringify({ ...defaultConfig, keybindings: raw }, null, 2), "utf8");
+      const loaded = await loadConfig();
+      expect(loaded.keybindings).toEqual({ next: "ctrl+t", repeat: "%" });
+      expect(consumeConfigNotice()).toContain("Volume up (w)");
+
+      await saveConfig({ ...loaded, vimNavigation: !loaded.vimNavigation });
+      const reloaded = await loadConfig();
+      expect(reloaded.keybindings).toEqual({ next: "ctrl+t", repeat: "%" });
+      expect(consumeConfigNotice()).toBe("");
+    } finally {
+      if (prior === null) await fs.rm(configFile, { force: true });
+      else await fs.writeFile(configFile, prior, "utf8");
+    }
+  });
+});
+
+describe("Finding 8: Unicode profile links canonicalize consistently and reject unsafe escapes", () => {
+  it("maps bare, literal Unicode, and percent-encoded URLs to one owner and track ID", () => {
+    const bare = ownerFromHandle("café");
+    const literalYt = detectInput("https://www.youtube.com/@café");
+    const encodedYt = detectInput("https://www.youtube.com/@caf%C3%A9");
+    const lowerEncodedYt = detectInput("https://www.youtube.com/@caf%c3%a9");
+    const decomposedYt = detectInput("https://www.youtube.com/@cafe\u0301");
+
+    expect(bare).toBe("café");
+    for (const d of [literalYt, encodedYt, lowerEncodedYt, decomposedYt]) {
+      expect(d).toEqual({ ok: true, source: "youtube", kind: "profile", value: "café" });
+      expect(ownerFromHandle((d as { ok: true; value: string }).value)).toBe(bare);
+      expect(libId("youtube", "xyz", ownerFromHandle((d as { ok: true; value: string }).value)))
+        .toBe(libId("youtube", "xyz", bare));
+    }
+
+    expect(detectInput("https://soundcloud.com/café")).toEqual({ ok: true, source: "soundcloud", kind: "profile", value: "café" });
+    expect(detectInput("https://soundcloud.com/caf%C3%A9")).toEqual({ ok: true, source: "soundcloud", kind: "profile", value: "café" });
+    expect(normalizeHandle("https://www.youtube.com/@caf%C3%A9")).toBe("café");
+
+    // Reject malformed escapes and decoded path separators / dot segments.
+    for (const bad of [
+      "https://www.youtube.com/@caf%ZZ",
+      "https://www.youtube.com/@caf%E0%A4%A",
+      "https://www.youtube.com/@foo%2Fbar",
+      "https://www.youtube.com/@foo%5Cbar",
+      "https://www.youtube.com/%2e%2e",
+      "https://soundcloud.com/caf%ZZ",
+      "https://soundcloud.com/foo%2Fbar",
+    ]) {
+      expect(detectInput(bad)).toMatchObject({ ok: false });
+    }
+  });
+});
+
+describe("Finding 9: forced re-encoding encodes even when source matches target container", () => {
+  it("builds valid ffmpeg re-encode specs for all audio formats", () => {
+    for (const [fmt, codec] of [
+      ["mp3", "libmp3lame"], ["m4a", "aac"], ["aac", "aac"],
+      ["opus", "libopus"], ["vorbis", "libvorbis"], ["flac", "flac"], ["wav", "pcm_s16le"],
+    ] as const) {
+      const spec = ffmpegReencodeSpec(fmt, "0");
+      expect(spec?.codec).toBe(codec);
+      expect(spec?.args).toContain(codec);
+    }
+  });
+
+  const canRunOffline = hasRealTool("ffmpeg") && hasRealTool("yt-dlp");
+  it.skipIf(!canRunOffline)("re-encodes a 64 kb/s MP3 payload when format is mp3 and reencodeAudio is true", async () => {
+    const ffmpegBin = execFileSync("which", ["ffmpeg"], { encoding: "utf8" }).trim();
+    const ytdlpBin = execFileSync("which", ["yt-dlp"], { encoding: "utf8" }).trim();
+    vi.spyOn(binaries, "ffmpegPath").mockReturnValue(ffmpegBin);
+    vi.spyOn(ytdlpFetch, "resolvedYtDlpPath").mockReturnValue(ytdlpBin);
+    const srcDir = path.join(root, "src");
+    const outDir = path.join(root, "out");
+    await fs.mkdir(srcDir, { recursive: true });
+    await fs.mkdir(outDir, { recursive: true });
+
+    const srcMp3 = path.join(srcDir, "tone.mp3");
+    execFileSync(ffmpegBin, [
+      "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+      "-c:a", "libmp3lame", "-b:a", "64k", srcMp3,
+    ], { stdio: "ignore" });
+    const streamMd5 = (file: string) =>
+      execFileSync(ffmpegBin, ["-i", file, "-map", "0:a", "-c", "copy", "-f", "md5", "-"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+    const originalAudioMd5 = streamMd5(srcMp3);
+
+    const server = http.createServer(async (_req, res) => {
+      const data = await fs.readFile(srcMp3);
+      res.writeHead(200, { "Content-Type": "audio/mpeg", "Content-Length": String(data.length) });
+      res.end(data);
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    try {
+      const res = await downloadTrack({
+        url: `http://127.0.0.1:${port}/tone.mp3`,
+        config: {
+          ...defaultConfig,
+          libraryDir: outDir,
+          audioFormat: "mp3",
+          audioQuality: "0",
+          reencodeAudio: true,
+          sleepInterval: 0,
+          maxSleepInterval: 0,
+          retries: 1,
+        },
+        sourceLabel: "Links",
+      });
+      expect(res.status).toBe("downloaded");
+      if (res.status !== "downloaded" || !res.meta) return;
+      const outAudioMd5 = streamMd5(res.meta.filepath);
+      expect(outAudioMd5).not.toBe(originalAudioMd5);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }, 20_000);
+});
+
+describe("Finding 10: verified HLS .m3u feeds survive save and reload while ordinary playlists stay rejected", () => {
+  it("persists verifiedHls through saveStation and readStations", () => {
+    const file = path.join(root, "stations.json");
+    const hlsUrl = "https://radio.example.com/live.m3u";
+    const hlsBody = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg0.ts\n";
+    const discovered = feedsFromPlaylist(hlsBody, hlsUrl);
+    expect(discovered).toHaveLength(1);
+    expect(discovered[0]!.verifiedHls).toBe(true);
+
+    const saved = saveStation("Verified HLS", discovered[0]!.streamUrl, file, {
+      verifiedHls: discovered[0]!.verifiedHls,
+    });
+    expect(saved).toHaveLength(1);
+    expect(saved[0]!.verifiedHls).toBe(true);
+
+    const reloaded = readStations(file);
+    expect(reloaded).toHaveLength(1);
+    expect(reloaded[0]!.verifiedHls).toBe(true);
+    expect(stationTrack(reloaded[0]!).streamUrl).toBe(hlsUrl);
+
+    // Ordinary .m3u / .pls without HLS verification are still rejected.
+    expect(() => saveStation("Plain M3U", "https://radio.example.com/list.m3u", file)).toThrow(/PLS\/M3U/i);
+    expect(() => saveStation("Plain PLS", "https://radio.example.com/list.pls", file)).toThrow(/PLS\/M3U/i);
+  });
+});
+
+describe("Finding 11: large queue warning is transient and never permanently hides playback bar", () => {
+  it("returns normal playback state after next, pause, and selecting another track", async () => {
+    const player = new Playback(null, () => {});
+    const list = Array.from({ length: MAX_SESSION_TRACKS + 1 }, (_, i) => ({
+      id: `t${i}`, title: `Track ${i}`, source: "local" as const,
+      sourceTrackId: `t${i}`, filePath: "fixture", addedAt: "",
+    }));
+
+    await player.play(list[0]!, list, 0);
+    expect(player.getState().notice).toContain("50,000");
+
+    await player.next();
+    expect(player.getState().notice).toBeUndefined();
+    expect(player.getState().track?.title).toBe("Track 1");
+
+    await player.togglePause();
+    expect(player.getState().notice).toBeUndefined();
+
+    await player.selectTrack(list[2]!, list);
+    expect(player.getState().notice).toBeUndefined();
+    expect(player.getState().track?.title).toBe("Track 2");
+    expect(player.getState().list).toHaveLength(MAX_SESSION_TRACKS + 1);
+  });
+});

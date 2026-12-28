@@ -9,7 +9,7 @@ import { ensureFfmpeg } from "../bin/ffmpeg-fetch";
 import { ensureMpvInstalled } from "../bin/mpv-install";
 import { maybeUpdateYtDlp } from "../bin/ytdlp-update";
 import { ytDlpProvider } from "../bin/ytdlp-policy";
-import { loadConfig, type Config } from "../config/config";
+import { consumeConfigNotice, loadConfig, type Config } from "../config/config";
 import { ConfigSession } from "../config/session";
 import { promises as fs } from "node:fs";
 import { DownloadQueue } from "../download/queue";
@@ -241,10 +241,16 @@ export function App({ initialAdd, initialPlay, initialOverrides, registerFlush }
       if (event === "low-power" || event === "normal-power") setSystemLowPower(event === "low-power");
     }, setLifecycleStatus);
   }, [boot, config?.lifecycle]);
+  const [captureMode, setCaptureMode] = useState<CaptureMode>("none");
+  const busy = captureMode === "busy";
+  const busyRef = useRef(false);
+  busyRef.current = busy;
   const sidebarVisible = !sidebarCollapsed && cols >= 70;
-  const miniVisible = mini || rows < 12 || cols < 45;
-  const openCommands = useCallback(() => setCommands(true), []);
-  const openListeningTools = useCallback(() => setListeningTools(true), []);
+  // Busy file operations (move, wipe, convert) stay ahead of mini mode so
+  // shrinking the terminal cannot drop the input lock or hide Settings.
+  const miniVisible = !busy && (mini || rows < 12 || cols < 45);
+  const openCommands = useCallback(() => { if (!busyRef.current) setCommands(true); }, []);
+  const openListeningTools = useCallback(() => { if (!busyRef.current) setListeningTools(true); }, []);
   // The block wordmark stays in every height, compact included, so the app
   // never reads as bare chrome; it's width-gated only. Below 34 cols there is
   // no logo (no text fallback), reserving a row only for the transient mpv
@@ -276,9 +282,9 @@ export function App({ initialAdd, initialPlay, initialOverrides, registerFlush }
   // Home's listening choices own the arrows/Enter on launch; Tab opens the map.
   const [region, setRegion] = useState<Region>("content");
   useEffect(() => { if (!sidebarVisible && region === "sidebar") setRegion("content"); }, [sidebarVisible,region]);
-  const [captureMode, setCaptureMode] = useState<CaptureMode>("none");
-  // Overlays own input without destroying the underlying section's text mode.
-  const uiCaptureMode = commands || listeningTools ? "menu" : miniVisible || captureMode === "lyrics" ? "none" : captureMode;
+  // Overlays own input without destroying the underlying section's text mode;
+  // busy file writes take precedence over overlays and mini mode alike.
+  const uiCaptureMode = busy ? "busy" : commands || listeningTools ? "menu" : miniVisible || captureMode === "lyrics" ? "none" : captureMode;
   useMouseWheel(uiCaptureMode === "text" && config?.mouseMode !== "click" ? "off" : config?.mouseMode ?? "off", uiCaptureMode === "text");
   const [showHelp, setShowHelp] = useState(false);
   // Full-screen Now Playing view, toggled with `m` from any section. The
@@ -297,6 +303,8 @@ export function App({ initialAdd, initialPlay, initialOverrides, registerFlush }
     let failure = "Could not load settings.";
     void (async () => {
       const sessionConfig = new ConfigSession(await loadConfig(), initialOverrides);
+      const configNotice = consumeConfigNotice();
+      if (configNotice) setNotice(configNotice);
       configSession.current = sessionConfig;
       const cfg = sessionConfig.get();
       // Explicit CLI actions skip onboarding. Only the flag is persisted.
@@ -490,7 +498,7 @@ export function App({ initialAdd, initialPlay, initialOverrides, registerFlush }
   const lastReconcile = useRef(0);
   const reconcile = useCallback(async (library: LibraryStore, history: PlayHistory,
     cache: Map<string, boolean>, root: string) => {
-    if (reconciling.current) return;
+    if (reconciling.current || busyRef.current) return;
     reconciling.current = true;
     try {
       const result = await reconcileLibrary(library, cache, root);
@@ -525,7 +533,7 @@ export function App({ initialAdd, initialPlay, initialOverrides, registerFlush }
   }, [boot, initialPlay, initialAdd]);
 
   const runReconcile = useCallback(() => {
-    if (!boot || !config || Date.now() - lastReconcile.current < 5_000) return;
+    if (!boot || !config || busyRef.current || Date.now() - lastReconcile.current < 5_000) return;
     void reconcile(boot.library, boot.history, new Map(), config.libraryDir);
   }, [boot, config, reconcile]);
 

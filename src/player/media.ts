@@ -10,6 +10,8 @@ export interface StreamTrack extends Omit<Track, "filePath"> {
   /** Absent on legacy entries: resolve a provider page through yt-dlp. */
   streamType?: "extractor" | "direct" | "radio";
   isLive?: boolean;
+  /** True when a .m3u endpoint was verified as HLS during feed discovery. */
+  verifiedHls?: boolean;
 }
 export type PlayableTrack = Track | StreamTrack;
 export function isStream(track: PlayableTrack): track is StreamTrack {
@@ -76,7 +78,8 @@ export function readStreamMetadata(id: string, value: unknown): StreamTrack | un
       (t.thumbnailUrl !== undefined && !isHttpUrl(t.thumbnailUrl)) ||
       (t.stationWebsite !== undefined && !isHttpUrl(t.stationWebsite)) ||
       (t.streamType !== undefined && !["extractor", "direct", "radio"].includes(t.streamType)) ||
-      (t.isLive !== undefined && typeof t.isLive !== "boolean")) return;
+      (t.isLive !== undefined && typeof t.isLive !== "boolean") ||
+      (t.verifiedHls !== undefined && typeof t.verifiedHls !== "boolean")) return;
   return streamMetadata(t);
 }
 
@@ -86,5 +89,6 @@ export function streamMetadata(t: StreamTrack): StreamTrack {
     title: t.title, artist: t.artist, album: t.album, durationSec: t.durationSec,
     playlist: t.playlist, addedAt: t.addedAt, streamUrl: t.streamUrl,
     webpageUrl: t.streamUrl, thumbnailUrl: t.thumbnailUrl,
-    streamType: t.streamType, isLive: t.isLive, stationWebsite: t.stationWebsite };
+    streamType: t.streamType, isLive: t.isLive, stationWebsite: t.stationWebsite,
+    ...(t.verifiedHls ? { verifiedHls: true } : {}) };
 }

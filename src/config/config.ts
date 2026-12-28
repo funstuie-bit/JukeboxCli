@@ -14,7 +14,16 @@ import { PLAYER_THEMES, type PlayerTheme } from "../ui/theme";
 import type { YtDlpChannel } from "../bin/ytdlp-fetch";
 import type { YtDlpProvider } from "../bin/ytdlp-policy";
 import { validAppearance, type Appearance } from "../ui/appearance";
-import { validBindings, type Bindings } from "../ui/shortcuts";
+import { sanitizeBindings, type Bindings } from "../ui/shortcuts";
+import { logEvent } from "../diagnostics/log";
+
+let pendingConfigNotice = "";
+/** Read and clear any non-fatal warning captured while loading config.json. */
+export function consumeConfigNotice(): string {
+  const notice = pendingConfigNotice;
+  pendingConfigNotice = "";
+  return notice;
+}
 
 export type ServerBrowseTab = "recent" | "by-artist" | "artists" | "playlists";
 export const SERVER_BROWSE_TABS: readonly ServerBrowseTab[] = ["recent", "by-artist", "artists", "playlists"];
@@ -174,7 +183,13 @@ export async function loadConfig(): Promise<Config> {
     cfg.appearance = validAppearance(parsed.appearance);
     cfg.queueContinuation = parsed.queueContinuation === true;
     cfg.autoplaySimilar = parsed.autoplaySimilar === true;
-    cfg.keybindings = validBindings(parsed.keybindings);
+    const sanitized = sanitizeBindings(parsed.keybindings);
+    cfg.keybindings = sanitized.bindings;
+    if (sanitized.dropped.length) {
+      const summary = sanitized.dropped.map(d => `${d.label} (${d.key})`).join(", ");
+      pendingConfigNotice = `Reset conflicting shortcut${sanitized.dropped.length === 1 ? "" : "s"}: ${summary}`;
+      void logEvent("app", pendingConfigNotice);
+    }
     cfg.artworkColours = parsed.artworkColours === true;
     cfg.vimNavigation = parsed.vimNavigation === true;
     cfg.mouseMode = parsed.mouseMode === "off" || parsed.mouseMode === "click" ? parsed.mouseMode : "wheel";

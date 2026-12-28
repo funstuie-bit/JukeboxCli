@@ -111,10 +111,19 @@ export function Playlists() {
     return () => setPlaylistsDepth("sets");
   }, [view.kind, setPlaylistsDepth]);
 
+  useEffect(() => {
+    if (sets.length === 0) {
+      setFiltering(false);
+      setQ("");
+      setSongFiltering(false);
+      setSongQ("");
+    }
+  }, [sets.length]);
+
   const inSongs = focused && view.kind === "songs";
   const inSets = focused && view.kind === "sets";
   const confirming = focused && confirm !== null;
-  const filteringSets = inSets && filtering;
+  const filteringSets = inSets && filtering && sets.length > 0;
   const renamingSet = inSets && renamingSetKey !== null;
   const renamingTrack = inSongs && renamingTrackId !== null;
   const filteringSongs = inSongs && songFiltering;
@@ -169,14 +178,14 @@ export function Playlists() {
 
   useInput(
     (input) => {
-      if (inSets && input === "/") {
+      if (inSets && input === "/" && sets.length > 0) {
         setFiltering(true);
         return;
       }
       if (input === "[") stepSourceTab(-1);
       else if (input === "]") stepSourceTab(1);
     },
-    { isActive: focused && !confirm && !filtering && !renamingSet && inSets },
+    { isActive: focused && !confirm && !filtering && !renamingSet && inSets && sets.length > 0 },
   );
 
   useInput(

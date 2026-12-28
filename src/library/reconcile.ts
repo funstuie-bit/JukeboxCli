@@ -138,6 +138,7 @@ export async function reconcileLibrary(
         filePath: next,
         // A name or size can recover playback, never prove ownership.
         preserveOriginal: true,
+        pendingOwnerMove: undefined,
         playlist: playlistFromPath(next, libraryDir, live.owner),
       });
       existsCache.set(t.filePath, false);

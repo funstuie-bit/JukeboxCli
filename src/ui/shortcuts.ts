@@ -45,14 +45,32 @@ export function bindingError(bindings: Bindings): string | undefined {
     if (key && key !== a.key && ACTIONS.some(other => other.key === key)) return `${key} is reserved in another context.`;
   }
 }
-export function validBindings(value: unknown): Bindings {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
-  const result: Bindings = {};
+export interface DroppedBinding {
+  id: typeof ACTIONS[number]["id"];
+  label: string;
+  key: string;
+  reason: string;
+}
+/**
+ * Validate shortcuts individually so one newly reserved or conflicting key
+ * never erases unrelated valid bindings.
+ */
+export function sanitizeBindings(value: unknown): { bindings: Bindings; dropped: DroppedBinding[] } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { bindings: {}, dropped: [] };
+  const bindings: Bindings = {};
+  const dropped: DroppedBinding[] = [];
   for (const a of ACTIONS) {
     const key = (value as Record<string, unknown>)[a.id];
-    if (typeof key === "string" && key !== a.key) result[a.id] = key;
+    if (typeof key !== "string" || key === a.key) continue;
+    const candidate: Bindings = { ...bindings, [a.id]: key };
+    const reason = bindingError(candidate);
+    if (reason) dropped.push({ id: a.id, label: a.label, key, reason });
+    else bindings[a.id] = key;
   }
-  return bindingError(result) ? {} : result;
+  return { bindings, dropped };
+}
+export function validBindings(value: unknown): Bindings {
+  return sanitizeBindings(value).bindings;
 }
 export function keyToken(input: string, key: Key): string {
   if (key.ctrl) return `ctrl+${input.toLowerCase()}`;

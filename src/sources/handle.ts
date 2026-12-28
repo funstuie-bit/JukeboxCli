@@ -7,8 +7,15 @@ export function normalizeHandle(input: string): string {
   let s = input.trim();
   // If a URL (or host/path) was pasted, take the first path segment.
   const m = s.match(/^(?:https?:\/\/)?[^/\s]*\/(@?[^/?#\s]+)/i);
-  if (m?.[1]) s = m[1];
-  return s.replace(/^@/, "").trim();
+  if (m?.[1]) {
+    try {
+      const decoded = decodeURIComponent(m[1]);
+      if (!/[/\\\x00-\x1f\x7f]/.test(decoded)) s = decoded;
+    } catch {
+      // Keep raw segment if malformed; callers validating URLs reject it via detectInput.
+    }
+  }
+  return s.replace(/^@/, "").trim().normalize("NFC");
 }
 
 /**

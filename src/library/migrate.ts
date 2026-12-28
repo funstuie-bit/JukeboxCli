@@ -64,9 +64,10 @@ export async function migrateOwnerLayout(
       }
     };
 
-    // Don't drag an already-migrated track back to the canonical layout: respect
-    // wherever the user has since moved it (reconcile re-links moves instead).
-    if (!needsMove) {
+    // Don't drag an already-migrated track back to the canonical layout, and
+    // never relocate a file marked for preservation (e.g. an inferred relink
+    // or local alias): stamp canonical id/owner only and clear pending moves.
+    if (!needsMove || t.preserveOriginal) {
       await backfillOnly();
       continue;
     }

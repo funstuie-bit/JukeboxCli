@@ -1,6 +1,9 @@
 import { DOWNLOAD_RUNNER } from "./runner";
 import { LIVE_DOWNLOAD_ERROR } from "./live";
 import { isYouTubeLookup, ytDlpLookupError } from "./errors";
+import { randomUUID } from "node:crypto";
+import { promises as fs } from "node:fs";
+import path from "node:path";
 import readline from "node:readline";
 import { execa } from "execa";
 import { ffmpegPath, jsRuntimeArgs, toolEnv } from "../bin/binaries";
@@ -10,6 +13,7 @@ import {
   audioFormatArgs,
   cookieArgs,
   extraDownloadArgs,
+  ffmpegReencodeSpec,
   outputTemplate,
   outputTemplateFixed,
   outputTemplateInFolder,
@@ -232,6 +236,7 @@ export async function downloadTrack(
     "--break-match-filters",
     "!is_live",
     "--no-simulate",
+    ...(config.reencodeAudio && config.audioFormat && config.audioFormat !== "best" ? ["--no-quiet"] : []),
     "--ignore-config",
     "--continue",
     // Gentle pacing so big batches are far less likely to get rate-limited.
@@ -261,12 +266,14 @@ export async function downloadTrack(
   let meta: TrackMeta | undefined;
   let rejectedLive = false;
   let metadataReceived = false;
+  let skippedExtract = false;
   // Non-progress output, kept only for the failure message tail: a rolling
   // window suffices (the last lines name the error), and a warning-spewing
   // download must not grow the buffer for its whole runtime.
   const errLines: string[] = [];
   const handle = (line: string): void => {
     if (line.includes("does not pass filter (!is_live)")) rejectedLive = true;
+    if (line.includes("[ExtractAudio] Not converting audio")) skippedExtract = true;
     if (line.startsWith("SCPROG\t") || line.startsWith("SCPOST\t")) {
       const p = parseProgress(line);
       if (p && onProgress) onProgress(p);
@@ -303,6 +310,34 @@ export async function downloadTrack(
     throw new Error(`yt-dlp failed (exit ${result.exitCode}): ${msg}`);
   }
   if (meta) {
+    // yt-dlp skips ExtractAudio whenever the source already shares the target
+    // container, ignoring ExtractAudio+ffmpeg_o. When --reencode is set, force
+    // one single ffmpeg encode here while preserving embedded tags & cover art.
+    const fmt = config.audioFormat;
+    if (config.reencodeAudio && skippedExtract && fmt && fmt !== "best" && meta.filepath) {
+      const spec = ffmpegReencodeSpec(fmt, config.audioQuality);
+      if (spec) {
+        onProgress?.({ status: "started", percent: 100, postprocessor: "ExtractAudio" });
+        const tmp = path.join(path.dirname(meta.filepath), `.${randomUUID()}.tmp`);
+        try {
+          const enc = await execa(
+            ffmpegPath(),
+            ["-y", "-i", meta.filepath, ...spec.args, "-f", spec.muxer, tmp],
+            { env: toolEnv(), reject: false, cancelSignal: params.signal },
+          );
+          if (params.signal?.aborted) return { status: "canceled" };
+          if (enc.exitCode !== 0) {
+            throw new Error(`ffmpeg re-encode failed (exit ${enc.exitCode}): ${enc.stderr.slice(-200)}`);
+          }
+          await fs.rename(tmp, meta.filepath);
+        } catch (error) {
+          if (params.signal?.aborted) return { status: "canceled" };
+          throw error;
+        } finally {
+          await fs.rm(tmp, { force: true }).catch(() => {});
+        }
+      }
+    }
     onProgress?.({ status: "done", percent: 100 });
     return { status: "downloaded", meta };
   }

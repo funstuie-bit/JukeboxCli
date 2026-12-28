@@ -179,6 +179,7 @@ export function Listen() {
           const next = saveStation(title, target.streamUrl, undefined, {
             ...(target.thumbnailUrl ? { thumbnailUrl: target.thumbnailUrl } : {}),
             ...(target.stationWebsite ? { websiteUrl: target.stationWebsite } : {}),
+            ...(target.verifiedHls ? { verifiedHls: true } : {}),
           });
           const remaining = drafts.filter(t => t.streamUrl !== target.streamUrl);
           setStations(next); setDrafts(remaining); playback.renameStation(target.streamUrl, cleanText(title));

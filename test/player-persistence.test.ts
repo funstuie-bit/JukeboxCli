@@ -52,8 +52,9 @@ it("bounds snapshots of larger queues and keeps the current occurrence, order an
     id: String(i), title: String(i), source: "local" as const, sourceTrackId: String(i), filePath: "fixture", addedAt: "",
   }));
   await player.play(list.at(-3)!, list, list.length - 3);
-  await player.next();
   expect(player.getState().notice).toContain("50,000");
+  await player.next();
+  expect(player.getState().notice).toBeUndefined();
   expect(player.getState().list).toHaveLength(list.length);
   persistListeningSession(player, file).close();
   const saved = readSession(file)!;

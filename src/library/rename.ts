@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { Track } from "./types";
-import { entryAt } from "./file-safety";
+import { entryAt, publishExclusive } from "./file-safety";
 import { sanitizeName } from "../ytdlp/args";
 
 export type RenameResult = "renamed" | "collision" | "failed" | "noop";
@@ -35,6 +35,7 @@ export async function renameTrack(
 ): Promise<RenameResult> {
   const title = newTitle.trim();
   if (!title || title === track.title) return "noop";
+  if (signal?.aborted) return "failed";
 
   const ext = path.extname(track.filePath);
   const stem = track.artist
@@ -46,20 +47,37 @@ export async function renameTrack(
   // only the display title moves (safe: reconcile never derives titles for
   // owned tracks from filenames).
   if (newPath === track.filePath) {
+    if (signal?.aborted) return "failed";
     await library.upsert({ ...track, title });
     return "renamed";
   }
 
   // Never move onto an existing file: fs.rename silently overwrites on POSIX,
-  // which would destroy the other track's audio.
+  // which would destroy the other track's audio. Publish exclusively with
+  // hard-link/COPYFILE_EXCL so concurrent workers cannot race into an
+  // overwrite; only verified same-inode case-only renames use fs.rename.
   try {
-    if (await collision(track.filePath, newPath)) return "collision";
-    signal?.throwIfAborted();
-    await fs.rename(track.filePath, newPath);
-  } catch {
+    const dest = await entryAt(newPath);
+    if (dest) {
+      if (track.filePath.toLowerCase() !== newPath.toLowerCase()) return "collision";
+      const src = await fs.lstat(track.filePath);
+      if (!src.ino || src.ino !== dest.ino || src.dev !== dest.dev) return "collision";
+      signal?.throwIfAborted();
+      await fs.rename(track.filePath, newPath);
+    } else {
+      signal?.throwIfAborted();
+      await publishExclusive(track.filePath, newPath);
+      try {
+        await fs.unlink(track.filePath);
+      } catch {
+        await fs.unlink(newPath).catch(() => {});
+        return "failed";
+      }
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return "collision";
     return "failed";
   }
-  if (signal?.aborted) return "failed";
   await library.upsert({ ...track, title, filePath: newPath });
   return "renamed";
 }

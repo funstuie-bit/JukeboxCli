@@ -2,7 +2,7 @@
 // Download flow can skip the "pick a source" step whenever the input already
 // says where it's from.
 
-import { normalizeHandle, ownerFromHandle } from "./handle";
+import { ownerFromHandle } from "./handle";
 import { parseSpotifyInput } from "./spotify/public";
 import { sanitizeName } from "../ytdlp/args";
 import type { SourceId } from "../library/types";
@@ -79,6 +79,25 @@ export function withProtocol(raw: string): string {
 }
 
 /**
+ * Decode one percent-encoded profile path segment into a canonical handle.
+ * Rejects malformed percent-escapes, decoded path separators, control chars,
+ * and dot segments so bare, literal Unicode, and percent-encoded URLs share
+ * one identity while unsafe escapes fail cleanly.
+ */
+function decodeProfileSegment(segment: string): string | null {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(segment);
+  } catch {
+    return null;
+  }
+  if (/[/\\\x00-\x1f\x7f]/.test(decoded)) return null;
+  const bare = decoded.replace(/^@/, "").trim().normalize("NFC");
+  if (!bare || bare === "." || bare === "..") return null;
+  return bare;
+}
+
+/**
  * Detect the source of a pasted link. Tolerates a missing protocol, `www.` /
  * `m.` prefixes, and mixed case. Returns null for anything that doesn't look
  * like a link from one of our sources (a bare handle, usually).
@@ -125,7 +144,8 @@ export function detectInput(raw: string): DetectResult {
   const firstSegment = segments[0] ?? "";
 
   if (host === "soundcloud.com") {
-    if (!firstSegment || SOUNDCLOUD_RESERVED.has(firstSegment.toLowerCase())) {
+    const handle = firstSegment ? decodeProfileSegment(firstSegment) : null;
+    if (!handle || SOUNDCLOUD_RESERVED.has(handle.toLowerCase())) {
       return {
         ok: false,
         source: "soundcloud",
@@ -144,7 +164,7 @@ export function detectInput(raw: string): DetectResult {
         value,
       };
     }
-    return { ok: true, source: "soundcloud", kind: "profile", value: normalizeHandle(firstSegment) };
+    return { ok: true, source: "soundcloud", kind: "profile", value: handle };
   }
 
   const shortLink = host === "youtu.be";
@@ -163,10 +183,11 @@ export function detectInput(raw: string): DetectResult {
   if (firstSegment === "playlist" && url.searchParams.get("list")?.trim()) {
     return { ok: true, source: "youtube", kind: "collection", value };
   }
-  if (!firstSegment || YOUTUBE_NOT_A_HANDLE.has(firstSegment.toLowerCase())) {
+  const handle = firstSegment ? decodeProfileSegment(firstSegment) : null;
+  if (!handle || YOUTUBE_NOT_A_HANDLE.has(handle.toLowerCase())) {
     return { ok: false, source: "youtube", reason: YOUTUBE_PROFILE_HINT };
   }
-  return { ok: true, source: "youtube", kind: "profile", value: normalizeHandle(firstSegment) };
+  return { ok: true, source: "youtube", kind: "profile", value: handle };
 }
 
 export function isSoundcloudSetUrl(raw: string): boolean {
@@ -277,7 +298,8 @@ export interface PasteLinkPreview {
 
 function firstSegmentOfUrl(url: string): string | undefined {
   try {
-    return new URL(url).pathname.split("/").filter(Boolean)[0];
+    const seg = new URL(url).pathname.split("/").filter(Boolean)[0];
+    return seg ? decodeProfileSegment(seg) ?? undefined : undefined;
   } catch {
     return undefined;
   }

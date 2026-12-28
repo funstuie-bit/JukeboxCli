@@ -145,9 +145,10 @@ export class Playback extends EventEmitter {
     }).catch(() => {});
   }
   private pendingSkip?: SkipSegment;
+  private sessionLimitWarned = false;
   private checkSponsorSkip(posSec: number): void | Promise<void> {
     if (!this.sponsorBlock.enabled || !this.activeSegments.length || this.pendingSkip || !this.mpv ||
-        !this.state.seekable || !this.state.track || isLive(this.state.track) || this.state.paused || this.state.loading) return;
+        this.state.seekable === false || !this.state.track || isLive(this.state.track) || this.state.paused || this.state.loading) return;
     const hit = this.activeSegments.find(s => !this.skippedSegmentIds.has(s.uuid) && posSec >= s.start && posSec < s.end - 0.5);
     if (hit) return this.skipSegment(hit);
   }
@@ -559,8 +560,16 @@ export class Playback extends EventEmitter {
   private update(patch: Partial<PlaybackState>): void {
     if (patch.error && patch.error !== this.state.error) void logEvent("player", patch.error);
     this.state = { ...this.state, ...patch };
-    if (this.state.list.length > MAX_SESSION_TRACKS) this.state.notice ??= SESSION_LIMIT_NOTICE;
-    else if (this.state.notice === SESSION_LIMIT_NOTICE) this.state.notice = undefined;
+    // Raise the session-cap notice once when a queue crosses the limit so it
+    // stays transient and normal playback details return after transport keys.
+    const overLimit = this.state.list.length > MAX_SESSION_TRACKS;
+    if (overLimit && !this.sessionLimitWarned) {
+      this.sessionLimitWarned = true;
+      this.state.notice ??= SESSION_LIMIT_NOTICE;
+    } else if (!overLimit) {
+      this.sessionLimitWarned = false;
+      if (this.state.notice === SESSION_LIMIT_NOTICE) this.state.notice = undefined;
+    }
     if (patch.track !== undefined || patch.broadcastTitle !== undefined || patch.loading === false) {
       const track = this.state.track;
       this.mpv?.setMediaTitle?.(track ? [track.artist, track.title, this.state.broadcastTitle].filter(Boolean).join(" · ") : "JukeboxCli");
@@ -679,6 +688,7 @@ export class Playback extends EventEmitter {
       const next = this.prepared;
       if (!next || next.token !== token) return;
       this.playRequest++;
+      const request = this.playRequest;
       if (this.state.index >= 0 && next.index !== this.state.index) this.backStack.push(this.state.index);
       this.backStack = this.backStack.slice(-500);
       this.prepared = null;
@@ -689,6 +699,11 @@ export class Playback extends EventEmitter {
         broadcastTitle: undefined, seekable: undefined });
       this.loadSponsorSegments(next.track);
       this.schedulePrefetch();
+      // mpv does not re-emit unchanged true properties on gapless advance;
+      // refresh seekable explicitly so SponsorBlock and seek guards stay accurate.
+      void m.command?.(["get_property", "seekable"])?.then(val => {
+        if (request === this.playRequest && typeof val === "boolean") this.update({ seekable: val });
+      })?.catch(() => {});
     });
     m.on("media-error", (token: number | null) => {
       if (this.state.loading) return; // foreground load handles its own retry

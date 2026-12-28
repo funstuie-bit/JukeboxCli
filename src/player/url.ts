@@ -36,5 +36,6 @@ export function trackFromUrl(input: string, radio = false, options: { verifiedHl
   const id = createHash("sha256").update(streamUrl).digest("hex");
   return { kind: "stream", id: `stream:${type}:${id}`, source: "link", sourceTrackId: id,
     title: `${radio ? "Radio" : "Audio"} · ${url.hostname}`, streamUrl, webpageUrl: streamUrl,
-    streamType: type, isLive: radio, addedAt: new Date().toISOString() };
+    streamType: type, isLive: radio, ...(options.verifiedHls ? { verifiedHls: true } : {}),
+    addedAt: new Date().toISOString() };
 }

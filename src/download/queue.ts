@@ -685,7 +685,8 @@ export class DownloadQueue extends EventEmitter {
   }
 
   private needsLocalWork(existing: Track, item: EnqueueInput): boolean {
-    return !this.isInRequestedFolder(existing, item) || needsTitleHeal(existing.title);
+    return !this.isInRequestedFolder(existing, item) ||
+      (!existing.preserveOriginal && needsTitleHeal(existing.title));
   }
 
   /**
@@ -695,10 +696,10 @@ export class DownloadQueue extends EventEmitter {
    * should leave that set complete on disk even when some songs were saved before.
    */
   private async materializeExisting(item: QueueItem, signal: AbortSignal): Promise<boolean> {
-    signal.throwIfAborted();
     const existing = this.library.get(libId(item.source, item.track.id, item.track.owner));
     const folder = this.playlistFolder(item);
     if (!existing || !folder) return false;
+    signal.throwIfAborted();
     if (this.isInRequestedFolder(existing, item)) {
       // Queued despite already living here (e.g. a title heal): still refresh
       // its feed position so the set keeps mirroring the platform's order.
@@ -740,6 +741,8 @@ export class DownloadQueue extends EventEmitter {
       if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;
       throw e;
     }
+    // Once the copy is published on disk, always finish indexing it so disk
+    // and library stay in sync even if cancellation landed mid-publish.
     // Index the copy right away, under the same path-derived id reconcile's
     // adoption would mint, so the set shows complete without waiting for a
     // rescan (which then upserts the same entry, a no-op). It stays a "local"
@@ -747,7 +750,6 @@ export class DownloadQueue extends EventEmitter {
     // local tracks are exempt from dedupe, so the copy never gets cleaned up.
     const rel = relative(this.config.libraryDir, target);
     const stat = await fs.stat(target);
-    signal.throwIfAborted();
     const id = localTrackId(rel, key => {
       const current = this.library.get(key);
       return !!current && current.filePath !== target;
@@ -780,35 +782,37 @@ export class DownloadQueue extends EventEmitter {
    * retitle the entry + file via renameTrack. Best effort and silent, like
    * reconcile: a failed probe changes nothing and never fails the item.
    */
-  private async healMissingTitle(item: QueueItem, signal: AbortSignal): Promise<void> {
+  private async healMissingTitle(item: QueueItem, signal: AbortSignal): Promise<boolean> {
     try {
       const existing = this.library.get(
         libId(item.source, item.track.id, item.track.owner),
       );
-      if (!existing || !needsTitleHeal(existing.title)) return;
+      if (!existing || existing.preserveOriginal || !needsTitleHeal(existing.title)) return false;
       let title = item.track.title;
       let artist = item.track.artist;
       if (needsTitleHeal(title) && item.track.downloadUrl) {
         const probed = await enumerate(item.track.downloadUrl, { flat: false, signal });
         const e = probed.entries[0];
-        if (!e) return;
+        if (!e) return false;
         title = e.title;
         artist = artist ?? e.uploader;
       }
-      if (signal.aborted || needsTitleHeal(title)) return;
+      if (signal.aborted || needsTitleHeal(title)) return false;
       const result = await renameTrack(
         this.library,
         { ...existing, artist: existing.artist ?? artist },
         title,
         signal,
       );
-      if (signal.aborted || result !== "renamed") return;
+      if (result !== "renamed") return false;
       // Carry the healed name onto the item so a materialize copy that
       // follows indexes it too (and the queue row reads human).
       item.track = Object.freeze({ ...item.track, title, artist: item.track.artist ?? artist });
       this.queuedKeys = undefined;
+      return true;
     } catch {
       // offline or unresolvable: keep the id title, heal on a later attempt
+      return false;
     }
   }
 
@@ -1155,9 +1159,9 @@ export class DownloadQueue extends EventEmitter {
       if (this.library.has(libId(item.source, item.track.id, item.track.owner))) {
         try {
           signal.throwIfAborted();
-          await this.healMissingTitle(item, signal);
+          const healed = await this.healMissingTitle(item, signal);
           const copied = await this.materializeExisting(item, signal);
-          signal.throwIfAborted();
+          if (!copied && !healed) signal.throwIfAborted();
           item.status = copied ? "done" : "skipped";
           item.percent = 100;
         } catch (error) {
