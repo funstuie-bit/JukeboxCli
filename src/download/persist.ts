@@ -1,8 +1,8 @@
-import { promises as fs, writeFileSync, mkdirSync } from "node:fs";
-import path from "node:path";
+import { promises as fs } from "node:fs";
+import { SnapshotWriter } from "../util/snapshot";
 import { queueFile } from "../config/paths";
 import type { Library } from "../library/library";
-import { libId, type SourceId } from "../library/types";
+import { libId, SOURCE_LABELS, type SourceId } from "../library/types";
 import {
   isSoundcloudTombstone,
   SOUNDCLOUD_LIKED_TITLE,
@@ -32,20 +32,12 @@ interface QueueSnapshot {
 export function snapshotItems(items: QueueItem[]): PersistedItem[] {
   const out: PersistedItem[] = [];
   for (const i of items) {
-    if (i.status === "pending" || i.status === "downloading") {
+    if (i.status === "pending" || i.status === "downloading" || i.status === "paused") {
       out.push({
         source: i.source,
         sourceLabel: i.sourceLabel,
         track: i.track,
-        status: "pending",
-        unverifiedMatch: i.unverifiedMatch,
-      });
-    } else if (i.status === "paused") {
-      out.push({
-        source: i.source,
-        sourceLabel: i.sourceLabel,
-        track: i.track,
-        status: "paused",
+        status: i.status === "paused" ? "paused" : "pending",
         unverifiedMatch: i.unverifiedMatch,
       });
     }
@@ -64,10 +56,12 @@ export function snapshotItems(items: QueueItem[]): PersistedItem[] {
 export function restorableItems(
   persisted: PersistedItem[],
   library: Library,
+  needsWork: (item: PersistedItem) => boolean = () => false,
 ): PersistedItem[] {
   return persisted.filter(
     (p) =>
-      !library.has(libId(p.source, p.track.id, p.track.owner)) &&
+      validItem(p) &&
+      (!library.has(libId(p.source, p.track.id, p.track.owner)) || needsWork(p)) &&
       !(
         p.source === "soundcloud" &&
         p.track.playlistTitle === SOUNDCLOUD_LIKED_TITLE &&
@@ -79,19 +73,34 @@ export function restorableItems(
   );
 }
 
-export async function saveQueue(items: QueueItem[]): Promise<void> {
+const writer = new SnapshotWriter(queueFile);
+
+function serialize(items: QueueItem[]): string {
   const snapshot: QueueSnapshot = { version: 1, items: snapshotItems(items) };
-  await fs.mkdir(path.dirname(queueFile), { recursive: true });
-  const tmp = `${queueFile}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(snapshot, null, 2), "utf8");
-  await fs.rename(tmp, queueFile);
+  return JSON.stringify(snapshot, null, 2);
 }
 
-/** Synchronous save for app quit, so a partial download survives even on exit. */
+export async function saveQueue(items: QueueItem[]): Promise<void> {
+  await writer.save(serialize(items));
+}
+
 export function saveQueueSync(items: QueueItem[]): void {
-  const snapshot: QueueSnapshot = { version: 1, items: snapshotItems(items) };
-  mkdirSync(path.dirname(queueFile), { recursive: true });
-  writeFileSync(queueFile, JSON.stringify(snapshot, null, 2), "utf8");
+  writer.saveSync(serialize(items));
+}
+
+function validItem(item: PersistedItem): boolean {
+  const track = item?.track;
+  return !!track && typeof item.source === "string" && Object.hasOwn(SOURCE_LABELS, item.source) &&
+    typeof item.sourceLabel === "string" && !!item.sourceLabel &&
+    !/[\\/]/.test(item.sourceLabel) && !/^\.{1,2}$/.test(item.sourceLabel) &&
+    (item.status === "pending" || item.status === "paused") &&
+    typeof track.id === "string" && !!track.id.trim() &&
+    typeof track.title === "string" && typeof track.downloadUrl === "string" && !!track.downloadUrl &&
+    [track.artist, track.album, track.owner, track.playlistTitle].every(
+      value => value === undefined || typeof value === "string",
+    ) &&
+    [track.duration, track.position].every(value => value === undefined || Number.isFinite(value)) &&
+    (item.unverifiedMatch === undefined || typeof item.unverifiedMatch === "boolean");
 }
 
 export async function loadQueue(): Promise<PersistedItem[]> {
@@ -99,7 +108,7 @@ export async function loadQueue(): Promise<PersistedItem[]> {
     const raw = await fs.readFile(queueFile, "utf8");
     const parsed = JSON.parse(raw) as QueueSnapshot;
     if (parsed && parsed.version === 1 && Array.isArray(parsed.items)) {
-      return parsed.items;
+      return parsed.items.filter(validItem);
     }
   } catch {
     // missing or invalid: nothing to restore

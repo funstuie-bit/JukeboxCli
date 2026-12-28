@@ -21,6 +21,15 @@ const server: MediaServerConfig = {
   salt: "salt",
 };
 
+async function renderArtists() {
+  const mediaServers = MediaServerStore.empty();
+  mediaServers.upsert(server);
+  const store = makeStore({ region: "content", contentWidth: 110, listRows: 24, mediaServers });
+  store.config = { ...store.config, serverBrowseTab: "artists" };
+  const view = await renderReady(<StoreContext.Provider value={store}><Servers /></StoreContext.Provider>, 110);
+  return { view, mediaServers };
+}
+
 describe("Servers UI (Navidrome / Jellyfin artist browsing & remembered view)", () => {
   it("remembers view switches via [ ], formats albums by artist, and drills down Artist -> Albums -> Tracks", async () => {
     vi.spyOn(MediaServerClient.prototype, "listAlbums").mockImplementation(async sort =>
@@ -39,6 +48,7 @@ describe("Servers UI (Navidrome / Jellyfin artist browsing & remembered view)", 
       {
         kind: "stream",
         id: "stream:server:srv_navi:t1",
+        sourceTrackId: "srv_navi:t1",
         source: "link",
         title: "Music Is Math",
         artist: "Boards of Canada",
@@ -58,37 +68,36 @@ describe("Servers UI (Navidrome / Jellyfin artist browsing & remembered view)", 
     function Harness() {
       const [base] = useState(() => makeStore({ region: "content", contentWidth: 110, listRows: 24, mediaServers }));
       const [config, setConfigState] = useState(base.config);
-      const setConfig = (next: typeof config) => { configWrites(next); setConfigState(next); };
+      const setConfig: typeof base.setConfig = update => {
+        const next = typeof update === "function" ? update(config) : update;
+        configWrites(next);
+        setConfigState(next);
+      };
       return <StoreContext.Provider value={{ ...base, config, setConfig }}><Servers /></StoreContext.Provider>;
     }
 
     const view = await renderReady(<Harness />, 110);
     expect(view.lastFrame()).toContain("Example Navidrome");
 
-    // Open server -> defaults to recent
     await press(view, "\r");
     await vi.waitFor(() => expect(view.lastFrame()).toContain("Latest Drop"));
     expect(view.lastFrame()).toContain("[recent]");
 
-    // Press ] -> albums by artist (persisted in config)
     await press(view, "]");
     await vi.waitFor(() => expect(view.lastFrame()).toContain("Boards of Canada — Geogaddi (2002)"));
     expect(view.lastFrame()).toContain("[albums by artist]");
     expect(configWrites).toHaveBeenLastCalledWith(expect.objectContaining({ serverBrowseTab: "by-artist" }));
 
-    // Press ] -> artists (persisted in config)
     await press(view, "]");
     await vi.waitFor(() => expect(view.lastFrame()).toContain("Boards of Canada · 3 albums"));
     expect(view.lastFrame()).toContain("[artists]");
     expect(configWrites).toHaveBeenLastCalledWith(expect.objectContaining({ serverBrowseTab: "artists" }));
 
-    // Select second artist -> Enter opens Artist -> Albums
     await press(view, "\x1b[B");
     await press(view, "\r");
     await vi.waitFor(() => expect(view.lastFrame()).toContain("Boards of Canada · albums"));
     expect(view.lastFrame()).toContain("Geogaddi · 2002 · 23 tracks");
 
-    // Enter opens Album -> Tracks
     await press(view, "\r");
     await vi.waitFor(() => expect(view.lastFrame()).toContain("Music Is Math"));
 
@@ -103,12 +112,7 @@ describe("Servers UI (Navidrome / Jellyfin artist browsing & remembered view)", 
     const listArtists = vi.spyOn(MediaServerClient.prototype, "listArtists").mockResolvedValue([
       { id: "art1", kind: "artist", title: "Massive Attack", subtitle: "5 albums" },
     ]);
-    const mediaServers = MediaServerStore.empty();
-    mediaServers.upsert(server);
-    const store = makeStore({ region: "content", contentWidth: 110, listRows: 24, mediaServers });
-    store.config = { ...store.config, serverBrowseTab: "artists" };
-
-    const view = await renderReady(<StoreContext.Provider value={store}><Servers /></StoreContext.Provider>, 110);
+    const { view } = await renderArtists();
     expect(view.lastFrame()).toContain("opens artists");
     await press(view, "\r");
     await vi.waitFor(() => expect(view.lastFrame()).toContain("Massive Attack · 5 albums"));
@@ -118,11 +122,7 @@ describe("Servers UI (Navidrome / Jellyfin artist browsing & remembered view)", 
 
 describe("Music Server tab reuse", () => {
   async function open() {
-    const mediaServers = MediaServerStore.empty();
-    mediaServers.upsert(server);
-    const store = makeStore({ region: "content", contentWidth: 110, listRows: 24, mediaServers });
-    store.config = { ...store.config, serverBrowseTab: "artists" };
-    const view = await renderReady(<StoreContext.Provider value={store}><Servers /></StoreContext.Provider>, 110);
+    const { view, mediaServers } = await renderArtists();
     const see = (text: string) => vi.waitFor(() => expect(view.lastFrame()).toContain(text));
     await press(view, "\r");
     await see("First artist");

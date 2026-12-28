@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { Box } from "ink";
+import { Box, Text } from "ink";
 import { expect, it, vi } from "vitest";
 import { StoreContext, type Store } from "../src/ui/store";
 import { makeStore } from "../scripts/fake-data";
@@ -9,6 +9,7 @@ import { trackFromUrl } from "../src/player/url";
 import { Home } from "../src/ui/sections/Home";
 import { Select } from "../src/ui/components/Select";
 import { SettingsChoices } from "../src/ui/components/SettingsChoices";
+import { Sidebar } from "../src/ui/components/Sidebar";
 import { MouseRow } from "../src/ui/components/MouseRow";
 import { mouseEvents } from "../src/ui/mouse";
 import { renderReady, act, press } from "./ink-input";
@@ -89,4 +90,38 @@ it("passes the clicked History item and chosen playback mode through the shared 
   expect(play).toHaveBeenLastCalledWith(track.id, "video");
   await click(view, track.title, true); await click(view, "Play audio");
   expect(play).toHaveBeenLastCalledWith(track.id, "audio");
+});
+
+it("locks header clicks and sidebar navigation during a library job, then restores both", async () => {
+  const s = store();
+  s.region = "sidebar";
+  s.section = "home";
+  s.setSection = vi.fn();
+  s.setRegion = vi.fn();
+  const openCommands = vi.fn();
+  const screen = (captureMode: Store["captureMode"]) => (
+    <StoreContext.Provider value={{ ...s, captureMode }}>
+      <Box flexDirection="column">
+        <MouseRow active onClick={openCommands}><Text>Commands</Text></MouseRow>
+        <Sidebar />
+      </Box>
+    </StoreContext.Provider>
+  );
+  const view = await renderReady(screen("none"));
+  await act(async () => view.rerender(screen("busy")));
+  await click(view, "Commands");
+  await click(view, "Download");
+  await press(view, "\x1b[B");
+  await press(view, "\r");
+  expect(openCommands).not.toHaveBeenCalled();
+  expect(s.setSection).not.toHaveBeenCalled();
+  expect(s.setRegion).not.toHaveBeenCalled();
+
+  await act(async () => view.rerender(screen("none")));
+  await click(view, "Commands");
+  expect(openCommands).toHaveBeenCalledOnce();
+  await click(view, "Download");
+  expect(s.setSection).toHaveBeenLastCalledWith("download");
+  await press(view, "\x1b[B");
+  expect(s.setSection).toHaveBeenLastCalledWith("library");
 });

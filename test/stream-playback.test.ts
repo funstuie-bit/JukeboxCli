@@ -61,8 +61,13 @@ describe("listening tools and lifecycle", () => {
       p.setSleepTimer("minutes",1);
       await vi.advanceTimersByTimeAsync(60_000);
       expect(p.getState()).toMatchObject({paused:true,notice:"Sleep timer finished",sleepTimer:undefined,track:a});
-      engine().emit("ended"); await Promise.resolve();
-      expect(p.getState().track?.id).toBe(a.id);
+      const loads = engine().mediaLoads.length;
+      const advance = vi.spyOn(engine(), "playPrepared");
+      engine().emit("ended");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(p.getState()).toMatchObject({ track: a, paused: true, loading: false });
+      expect(engine().mediaLoads).toHaveLength(loads);
+      expect(advance).not.toHaveBeenCalled();
       await p.togglePause(); expect(p.getState().paused).toBe(false);
       expect(p.getState().list.map(t=>t.id)).toEqual([a.id,b.id]);
     } finally { p.quit(); vi.useRealTimers(); }
@@ -326,6 +331,14 @@ describe("audio/video modes", () => {
     await p.setPlaybackMode("audio");
     expect(m.mediaLoads.at(-1)).toMatchObject({ mode: "audio", startPosition: 42 });
     await p.next(); expect(p.getState().mode).toBe("audio"); p.quit();
+  });
+  it("advances directly from video to the next entry in audio mode", async () => {
+    const p = new Playback("fixture", undefined, async track => media(track.id));
+    await p.play(a, [a, b], 0, false, false, "video");
+    expect(p.getState()).toMatchObject({ track: a, mode: "video", error: undefined });
+    await p.next();
+    expect(p.getState()).toMatchObject({ track: b, mode: "audio", paused: false, error: undefined });
+    p.quit();
   });
   it("window closure stops the current item without clearing the queue or advancing", async () => {
     const p = new Playback("fixture", undefined, async () => media("a"));

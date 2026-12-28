@@ -1,31 +1,30 @@
 import path from "node:path";
 import type { Config } from "../config/config";
 
+const audioCodecs = new Map([
+  ["mp3", "libmp3lame"], ["flac", "flac"], ["wav", "pcm_s16le"],
+  ["m4a", "aac"], ["aac", "aac"], ["opus", "libopus"], ["vorbis", "libvorbis"],
+]);
+
 /** yt-dlp audio extraction args: configurable format + quality. */
 export function audioFormatArgs(config?: Pick<Config, "audioFormat" | "audioQuality" | "formatString" | "reencodeAudio">): string[] {
-  const args: string[] = ["-x"];
-  
-  // Format string override (e.g. "bestaudio", "bestaudio[ext=m4a]")
-  if (config?.formatString) {
-    args.push("-f", config.formatString);
-  }
-  
-  // Audio format conversion
+  const args = ["-x"];
+  if (config?.formatString) args.push("-f", config.formatString);
   const fmt = config?.audioFormat ?? "best";
+  const quality = config?.audioQuality ?? "0";
   if (fmt && fmt !== "best") {
     args.push("--audio-format", fmt);
-    // Force re-encode if requested (otherwise yt-dlp skips if already matching)
-    if (config?.reencodeAudio) {
-      args.push("--postprocessor-args", "ffmpeg:-c:a libmp3lame -q:a 0");
+    // Force the requested encoder when yt-dlp would stream-copy audio.
+    // Restrict it to audio extraction so later artwork and tagging steps
+    // cannot accidentally re-encode the result a second time.
+    const codec = audioCodecs.get(fmt);
+    if (config?.reencodeAudio && codec) {
+      args.push("--postprocessor-args", `ExtractAudio+ffmpeg_o:-c:a ${codec}`);
     }
   }
-  
-  // Audio quality (0=best, 10=worst)
-  const quality = config?.audioQuality ?? "0";
-  if (quality && quality !== "0") {
+  if (quality && (quality !== "0" || config?.reencodeAudio)) {
     args.push("--audio-quality", quality);
   }
-  
   return args;
 }
 
@@ -88,7 +87,7 @@ export function sanitizeName(name: string): string {
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 180);
-  return cleaned || "track";
+  return !cleaned || cleaned === "." || cleaned === ".." ? "track" : cleaned;
 }
 
 /**

@@ -6,7 +6,7 @@
 export function normalizeHandle(input: string): string {
   let s = input.trim();
   // If a URL (or host/path) was pasted, take the first path segment.
-  const m = s.match(/^(?:https?:\/\/)?[^/\s]*\/(@?[^/?#\s]+)/);
+  const m = s.match(/^(?:https?:\/\/)?[^/\s]*\/(@?[^/?#\s]+)/i);
   if (m?.[1]) s = m[1];
   return s.replace(/^@/, "").trim();
 }

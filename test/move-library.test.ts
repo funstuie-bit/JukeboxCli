@@ -94,7 +94,7 @@ describe("moveLibraryDir", () => {
     await fs.mkdir(path.join(newRoot, "SetA"), { recursive: true });
     await fs.writeFile(path.join(newRoot, "SetA/Song One.mp3"), "stale");
     await fs.writeFile(path.join(newRoot, "Keep.mp3"), "keep");
-    const result = await moveLibraryDir(oldRoot, newRoot);
+    const result = await moveLibraryDir(oldRoot, newRoot, { overwrite: true });
     expect(result.movedFiles).toBe(1);
     expect(result.failures).toEqual([]);
     expect(
@@ -122,7 +122,7 @@ describe("moveLibraryDir", () => {
 
   it("treats a missing old folder as an empty move", async () => {
     const result = await moveLibraryDir(oldRoot, newRoot);
-    expect(result).toEqual({ movedFiles: 0, totalFiles: 0, failures: [] });
+    expect(result).toEqual({ movedFiles: 0, totalFiles: 0, failures: [], movedPaths: new Map() });
   });
 });
 
@@ -136,30 +136,62 @@ describe("retargetTracks", () => {
     addedAt: "2026-01-01T00:00:00.000Z",
   });
 
-  it("retargets moved files, keeps unmoved and outside-root tracks", async () => {
-    await fs.mkdir(path.join(newRoot, "SetA"), { recursive: true });
-    await fs.writeFile(path.join(newRoot, "SetA", "Song One.mp3"), "x");
+  it("does not switch roots when a mount point is empty or an indexed song is unavailable", async () => {
+    const missing = track("missing", path.join(oldRoot, "gone.mp3"));
+    await fs.mkdir(oldRoot);
+    await fs.mkdir(newRoot);
+    await fs.writeFile(path.join(newRoot, "gone.mp3"), "unrelated");
+    for (const empty of [true, false]) {
+      if (!empty) await seed({ "other.mp3": "other" });
+      let ready = false;
+      const result = await moveLibraryDir(oldRoot, newRoot, {
+        indexedTracks: [missing], onReady: () => { ready = true; },
+      });
+      expect(ready).toBe(false);
+      expect(result.failures).toEqual([oldRoot]);
+      expect(result.movedFiles).toBe(0);
+      expect(await retargetTracks([missing], result)).toEqual([]);
+    }
+  });
+
+  it.each([false, true])("retargets only transferred paths during a merge with overwrite=%s", async overwrite => {
+    await seed({ "set/moved.mp3": "moved", "set/conflict.mp3": "original" });
+    await fs.mkdir(path.join(newRoot, "set"), { recursive: true });
+    const conflict = path.join(newRoot, "set", "conflict.mp3");
+    await fs.writeFile(conflict, "unrelated");
+    const tracks = ["moved", "conflict"].map(id => track(id, path.join(oldRoot, "set", id + ".mp3")));
+    const result = await moveLibraryDir(oldRoot, newRoot, { overwrite, indexedTracks: tracks });
+    expect(result.failures).toEqual(overwrite ? [] : [tracks[1]!.filePath]);
+    // A skipped file may disappear before the index update. That still
+    // does not make the unrelated destination file ours.
+    if (!overwrite) await fs.unlink(tracks[1]!.filePath);
+    const changed = await retargetTracks(tracks, result);
+    expect(changed.map(t => t.sourceTrackId)).toEqual(overwrite ? ["moved", "conflict"] : ["moved"]);
+    expect(await fs.readFile(conflict, "utf8")).toBe(overwrite ? "original" : "unrelated");
+  });
+
+  it("respects the volume's case sensitivity for indexed paths", async () => {
+    await seed({ "Song.mp3": "original" });
+    const variant = track("variant", path.join(oldRoot, "song.mp3"));
+    const sameFile = await exists(variant.filePath);
+    const result = await moveLibraryDir(oldRoot, newRoot, { indexedTracks: [variant] });
+    const changed = await retargetTracks([variant], result);
+    expect(changed.map(t => t.filePath)).toEqual(sameFile ? [path.join(newRoot, "Song.mp3")] : []);
+    expect(result.failures).toEqual(sameFile ? [] : [oldRoot]);
+  });
+
+  it.each(["", path.sep])("retargets only moved tracks with root suffix %j", async suffix => {
+    await seed({ "SetA/Song One.mp3": "x" });
+    const result = await moveLibraryDir(oldRoot + suffix, newRoot);
     const moved = track("900000001", path.join(oldRoot, "SetA", "Song One.mp3"));
     const unmoved = track("900000002", path.join(oldRoot, "SetA", "Gone.mp3"));
     const outside = track("900000003", path.join(base, "elsewhere", "Song.mp3"));
     const changed = await retargetTracks(
       [moved, unmoved, outside],
-      oldRoot,
-      newRoot,
+      result,
     );
     expect(changed).toHaveLength(1);
     expect(changed[0]!.id).toBe("local:900000001");
-    expect(changed[0]!.filePath).toBe(
-      path.join(newRoot, "SetA", "Song One.mp3"),
-    );
-  });
-
-  it("retargets when the old root carries a trailing separator", async () => {
-    await fs.mkdir(path.join(newRoot, "SetA"), { recursive: true });
-    await fs.writeFile(path.join(newRoot, "SetA", "Song One.mp3"), "x");
-    const t = track("900000004", path.join(oldRoot, "SetA", "Song One.mp3"));
-    const changed = await retargetTracks([t], oldRoot + path.sep, newRoot);
-    expect(changed).toHaveLength(1);
     expect(changed[0]!.filePath).toBe(
       path.join(newRoot, "SetA", "Song One.mp3"),
     );

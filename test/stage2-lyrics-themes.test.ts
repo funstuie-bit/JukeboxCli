@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { clampLyricLead, clampLyricOffset, createLyricsOffsetStore, parseLrc, saveLocalLrc, serializeLrc } from "../src/player/lyrics";
@@ -41,15 +41,36 @@ describe("Stage 2: lyrics sync offsets, local .lrc saving and expanded themes", 
       ...parseLrc("[00:01.00]<00:01.00>Hello <00:01.50>world\n[00:05.00]Second line"),
       source: "LRCLIB" as const,
     };
-    const saved = await saveLocalLrc(localTrack, lyrics, 0.5);
+    const original = "[ar:Custom metadata]\n[00:01.145]Edited line";
+    await writeFile(path.join(dir, "demo.lrc"), original);
+    const saved = await saveLocalLrc(localTrack, lyrics);
     expect(saved).toBe(path.join(dir, "demo.lrc"));
     const text = await readFile(saved, "utf8");
-    expect(text).toContain("[offset:+500]");
+    expect(parseLrc(text).lines).toEqual(lyrics.lines);
+    await saveLocalLrc(localTrack, { ...parseLrc(text), source: "Local LRC" });
+    const backups = (await readdir(dir)).filter(name => name.endsWith(".bak"));
+    expect(backups).toHaveLength(1);
+    expect(await readFile(path.join(dir, backups[0]!), "utf8")).toBe(original);
     expect(text).toContain("[00:01.00]<00:01.00>Hello <00:01.50>world");
     expect(serializeLrc({ lines: [], plain: ["Plain line"], source: "lyrics.ovh" })).toBe("Plain line\n");
 
     const stream = trackFromUrl("https://youtu.be/abcdefghijk");
     await expect(saveLocalLrc(stream, lyrics)).rejects.toThrow(/local library/i);
+  });
+
+  it("shares a cold offset load between concurrent saves", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "jukebox-offsets-"));
+    const file = path.join(dir, "offsets.json");
+    const store = createLyricsOffsetStore(file);
+    await Promise.all([store.set("a", 0.4), store.set("b", -0.5)]);
+    const restored = createLyricsOffsetStore(file);
+    expect(await Promise.all([restored.get("a"), restored.get("b")])).toEqual([0.4, -0.5]);
+  });
+
+  it("preserves exact hundredths on repeated exports and carries rounded minutes", () => {
+    const lyrics = { ...parseLrc("[00:01.15]<00:01.15>A <00:01.35>B"), source: "Local LRC" as const };
+    expect(parseLrc(serializeLrc(lyrics)).lines).toEqual(lyrics.lines);
+    expect(serializeLrc({ ...lyrics, lines: [{ at: 59.999, text: "Next" }] })).toContain("[01:00.00]");
   });
 
   it("ships all expanded themes with readable WCAG contrast on solid backgrounds", () => {

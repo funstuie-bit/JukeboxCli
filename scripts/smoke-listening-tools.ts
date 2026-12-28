@@ -1,3 +1,4 @@
+import { polling } from "./smoke-wait";
 // Owned muted mpv, generated low-rate fixture; no user profile or network.
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
@@ -15,10 +16,7 @@ const track = {id:"tone",title:"Muted fixture",source:"local" as const,sourceTra
 const playback = new Playback("mpv",()=>{throw Error("External player unexpected");});
 let samples = false;
 playback.on("spectrum",(levels:number[])=>{if(levels.some(db=>db > -80)) samples = true;});
-const wait = async (predicate:()=>boolean) => {
-  const deadline = Date.now()+6000;
-  while(!predicate()) { assert(Date.now()<deadline,"Timed out awaiting player state"); await new Promise(r=>setTimeout(r,50)); }
-};
+const wait = polling(6000, 50, () => "Timed out awaiting player state");
 let owned: number | undefined;
 try {
   await playback.setVolume(0);

@@ -1,123 +1,24 @@
-/**
- * Shared form-helper components for the first-run wizard (Welcome) and the
- * Settings screen. Extracted from the inline render code in those views so a
- * settings row, select sub-page, text-entry sub-page, and on/off toggle can
- * all be spelled the same way from either site.
- *
- * Visual language follows theme.ts: dim rows at rest, the flame accent
- * (COLOR.accent) for the active row pointer, honey brass (COLOR.alt) for
- * "set" details, rose (COLOR.bad) for danger, and bold for the focused row.
- * Hints use dimColor and the same ICON.dot separator + key-hint rhythm
- * Settings and Welcome already speak.
- *
- * Each component renders only the body content. Callers still wrap with their
- * own Header / HintLine (Settings' `frame`) so page chrome stays consistent
- * across sub-pages.
- */
-
 import { Box, Text } from "ink";
 import { useActionInput as useInput } from "../hooks/useActionInput";
 import { Select } from "./Select";
-import { MouseRow } from "./MouseRow";
 import { ICON } from "../theme";
 import { usePalette } from "../palette";
 import { TextField } from "./TextField";
 
-/**
- * Visual detail column alongside a setting's label — colored honey brass when
- * the value is set, rose for danger, and dim otherwise — mirroring the inline
- * detail styling Settings.tsx used before extracting SettingRow.
- */
-function detailColor(props: { set?: boolean; danger?: boolean }, COLOR: ReturnType<typeof usePalette>): string | undefined {
-  if (props.danger) return COLOR.bad;
-  if (props.set) return COLOR.alt;
-  return undefined;
+// The field handles navigation and input. Only the focused page owns Escape.
+function useFieldCancel(focused: boolean, onCancel: () => void) {
+  useInput((_input, key) => {
+    if (key.escape) onCancel();
+  }, { isActive: focused });
 }
 
-/**
- * A single row in a settings menu: a leading pointer glyph (or two spaces)
- * followed by a padded label and an inline detail value. The pointer, label
- * color, and weight all react to `active`; the detail color reacts to `set`
- * and `danger`. Matches the manual row markup in Settings' menu map and
- * Welcome's source list.
- */
-export interface SettingRowProps {
-  /** Left-column name, e.g. "YouTube handle". */
-  label: string;
-  /** Right-column value, e.g. "@foo" or "not set". Optional because danger
-   *  rows may not have a meaningful value to show. */
-  value?: string;
-  /** Whether this row currently owns the cursor: shows the pointer, gains the
-   *  accent color, and renders bold (same as Welcome's `here` flag). */
-  active: boolean;
-  /** Marks a row whose value is set, so the detail renders in COLOR.alt
-   *  (honey brass) instead of dim — same as Settings' `it.set` flag. */
-  set?: boolean;
-  /** Destructive rows render the label and detail in COLOR.bad (rose), same
-   *  as Settings' `it.danger` flag. Overrides `set` on the detail. */
-  danger?: boolean;
-  /** Activate this setting with a pointer. */
-  onClick?: () => void;
-}
-
-export function SettingRow({
-  label,
-  value,
-  active,
-  set = false,
-  danger = false,
-  onClick,
-}: SettingRowProps) {
-  const COLOR = usePalette();
-  const detail = detailColor({ set, danger }, COLOR);
-  return (
-    <MouseRow active={!!onClick} onClick={() => onClick?.()}>
-      <Text color={COLOR.accent}>{active ? `${ICON.pointer} ` : "  "}</Text>
-      <Text
-        color={danger ? COLOR.bad : active ? COLOR.accent : undefined}
-        bold={active}
-        dimColor={!active && !danger}
-      >
-        {label}
-      </Text>
-      {value !== undefined ? (
-        <Text color={detail} dimColor={!set && !danger}>
-          {`   ${value}`}
-        </Text>
-      ) : null}
-    </MouseRow>
-  );
-}
-
-/**
- * A select sub-page body wrapping the shared pointer-aware `Select` with a title and dim
- * hint, matching the layout of Settings' folder-confirm and wipe-all pages
- * when rendered inside `frame`. The `Select` keyboard (↑/↓ to move, ↵ to
- * choose) is owned by Select; the esc-to-cancel handler installed here
- * only fires when `focused` (e.g. `region === "content"`).
- *
- * Note: the @inkjs/ui Select prop name is `onChange`; we expose it as the
- * semantically named `onSelect` so callers don't have to remember that.
- */
 export interface SelectFieldProps {
-  /** Page title shown in bold above the list, e.g. "Wipe all songs?". Pass an
-   *  empty string when wrapping in Settings' `frame(title, …)` so the title
-   *  is rendered once (by Header) instead of duplicated. Standalone callers
-   *  (e.g. Welcome's handle step) pass a real title. */
+  /** Pass an empty title when the outer frame already provides one. */
   title: string;
-  /** Pass-through to `Select.options`. */
   options: { label: string; value: string }[];
-  /** Called with the chosen value when the user presses enter. */
   onSelect: (value: string) => void;
-  /** Called on esc; callers typically flip back to their menu mode. */
   onCancel: () => void;
-  /** Whether this field owns the keyboard — fed to `Select.isDisabled` and
-   *  gates the esc handler, same way Settings gates sub-pages on `focused`. */
   focused: boolean;
-  /** Dim hint rendered under the list (e.g. "↑↓ Move · ↵ Choose · esc Back").
-   *  Omit when wrapping in Settings' `frame(_, _, hint)` so the hint is shown
-   *  once via HintLine instead of duplicated here. */
-  hint?: string;
 }
 
 export function SelectField({
@@ -126,15 +27,9 @@ export function SelectField({
   onSelect,
   onCancel,
   focused,
-  hint,
 }: SelectFieldProps) {
   const COLOR = usePalette();
-  useInput(
-    (_input, key) => {
-      if (key.escape) onCancel();
-    },
-    { isActive: focused },
-  );
+  useFieldCancel(focused, onCancel);
   return (
     <Box flexDirection="column">
       {title ? (
@@ -147,44 +42,21 @@ export function SelectField({
       <Select
         isDisabled={!focused}
         options={options}
-        onChange={(v) => onSelect(v)}
+        onChange={onSelect}
       />
-      {hint !== undefined ? (
-        <Box marginTop={1}>
-          <Text dimColor>{hint}</Text>
-        </Box>
-      ) : null}
     </Box>
   );
 }
 
-/**
- * A text-entry sub-page body wrapping the existing TextField with a title row,
- * a dim hint, and the pointer glyph + Enter-to-save convention used in
- * Settings' `handleField` and Welcome's handle-entry step.
- *
- * TextField's own `useInput` deliberately ignores esc (it routes around
- * ctrl-c ambiguities and meta combos), so a separate esc handler installed
- * here gates on `focused` — same pattern Welcome's handle step uses
- * (`useInput(isActive: step === "handle")` for its esc handler alongside
- * the TextField for typing).
- */
 export interface TextInputFieldProps {
-  /** Bold title shown above the field, e.g. "Your YouTube handle". */
   title: string;
-  /** Dim hint rendered under the title (e.g. "Type a handle, or paste a link"). */
   hint?: string;
-  /** Pass-through to TextField's placeholder (shown when empty). */
   placeholder?: string;
-  /** Pre-filled value (e.g. an existing handle being edited). Passes through
-   *  as `defaultValue`, which TextField treats as controlled internal state. */
+  /** Initial value on mount. */
   defaultValue?: string;
   /** Called with the trimmed value when the user presses Enter. */
   onSubmit: (value: string) => void;
-  /** Called on esc; callers typically navigate back to the parent mode. */
   onCancel: () => void;
-  /** Whether this field owns the keyboard — fed to TextField's `isDisabled`
-   *  and to the esc handler. */
   focused: boolean;
 }
 
@@ -198,14 +70,7 @@ export function TextInputField({
   focused,
 }: TextInputFieldProps) {
   const COLOR = usePalette();
-  // Separate esc handler — TextField's own keymap ignores esc so global nav
-  // (and ctrl-c) still works while typing.
-  useInput(
-    (_input, key) => {
-      if (key.escape) onCancel();
-    },
-    { isActive: focused },
-  );
+  useFieldCancel(focused, onCancel);
   return (
     <Box flexDirection="column">
       <Box>

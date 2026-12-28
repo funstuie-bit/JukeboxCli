@@ -1,3 +1,4 @@
+import { contrastRatio, readableForeground } from "./contrast";
 import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -5,25 +6,9 @@ import { COLOR, type PlayerPalette } from "./theme";
 
 const HEX = /^#[0-9a-f]{6}$/i;
 
-function luminance(hex: string): number {
-  return [1, 3, 5]
-    .map(i => parseInt(hex.slice(i, i + 2), 16) / 255)
-    .map(c => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4)
-    .reduce((n, c, i) => n + c * [0.2126, 0.7152, 0.0722][i]!, 0);
-}
-
-function ratio(a: string, b: string): number {
-  const x = luminance(a), y = luminance(b);
-  return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
-}
-
-function readableOn(bg: string): string {
-  return luminance(bg) > 0.179 ? "#000000" : "#ffffff";
-}
-
 function safeRole(candidate: string | undefined, fallback: string, bg = "#10131b"): string {
   if (!candidate || !HEX.test(candidate)) return fallback;
-  return ratio(candidate, bg) >= 4.5 ? candidate : fallback;
+  return contrastRatio(candidate, bg) >= 4.5 ? candidate : fallback;
 }
 
 /** Parse Omarchy active theme key=value / TOML colour definitions into a contrast-safe palette. */
@@ -48,7 +33,7 @@ export function parseOmarchyTheme(raw: string): PlayerPalette | null {
     alt,
     muted,
     selection: accent,
-    selectedText: readableOn(accent),
+    selectedText: readableForeground(accent),
     good,
     warn,
     bad,

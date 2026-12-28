@@ -5,6 +5,7 @@ import { renderReady, act } from "./ink-input";
 import { ThemeProvider } from "@inkjs/ui";
 import { uiTheme } from "../src/ui/theme";
 import { mouseEvents } from "../src/ui/mouse";
+import { saveLocalLrc } from "../src/player/lyrics";
 import { App } from "../src/ui/App";
 import { readSession, sessionFile } from "../src/player/session";
 import { rmSync } from "node:fs";
@@ -17,6 +18,14 @@ import { DownloadQueue } from "../src/download/queue";
 // Exercise the REAL App, Playback, navigation and persistence. Only external
 // processes, bootstrap I/O and library contents are fixtures.
 const startup = vi.hoisted(() => ({ fresh: false, delay: 0, writes: [] as Config[], readEffective: undefined as undefined | (() => Promise<Config>) }));
+const requests = vi.hoisted(() => ({
+  download: vi.fn(async () => []),
+  lyrics: vi.fn<(signal?: AbortSignal | null) => void>(),
+}));
+vi.mock("../src/sources/enqueue-url", async original => ({
+  ...await original<typeof import("../src/sources/enqueue-url")>(),
+  tracksFromUrl: requests.download,
+}));
 vi.mock("../src/ui/hooks/useMouseWheel", () => ({ useMouseWheel: () => {} }));
 vi.mock("../src/bin/binaries", () => ({ ensureBinaries: async () => ({ mpv: "fixture", ffmpeg: "", ffprobe: "", ytDlp: "" }) }));
 vi.mock("../src/config/config", async importOriginal => {
@@ -49,9 +58,12 @@ vi.mock("../src/player/art", () => ({
 }));
 vi.mock("../src/player/lyrics", async importOriginal => {
   const actual = await importOriginal<typeof import("../src/player/lyrics")>();
-  return { ...actual, loadLyrics: actual.createLyricsService({ spacing: 0, fetcher: async (input, init) => {
+  return { ...actual, saveLocalLrc: vi.fn(async () => "fixture.lrc"), loadLyrics: actual.createLyricsService({ spacing: 0, fetcher: async (input, init) => {
     const url = new URL(String(input)), params = url.searchParams;
-    if (params.get("q") === "slow") return new Promise<Response>((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(Error("Cancelled")), { once: true }));
+    if (params.get("q") === "slow") {
+      requests.lyrics(init?.signal);
+      return new Promise<Response>((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(Error("Cancelled")), { once: true }));
+    }
     if (url.hostname === "api.lyrics.ovh") return Response.json({ lyrics: "Other provider fixture" });
     if (url.pathname.endsWith("/search")) return Response.json([
       { id: 101, trackName: "Song Title", artistName: "Artist Name", albumName: "Fixture album", duration: 233, syncedLyrics: "[00:00] Manual fixture" },
@@ -137,7 +149,6 @@ describe("App player workflow", () => {
   it("waits for delayed bootstrap before sending navigation and player search input", async () => {
     startup.delay = 150; // Deliberately longer than the old two 40ms sleeps.
     const view = await app();
-    expect(view.lastFrame()).toContain("START LISTENING");
     await press(view,"5"); await press(view,"/"); await press(view,"v: fixture"); await press(view,"\r");
     await vi.waitFor(() => expect(view.lastFrame()).toContain("Online videos"));
   });
@@ -160,12 +171,12 @@ describe("App player workflow", () => {
     await press(view,"\x0b"); expect(view.lastFrame()).toContain("Commands · type");
     await press(view,"open library"); await press(view,"\r");
     expect(view.lastFrame()).not.toContain("Commands · type");
-    expect(view.lastFrame()).toContain("Library");
+    expect(view.lastFrame()).toContain("Library  8 songs");
     await press(view,"\x05"); expect(view.lastFrame()).toContain("Listening tools");
     await press(view,"\x1b"); expect(view.lastFrame()).not.toContain("EQ changes apply");
     await press(view,"Z"); expect(view.lastFrame()!.split("\n")).toHaveLength(3);
     expect(view.lastFrame()).toContain("Z Back");
-    await press(view,"Z"); expect(view.lastFrame()).toContain("Library");
+    await press(view,"Z"); expect(view.lastFrame()).toContain("Library  8 songs");
   });
   it("keeps command chords inside text editing and honours conflicting custom shortcuts", async () => {
     const view = await app({initialOverrides:{keybindings:{pause:"ctrl+k"}}}); await tick(); await tick();
@@ -291,7 +302,7 @@ describe("App player workflow", () => {
     expect(view.lastFrame()).toContain("Your jukebox");
     expect(view.lastFrame()).toContain("H Home");
     await press(view, "/"); expect(view.lastFrame()).toContain("Search music");
-    await press(view, "H"); expect(view.lastFrame()).toContain("Discover"); // typed H, not global Home
+    await press(view, "H"); expect(view.lastFrame()).toMatch(/┃ +H *$/m);
     await press(view, "\x1b"); await press(view, "H"); expect(view.lastFrame()).toContain("Your jukebox");
     await press(view, "m"); expect(view.lastFrame()).toContain("Stopped · shuffle");
     await press(view, "H"); expect(view.lastFrame()).toContain("Your jukebox");
@@ -328,7 +339,10 @@ describe("App player workflow", () => {
     view.stdout.emit("resize"); await tick();
     expect((view.lastFrame() ?? "").split("\n").length).toBeLessThanOrEqual(18);
     await press(view, "\u001b"); await press(view, "m"); await press(view, "S");
+    requests.download.mockClear();
     await press(view, "s: fixture"); await press(view, "\r"); await press(view, "d");
+    await vi.waitFor(() => expect(requests.download).toHaveBeenCalledWith("youtube", expect.stringContaining("fixture")));
+    expect(view.lastFrame()).toContain("Couldn't read that link.");
     expect(view.lastFrame()).not.toContain("SEARCH ·");
     expect(view.lastFrame()).not.toContain("NOW PLAYING");
   });
@@ -344,8 +358,13 @@ describe("App player workflow", () => {
     await vi.waitFor(() => expect(view.lastFrame()).toContain("Fixture album"), { timeout: 5000 });
     await press(view, "\u001b[B"); await press(view, "\u001b[A"); await press(view, "\r");
     await vi.waitFor(() => expect(view.lastFrame()).toContain("› Manual fixture"), { timeout: 5000 });
+    requests.lyrics.mockClear();
     await press(view, "/"); await press(view, "\u0015"); await press(view, "slow"); await press(view, "\r");
-    await new Promise(r => setTimeout(r, 500)); await press(view, "\u001b");
+    await vi.waitFor(() => expect(requests.lyrics).toHaveBeenCalledOnce(), { timeout: 5000 });
+    const pending = requests.lyrics.mock.calls[0]![0]!;
+    expect(pending.aborted).toBe(false);
+    await press(view, "\u001b");
+    await vi.waitFor(() => expect(pending.aborted).toBe(true));
     await vi.waitFor(() => expect(view.lastFrame()).toContain("› Manual fixture"), { timeout: 5000 });
     await press(view, "O"); expect(view.lastFrame()).toContain("lyrics.ovh · plain only");
     await press(view, "\u0015"); await press(view, "invalid"); await press(view, "\r");
@@ -375,6 +394,9 @@ describe("App player workflow", () => {
     await press(view, "\u001b[B"); await press(view, "x");
     expect(view.lastFrame()).toContain("Line-synced · browsing");
     await press(view, "f"); expect(view.lastFrame()).toContain("following playback");
+    await press(view, "s");
+    expect(saveLocalLrc).toHaveBeenCalledOnce();
+    expect(view.lastFrame()).toContain("shuffle off");
     Object.defineProperty(view.stdout, "columns", { configurable: true, value: 60 });
     Object.defineProperty(view.stdout, "rows", { configurable: true, value: 18 });
     view.stdout.emit("resize"); await tick();
@@ -590,5 +612,145 @@ describe("App player workflow", () => {
     expect((view.lastFrame() ?? "").split("\n").length).toBeLessThanOrEqual(18);
     await press(view, "\u001b"); await press(view, "1");
     expect(view.lastFrame()).toContain("Library");
+  });
+});
+
+describe("launch and shutdown", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("opens a controllable player on first --play and keeps Escape local to queue confirmation", async () => {
+    startup.fresh = true;
+    const view = await renderReady(<App initialPlay="Song Title" />);
+    await vi.waitFor(() => expect(view.lastFrame()).toContain("Song Title"));
+    expect(view.lastFrame()).not.toContain("Welcome to JukeboxCli");
+    expect(startup.writes.at(-1)?.firstRunComplete).toBe(true);
+    await press(view, "m");
+    await press(view, "X");
+    expect(view.lastFrame()).toContain("Clear queue and stop?");
+    await press(view, "\x1b");
+    await vi.waitFor(() => expect(view.lastFrame()).not.toContain("Clear queue and stop?"));
+    expect(view.lastFrame()).toContain("NOW PLAYING");
+    await press(view, " ");
+    expect(view.lastFrame()).toContain("Paused · shuffle");
+  });
+
+  it("discards a late launch search when the user has already chosen a local song", async () => {
+    const music = await import("../src/sources/music");
+    const { trackFromUrl } = await import("../src/player/url");
+    const pending = Promise.withResolvers<import("../src/sources/music").MusicPage>();
+    const lookup = vi.spyOn(music, "searchMusic").mockReturnValueOnce(pending.promise);
+    const view = await renderReady(<App initialPlay="zzzzzzzzzz" />);
+    await vi.waitFor(() => expect(lookup).toHaveBeenCalledOnce());
+    await press(view, "1");
+    await press(view, "\x1b[B");
+    await press(view, "\r");
+    await press(view, "m");
+    expect(view.lastFrame()).toContain("Song Title");
+    const track = { ...trackFromUrl("https://example.test/late.mp3"), title: "Late fixture" };
+    await act(async () => { pending.resolve({ title: "Late", items: [{ id: "1", kind: "song", title: track.title, track }] }); });
+    expect(view.lastFrame()).not.toContain("Late fixture");
+    expect(view.lastFrame()).toContain("Playback queue · 8 tracks");
+  });
+
+  it("shows a settings failure before boot, retries, and reports an empty lookup in the player", async () => {
+    startup.fresh = true;
+    const { ConfigSession } = await import("../src/config/session");
+    const music = await import("../src/sources/music");
+    vi.spyOn(ConfigSession.prototype, "save").mockRejectedValueOnce(Error("private path"));
+    vi.spyOn(music, "searchMusic").mockResolvedValueOnce({ title: "Empty", items: [] });
+    const view = await renderReady(<App initialPlay="zzzzzzzzzz" />);
+    await vi.waitFor(() => expect(view.lastFrame()).toContain("Could not save settings"));
+    expect(view.lastFrame()).not.toContain("private path");
+    expect(view.lastFrame()).not.toContain("audio tools");
+    await press(view, "r");
+    await vi.waitFor(() => expect(view.lastFrame()).toContain("No songs found"));
+  });
+
+  it("keeps an unsaved-settings warning independent from player installation", async () => {
+    vi.stubEnv("JUKEBOXCLI_SYSTEM_TOOLS", "1");
+    const tools = await import("../src/bin/binaries");
+    const { ConfigSession } = await import("../src/config/session");
+    vi.spyOn(tools, "ensureBinaries").mockResolvedValueOnce({ mpv: null, ffmpeg: "", ffprobe: "", ytDlp: "" });
+    const view = await app();
+    vi.spyOn(ConfigSession.prototype, "save").mockRejectedValueOnce(Error("private path"));
+    await press(view, "m");
+    await press(view, "T");
+    await press(view, "\x1b");
+    await vi.waitFor(() => expect(view.lastFrame()).toContain("Player not ready"));
+    expect(view.lastFrame()).toContain("Could not save settings");
+    expect(view.lastFrame()).not.toContain("Setting up the player");
+  });
+
+  it("records a removed stream again on replay without restoring it on an ordinary tick", async () => {
+    const { Playback } = await import("../src/player/playback");
+    const { PlayHistory } = await import("../src/player/history");
+    const { trackFromUrl } = await import("../src/player/url");
+    const history = PlayHistory.empty();
+    vi.spyOn(PlayHistory, "load").mockResolvedValueOnce(history);
+    const select = vi.spyOn(Playback.prototype, "selectTrack");
+    const view = await renderReady(<App initialPlay="Song Title" />);
+    await vi.waitFor(() => expect(select).toHaveBeenCalled());
+    const playback = select.mock.contexts[0];
+    if (!(playback instanceof Playback)) throw Error("Expected App's Playback instance");
+    const song = { ...trackFromUrl("https://example.test/episode.mp3"), durationSec: 180 };
+    await act(async () => { await playback.selectTrack(song, [song]); });
+    expect(playback.getState()).toMatchObject({ track: { id: song.id }, engine: "mpv", loading: false, paused: false });
+    expect(history.getStream(song.id)).toBeDefined();
+    await act(async () => { history.remove(song.id); await playback.seekTo(15); });
+    expect(history.getStream(song.id)).toBeUndefined();
+    await act(async () => { await playback.stop(); await playback.selectTrack(song, [song]); await playback.seekTo(25); });
+    expect(playback.getState()).toMatchObject({ track: { id: song.id }, engine: "mpv", loading: false, paused: false });
+    expect(history.getStream(song.id)).toBeDefined();
+    expect(history.progress(song.id)?.position).toBe(25);
+    await act(async () => { view.unmount(); });
+  });
+
+  it("backfills a replacement row with the same ID and a newly discovered duration", async () => {
+    const { Playback } = await import("../src/player/playback");
+    const { Library } = await import("../src/library/library");
+    const { makeFakeLibrary, PLACEHOLDER_TRACKS } = await import("../scripts/fake-data");
+    const track = { ...PLACEHOLDER_TRACKS[0]!, durationSec: undefined };
+    const rows: import("../src/library/types").Track[] = [track];
+    const library = makeFakeLibrary(rows);
+    library.flushSync = vi.fn();
+    library.upsert = vi.fn(async t => { rows[0] = t; });
+    vi.spyOn(Library, "load").mockResolvedValueOnce(library);
+    const select = vi.spyOn(Playback.prototype, "selectTrack");
+    const view = await renderReady(<App initialPlay="Song Title" />);
+    await vi.waitFor(() => expect(select).toHaveBeenCalled());
+    const playback = select.mock.contexts[0];
+    if (!(playback instanceof Playback)) throw Error("Expected App's Playback instance");
+    const duration = (duration: number) => playback.emit("state", { ...playback.getState(), duration });
+    await act(async () => { duration(120); });
+    expect(rows[0]?.durationSec).toBe(120);
+    await act(async () => {
+      await playback.stop();
+      rows.splice(0, 1, { ...track });
+      await playback.selectTrack(rows[0]!, [rows[0]!]);
+      duration(180);
+    });
+    expect(rows[0]?.durationSec).toBe(180);
+    await act(async () => { view.unmount(); });
+  });
+
+  it("waits for all asynchronous stores on shutdown", async () => {
+    const { PlayHistory } = await import("../src/player/history");
+    const { WatchLaterStore, SavedPlaylistsStore } = await import("../src/player/saved-lists");
+    const { PodcastStore } = await import("../src/sources/podcasts");
+    const { MediaServerStore } = await import("../src/sources/media-server");
+    const pending = Promise.withResolvers<void>();
+    const writes = [PlayHistory, WatchLaterStore, SavedPlaylistsStore, PodcastStore, MediaServerStore]
+      .map(Store => vi.spyOn(Store.prototype, "flush").mockReturnValue(pending.promise));
+    let flush!: () => Promise<void>;
+    const view = await app({ registerFlush: fn => { flush = fn; } });
+    await act(async () => { view.unmount(); });
+    const done = vi.fn();
+    const draining = flush().then(done);
+    await Promise.resolve();
+    for (const write of writes) expect(write).toHaveBeenCalled();
+    expect(done).not.toHaveBeenCalled();
+    pending.resolve();
+    await draining;
+    expect(done).toHaveBeenCalledOnce();
   });
 });

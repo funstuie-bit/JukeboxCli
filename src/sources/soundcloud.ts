@@ -4,17 +4,12 @@ import { downloadLogFile } from "../config/paths";
 import { enumerate, type YtCollection } from "../ytdlp/ytdlp";
 import { linkCollectionTitle, slugTitle } from "../util/format";
 import { normalizeHandle, ownerFromHandle } from "./handle";
-import { detectInput } from "./detect";
+import { detectInput, isSoundcloudSetUrl as isSetUrl, withProtocol as asUrl } from "./detect";
 import type {
   SourceAdapter,
   SourcePlaylist,
   SourceTrack,
 } from "./types";
-
-/** A SoundCloud set/album URL looks like soundcloud.com/<user>/sets/<slug>. */
-function isSetUrl(url: string): boolean {
-  return /\/sets\//.test(url);
-}
 
 /**
  * Our label for the likes feed. Also the scope marker for tombstone filtering:
@@ -57,11 +52,6 @@ function logSkippedTombstones(count: number, playlistTitle: string): void {
  * SoundCloud by handle: lists the user's public liked songs, liked sets, and
  * their own created sets (no auth/cookies). Likes are public by default.
  */
-function asUrl(raw: string): string {
-  const s = raw.trim();
-  return /^https?:\/\//i.test(s) ? s : `https://${s}`;
-}
-
 export function makeSoundcloud(input?: string): SourceAdapter {
   const d = input ? detectInput(input) : null;
   let user: string | undefined;
@@ -123,10 +113,8 @@ export function makeSoundcloud(input?: string): SourceAdapter {
 
         // Liked sets/playlists live inside the likes feed (they're filtered out of
         // "Liked Songs"), so surface each one as its own downloadable entry.
-        const seen = new Set<string>();
         for (const e of likes.entries) {
-          if (!e.url || !isSetUrl(e.url) || seen.has(e.url)) continue;
-          seen.add(e.url);
+          if (!e.url || !isSetUrl(e.url)) continue;
           lists.push({
             id: e.id || e.url,
             title: e.title,
@@ -138,7 +126,6 @@ export function makeSoundcloud(input?: string): SourceAdapter {
         // likes feed unavailable: Liked Songs still works
       }
 
-      // Insert Liked Songs at the front (after counting).
       lists.unshift({
         id: `sc-liked-${user}`,
         title: SOUNDCLOUD_LIKED_TITLE,
@@ -185,13 +172,8 @@ export function makeSoundcloud(input?: string): SourceAdapter {
       // and keep only the standalone tracks (the sets are their own entries).
       if (playlist.kind === "liked") {
         entries = entries.filter((e) => !isSetUrl(e.url as string));
-      }
-      // Deleted tracks linger in *likes* feeds as bare api-v2 stubs; enqueueing
-      // those only manufactures guaranteed failures. Real SoundCloud sets can
-      // also contain bare api-v2 track URLs in yt-dlp's flat listing, though;
-      // yt-dlp resolves those just fine during download, so keep them outside
-      // the liked feed.
-      if (playlist.kind === "liked") {
+        // Bare api-v2 stubs indicate deleted likes. Ordinary sets can have
+        // the same URL shape for playable tracks, so keep those intact.
         const beforeTombstones = entries.length;
         entries = entries.filter((e) => !isSoundcloudTombstone(e));
         if (entries.length < beforeTombstones) {

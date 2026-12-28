@@ -1,3 +1,4 @@
+import { replaceRequest } from "../replace-request";
 import { useEffect, useRef, useState } from "react";
 import { Box, Text } from "ink";
 import { useActionInput as useInput } from "../hooks/useActionInput";
@@ -85,8 +86,7 @@ export function Servers() {
   const start = Math.max(0, Math.min(selected - Math.floor(rows / 2), items.length - rows));
 
   const loadBrowse = async (srv: MediaServerConfig, nextTab: ServerBrowseTab, switching = false) => {
-    ctrl.current?.abort();
-    const ac = new AbortController(); ctrl.current = ac;
+    const ac = replaceRequest(ctrl);
     setActiveServer(srv); setTab(nextTab); setActiveArtist(null); setArtistAlbums([]);
     if (switching && config.serverBrowseTab !== nextTab) setConfig({ ...config, serverBrowseTab: nextTab });
     const show = (list: RemoteCollection[], cached = false) => {
@@ -118,12 +118,11 @@ export function Servers() {
     }
   };
 
-  const openCollection = async (col: RemoteCollection, parent: "browse" | "artist-albums" = "browse") => {
+  const openCollection = async (col: RemoteCollection, parent: "browse" | "artist-albums" = "browse", index = selected) => {
     if (!activeServer) return;
-    ctrl.current?.abort();
-    const ac = new AbortController(); ctrl.current = ac;
-    if (parent === "browse") setBrowseCursor(selected);
-    else setArtistCursor(selected);
+    const ac = replaceRequest(ctrl);
+    if (parent === "browse") setBrowseCursor(index);
+    else setArtistCursor(index);
     setLoadingReturn(parent);
     setMode("loading"); setNotice(`Loading ${col.title}…`);
     try {
@@ -137,11 +136,10 @@ export function Servers() {
     }
   };
 
-  const openArtist = async (artist: RemoteCollection) => {
+  const openArtist = async (artist: RemoteCollection, index = selected) => {
     if (!activeServer) return;
-    ctrl.current?.abort();
-    const ac = new AbortController(); ctrl.current = ac;
-    setBrowseCursor(selected);
+    const ac = replaceRequest(ctrl);
+    setBrowseCursor(index);
     setLoadingReturn("browse");
     setMode("loading"); setNotice(`Loading albums for ${artist.title}…`);
     try {
@@ -149,7 +147,7 @@ export function Servers() {
       const albums = await client.listArtistAlbums(artist.id, ac.signal);
       if (ac.signal.aborted) return;
       if (albums.length === 0) {
-        await openCollection(artist, "browse");
+        await openCollection(artist, "browse", index);
         return;
       }
       setActiveArtist(artist); setArtistAlbums(albums); setCursor(0); setArtistCursor(0); setMode("artist-albums");
@@ -159,35 +157,40 @@ export function Servers() {
     }
   };
 
+  const searchParent = activeArtist ? "artist-albums" : "browse";
   const runSearch = async (query: string) => {
     if (!activeServer) return;
-    ctrl.current?.abort();
-    const ac = new AbortController(); ctrl.current = ac;
-    setLoadingReturn("browse");
+    const ac = replaceRequest(ctrl);
+    setLoadingReturn(searchParent);
     setMode("loading"); setNotice(`Searching ${activeServer.name}…`);
     try {
       const client = new MediaServerClient(activeServer);
       const found = await client.searchTracks(query, ac.signal);
       if (ac.signal.aborted) return;
-      setTracks(found); setTracksParent("browse"); setHeading(`Search: ${query}`); setCursor(0); setMode("tracks");
+      setTracks(found); setTracksParent(searchParent); setHeading(`Search: ${query}`); setCursor(0); setMode("tracks");
       setNotice(`${found.length} matching tracks`);
     } catch (e) {
-      if (!ac.signal.aborted) requestFailed(e, "browse");
+      if (!ac.signal.aborted) requestFailed(e, searchParent);
     }
   };
 
   const connectServer = async (secret: string) => {
-    ctrl.current?.abort();
-    const ac = new AbortController(); ctrl.current = ac;
+    const ac = replaceRequest(ctrl);
     setLoadingReturn("servers");
     setMode("loading"); setNotice("Connecting and verifying token (read-only)…");
     try {
       const cfg = await detectAndAuthServer({ url: draftUrl, username: draftUser, passwordOrApiKey: secret }, ac.signal);
       if (ac.signal.aborted) return;
-      mediaServers?.upsert(cfg);
+      if (!mediaServers) throw Error("Server storage is unavailable.");
+      mediaServers.upsert(cfg);
       setDraftUrl(""); setDraftUser("");
       setMode("servers");
-      setNotice(`Added ${cfg.name} (${cfg.kind}) · token stored mode 0600, password discarded`);
+      try {
+        await mediaServers.flush();
+        setNotice(`Added ${cfg.name} (${cfg.kind}) · token or API key stored locally (0600)`);
+      } catch {
+        setNotice("Connected for this session. Could not save server credentials.");
+      }
     } catch (e) {
       if (!ac.signal.aborted) { setMode("servers"); setNotice(e instanceof Error ? e.message : "Connection failed."); }
     }
@@ -195,7 +198,7 @@ export function Servers() {
 
   useInput((input, key) => {
     if (["add-url", "add-user", "add-secret", "search"].includes(mode)) {
-      if (key.escape) setMode(mode === "search" ? "browse" : "servers");
+      if (key.escape) setMode(mode === "search" ? searchParent : "servers");
       return;
     }
     if (mode === "loading") {
@@ -216,7 +219,11 @@ export function Servers() {
       if (mode === "browse") { leaveServer(); return; }
     }
     if (mode === "servers" && input === "a") { setDraftUrl(""); setDraftUser(""); setMode("add-url"); setNotice(""); return; }
-    if ((mode === "browse" || mode === "artist-albums") && input === "/") { setMode("search"); setNotice(""); return; }
+    if ((mode === "browse" || mode === "artist-albums") && input === "/") {
+      if (mode === "browse") setBrowseCursor(selected);
+      else setArtistCursor(selected);
+      setMode("search"); setNotice(""); return;
+    }
     if (mode === "browse" && input === "R" && activeServer) {
       void loadBrowse(activeServer, tab);
       return;
@@ -235,7 +242,13 @@ export function Servers() {
       const srv = servers[selected];
       if (!srv) return;
       if (key.return) void loadBrowse(srv, config.serverBrowseTab ?? "recent", false);
-      else if (input === "x" || input === "d") { mediaServers?.remove(srv.id); setNotice(`Removed ${srv.name}`); }
+      else if ((input === "x" || input === "d") && mediaServers) {
+        mediaServers.remove(srv.id);
+        void mediaServers.flush().then(
+          () => setNotice(`Removed ${srv.name}`),
+          () => setNotice("Could not save removal. Server credentials may still be on disk."),
+        );
+      }
     } else if (mode === "browse") {
       const col = collections[selected];
       if (!col || !key.return) return;
@@ -270,16 +283,16 @@ export function Servers() {
     </Text>
     {mode === "add-url" ? <>
       <Text color={C.accent}>Server URL (e.g. http://192.0.2.50:4533 or https://music.example.com):</Text>
-      {focused ? <TextField width={contentWidth - 1} placeholder="https://…" onSubmit={v => { setDraftUrl(v.trim()); setMode("add-user"); }} /> : null}
+      {focused ? <TextField key={mode} width={contentWidth - 1} placeholder="https://…" onSubmit={v => { setDraftUrl(v.trim()); setMode("add-user"); }} /> : null}
     </> : mode === "add-user" ? <>
       <Text color={C.accent}>Username for {draftUrl}:</Text>
-      {focused ? <TextField width={contentWidth - 1} placeholder="username" onSubmit={v => { setDraftUser(v.trim()); setMode("add-secret"); }} /> : null}
+      {focused ? <TextField key={mode} width={contentWidth - 1} placeholder="username" onSubmit={v => { setDraftUser(v.trim()); setMode("add-secret"); }} /> : null}
     </> : mode === "add-secret" ? <>
-      <Text color={C.accent}>Password or API key (exchanged for token, never stored in plaintext):</Text>
-      {focused ? <TextField width={contentWidth - 1} placeholder="password or API key" onSubmit={v => void connectServer(v)} /> : null}
+      <Text color={C.accent}>Password or API key (tokens and API keys are saved locally in a 0600 file):</Text>
+      {focused ? <TextField key={mode} width={contentWidth - 1} mask placeholder="password or API key" onSubmit={v => void connectServer(v)} /> : null}
     </> : mode === "search" ? <>
       <Text color={C.accent}>Search {activeServer?.name}:</Text>
-      {focused ? <TextField width={contentWidth - 1} placeholder="Song, artist or album…" onSubmit={v => void runSearch(v)} /> : null}
+      {focused ? <TextField key={mode} width={contentWidth - 1} placeholder="Song, artist or album…" onSubmit={v => void runSearch(v)} /> : null}
     </> : mode === "loading" ? <Text color={C.accent}>{notice}</Text>
       : mode === "servers" ? (servers.length ? servers.slice(start, start + rows).map((srv, i) => (
         <MouseRow key={srv.id} active={focused} width={contentWidth} onClick={() => { setCursor(start + i); void loadBrowse(srv, config.serverBrowseTab ?? "recent", false); }}>
@@ -289,14 +302,14 @@ export function Servers() {
         </MouseRow>
       )) : <Text color={C.muted}>No music servers configured. Press a to connect Navidrome, Jellyfin or Subsonic.</Text>)
       : mode === "browse" ? (collections.length ? collections.slice(start, start + rows).map((col, i) => (
-        <MouseRow key={col.id} active={focused} width={contentWidth} onClick={() => { setCursor(start + i); if (col.kind === "artist") void openArtist(col); else void openCollection(col, "browse"); }}>
+        <MouseRow key={col.id} active={focused} width={contentWidth} onClick={() => { setCursor(start + i); if (col.kind === "artist") void openArtist(col, start + i); else void openCollection(col, "browse", start + i); }}>
           <Text wrap="truncate-end" color={selected === start + i ? C.selectedText : C.text} backgroundColor={selected === start + i ? C.selection : undefined}>
             {selected === start + i ? "› " : "  "}{formatCollection(col)}
           </Text>
         </MouseRow>
       )) : <Text color={C.muted}>No items found on this view.</Text>)
       : mode === "artist-albums" ? (artistAlbums.length ? artistAlbums.slice(start, start + rows).map((alb, i) => (
-        <MouseRow key={alb.id} active={focused} width={contentWidth} onClick={() => { setCursor(start + i); void openCollection(alb, "artist-albums"); }}>
+        <MouseRow key={alb.id} active={focused} width={contentWidth} onClick={() => { setCursor(start + i); void openCollection(alb, "artist-albums", start + i); }}>
           <Text wrap="truncate-end" color={selected === start + i ? C.selectedText : C.text} backgroundColor={selected === start + i ? C.selection : undefined}>
             {selected === start + i ? "› " : "  "}{cleanText(alb.title)}{alb.subtitle ? ` · ${cleanText(alb.subtitle)}` : ""}
           </Text>

@@ -18,8 +18,10 @@ let launchGeneration = 0;
 let openingVisualizer: Promise<FullscreenVisualizerResult> | null = null;
 
 async function launchMacVisualizer(playerPid?: number): Promise<FullscreenVisualizerResult> {
+  const generation = launchGeneration;
   if (!macVisualizerSupported()) return { ok: false, message: "Fullscreen effects need macOS 14.4 or newer." };
   if (!await macVisualizerInstalled()) return { ok: false, message: "Optional pack not installed. Run jukeboxcli --install-visualizer, or use Settings > Player appearance." };
+  if (generation !== launchGeneration) return { ok: false, message: "Opening fullscreen effects was cancelled." };
   if (!playerPid) return { ok: false, message: "Play music in JukeboxCli before opening fullscreen effects." };
   const p = macVisualizerPaths();
   return new Promise(resolve => {
@@ -77,9 +79,16 @@ export function setIniValue(source: string, section: string, key: string, value:
   return lines.join(newline) + newline;
 }
 
+async function readSettings(file: string): Promise<string> {
+  try { return await fs.readFile(file, "utf8"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return "";
+  }
+}
+
 async function writeIniValues(file: string, values: Record<string, string>): Promise<void> {
-  let source = "";
-  try { source = await fs.readFile(file, "utf8"); } catch { /* first projectM launch */ }
+  let source = await readSettings(file);
   for (const [key, value] of Object.entries(values)) source = setIniValue(source, "General", key, value);
   await fs.mkdir(path.dirname(file), { recursive: true });
   await fs.writeFile(file, source, "utf8");
@@ -113,15 +122,11 @@ export async function launchFullscreenVisualizer(playerPid?: number): Promise<Fu
   if (visualizerProcess && visualizerProcess.exitCode === null && !visualizerProcess.killed) {
     return { ok: true, message: "Fullscreen effects are already open." };
   }
-  if (process.platform === "darwin") {
-    openingVisualizer = launchMacVisualizer(playerPid);
-    try { return await openingVisualizer; } finally { openingVisualizer = null; }
-  }
-  if (process.platform !== "linux") {
+  if (process.platform !== "darwin" && process.platform !== "linux") {
     return { ok: false, message: "Fullscreen effects are available on macOS and Linux." };
   }
 
-  openingVisualizer = launchLinuxVisualizer(playerPid);
+  openingVisualizer = process.platform === "darwin" ? launchMacVisualizer(playerPid) : launchLinuxVisualizer(playerPid);
   try { return await openingVisualizer; } finally { openingVisualizer = null; }
 }
 
@@ -158,8 +163,8 @@ async function launchLinuxVisualizer(playerPid?: number): Promise<FullscreenVisu
     // PlaylistFile controls the Qt playlist; the core also needs Preset Path
     // so it discovers textures beside the selected presets.
     const coreFile = path.join(configDir, "config.inp");
-    let core = await fs.readFile(coreFile, "utf8").catch(() => "");
-    if (!core) core = await fs.readFile("/usr/share/projectM/config.inp", "utf8").catch(() => "");
+    let core = await readSettings(coreFile);
+    if (!core) core = await readSettings("/usr/share/projectM/config.inp");
     await fs.writeFile(coreFile, setPresetPath(core, pack.directory));
     await Promise.all([
       writeIniValues(path.join(configDir, "qprojectM.conf"), {

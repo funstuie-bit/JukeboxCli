@@ -1,18 +1,14 @@
 import { fetchResilient } from "../../util/net";
+import { spHeaders } from "./full";
 import { getWebPlayerToken } from "./token";
-
-const UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 export interface SpotifyProfilePlaylist {
   uri: string;
   name: string;
   owner_uri?: string;
-  followers_count?: number;
 }
 
 export interface SpotifyUserProfile {
-  name: string;
   playlists: SpotifyProfilePlaylist[];
 }
 
@@ -31,14 +27,7 @@ export async function readPublicUserProfile(
     `?playlist_limit=${playlistLimit}&artist_limit=0&episode_limit=0&market=from_token`;
 
   const res = await fetchResilient(url, {
-    headers: {
-      "User-Agent": UA,
-      Accept: "application/json",
-      Authorization: `Bearer ${accessToken}`,
-      "Client-Id": clientId,
-      "App-Platform": "WebPlayer",
-      Referer: "https://open.spotify.com/",
-    },
+    headers: spHeaders(accessToken, clientId),
   });
   if (!res.ok) {
     throw new Error(
@@ -49,15 +38,11 @@ export async function readPublicUserProfile(
   }
 
   const data = (await res.json()) as {
-    name?: string;
     public_playlists?: SpotifyProfilePlaylist[];
   };
   const ownerUri = `spotify:user:${userId}`;
   const playlists = (data.public_playlists ?? []).filter(
     (p) => p.owner_uri === ownerUri,
   );
-  return {
-    name: data.name ?? userId,
-    playlists,
-  };
+  return { playlists };
 }

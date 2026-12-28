@@ -1,7 +1,8 @@
 import { promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
 import type { Library } from "./library";
-import { libId, type Track } from "./types";
+import { sameContents } from "./file-safety";
+import { localTrackId, type Track } from "./types";
 import {
   fileExists,
   fileSizeOf,
@@ -128,13 +129,15 @@ export async function reconcileLibrary(
     const relink = async (t: Track, next: string): Promise<void> => {
       // Merge onto the live entry so a concurrent download upsert isn't clobbered.
       const live = library.get(t.id);
-      if (!live || live.filePath !== t.filePath) return;
+      if (live !== t) return;
       // Folders are the organizing truth: a re-found file takes its new parent
       // folder as its playlist, so renaming a playlist folder or moving songs
       // between folders in a file manager is what re-sorts them in the app.
       await library.upsert({
         ...live,
         filePath: next,
+        // A name or size can recover playback, never prove ownership.
+        preserveOriginal: true,
         playlist: playlistFromPath(next, libraryDir, live.owner),
       });
       existsCache.set(t.filePath, false);
@@ -143,15 +146,37 @@ export async function reconcileLibrary(
       relinked++;
     };
 
-    // Pass 1 — same filename: a plain move or folder reorganize.
-    const stillMissing: Track[] = [];
+    // A match must be unique in both directions. A single orphan for
+    // two lost entries is just as ambiguous as two orphans for one entry.
+    const uniqueMatches = async <K>(
+      tracks: Track[], key: (t: Track) => K, files: Map<K, string[]>,
+    ): Promise<Track[]> => {
+      const counts = new Map<K, number>();
+      for (const t of tracks) counts.set(key(t), (counts.get(key(t)) ?? 0) + 1);
+      const unmatched: Track[] = [];
+      for (const t of tracks) {
+        const k = key(t);
+        const candidates = counts.get(k) === 1 ? files.get(k)?.filter(p => !claimed.has(p)) : undefined;
+        if (candidates?.length === 1) await relink(t, candidates[0]!);
+        else unmatched.push(t);
+      }
+      return unmatched;
+    };
+    // A conflicting recorded size rules out a basename match. Keep the
+    // track eligible for the rename pass if its actual file moved elsewhere.
+    const compatible = new Map(byBasename);
+    const beforeChecks = library.getVersion();
     for (const t of missing) {
-      const next = (byBasename.get(path.basename(t.filePath)) ?? []).find(
-        (p) => !claimed.has(p),
-      );
-      if (next) await relink(t, next);
-      else stillMissing.push(t);
+      if (t.fileSize === undefined) continue;
+      const name = path.basename(t.filePath);
+      const candidates = compatible.get(name)?.filter(p => !claimed.has(p));
+      if (candidates?.length !== 1) continue;
+      const size = await fileSizeOf(candidates[0]!);
+      if (size === undefined) return result();
+      if (size !== t.fileSize) compatible.delete(name);
     }
+    if (library.getVersion() !== beforeChecks) return result();
+    const stillMissing = await uniqueMatches(missing, t => path.basename(t.filePath), compatible);
 
     // Pass 2 — same content size: a rename (possibly + move). Only the
     // unclaimed "orphan" files are stat'd, and only when an entry with a
@@ -171,10 +196,7 @@ export async function reconcileLibrary(
         else bySize.set(size, [p]);
       }
       if (library.getVersion() !== beforeStats) return result();
-      for (const t of renameable) {
-        const next = bySize.get(t.fileSize!)?.find((p) => !claimed.has(p));
-        if (next) await relink(t, next);
-      }
+      await uniqueMatches(renameable, t => t.fileSize!, bySize);
     }
   }
 
@@ -189,7 +211,13 @@ export async function reconcileLibrary(
   // 2) Collapse duplicate songs among the survivors (all still on disk).
   //    Hand-added files never take part: the app manages what it downloaded,
   //    but it must never delete a file the user put there themselves.
-  const groups = findDuplicates(library.all().filter((t) => t.source !== "local"));
+  // Keep the local ownership evidence even after removing a shadow row.
+  const localPaths = new Set(library.all().filter(t => t.source === "local")
+    .map(t => path.resolve(t.filePath).normalize().toLowerCase()));
+  const shared = library.all().filter(t => t.source !== "local" && !t.preserveOriginal &&
+    localPaths.has(path.resolve(t.filePath).normalize().toLowerCase()));
+  if (shared.length) await library.upsertMany(shared.map(t => ({ ...t, preserveOriginal: true })));
+  const groups = findDuplicates(library.all().filter(t => t.source !== "local" && !t.preserveOriginal));
   const claims = new Map<string, number>();
   if (groups.length) {
     for (const t of library.all()) {
@@ -226,6 +254,8 @@ export async function reconcileLibrary(
             (kept.fileSize !== undefined && kept.fileSize !== survivor.size) ||
             (dup.fileSize !== undefined && dup.fileSize !== candidate.size) ||
             (!sameAsKept && survivor.dev === candidate.dev && survivor.ino === candidate.ino)) continue;
+        if (!sameAsKept && !(await sameContents(keptPath, dup.filePath))) continue;
+        if (library.getVersion() !== beforeCheck) return result();
       } catch {
         return result();
       }
@@ -266,6 +296,7 @@ export async function reconcileLibrary(
     const claimed = new Set(library.all().map((t) => t.filePath));
     const beforeAdoptions = library.getVersion();
     const adoptions: Track[] = [];
+    const reserved = new Set<string>();
     for (const paths of byBasename.values()) {
       for (const p of paths) {
         if (claimed.has(p)) continue;
@@ -278,11 +309,8 @@ export async function reconcileLibrary(
           continue;
         }
         const rel = path.relative(libraryDir, p);
-        // Ids are path-derived; if a moved track still holds this id (a new
-        // file appeared at its old spot), salt with the size so the adoption
-        // never overwrites the survivor's entry.
-        let id = libId("local", rel);
-        if (library.get(id)) id = libId("local", `${rel}#${stat.size}`);
+        const id = localTrackId(rel, key => reserved.has(key) || !!library.get(key));
+        reserved.add(id);
         adoptions.push({
           id,
           source: "local",
@@ -336,12 +364,10 @@ export async function reconcileLibrary(
       const [owner] = owners;
       for (const t of members) {
         if (t.owner) continue;
-        // Merge onto the live entry so a concurrent upsert isn't clobbered.
-        const live = library.get(t.id) ?? t;
         heals.push({
-          ...live,
+          ...t,
           owner,
-          playlist: playlistFromPath(live.filePath, libraryDir, owner),
+          playlist: playlistFromPath(t.filePath, libraryDir, owner),
         });
       }
     }
@@ -356,16 +382,16 @@ export async function reconcileLibrary(
   // one synchronous pass, so a download upserting the same track mid-stat is
   // never clobbered. One stat per not-yet-recorded track, then none.
   if (libraryDir) {
-    const sizes = new Map<string, number>();
+    const sizes = new Map<Track, number>();
     for (const t of library.all()) {
       if (typeof t.fileSize === "number") continue;
       const size = await fileSizeOf(t.filePath);
-      if (size !== undefined) sizes.set(t.id, size);
+      if (size !== undefined) sizes.set(t, size);
     }
     const updates: Track[] = [];
-    for (const [id, size] of sizes) {
-      const live = library.get(id);
-      if (live && typeof live.fileSize !== "number") {
+    for (const [track, size] of sizes) {
+      const live = library.get(track.id);
+      if (live === track && typeof live.fileSize !== "number") {
         updates.push({ ...live, fileSize: size });
       }
     }

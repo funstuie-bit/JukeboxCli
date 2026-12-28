@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BANDS, SPECTRUM_MODES, BandMeter, SpectrumDynamics, nextSpectrumMode, spectrumGraph, spectrumRows, visualizerEnabled } from "../scripts/spectrum-core";
+import { BANDS, SPECTRUM_MODES, BandMeter, SpectrumDynamics, nextSpectrumMode, spectrumGraph, spectrumRows, visualizerEnabled } from "../src/player/spectrum";
 const record = (time: number, db: string) => `frame:0 pts:0 pts_time:${time}\nlavfi.astats.Overall.RMS_level=${db}\n`;
 describe("isolated spectrum prototype", () => {
   it("enables Linux and Mac by default with an explicit off switch", () => {
@@ -77,7 +77,9 @@ describe("isolated spectrum prototype", () => {
     expect(mirror.every(row => row === [...row].reverse().join(""))).toBe(true);
     const outline = spectrumRows(values, 80, 7, values, "outline");
     expect(outline.join("\n")).toMatch(/[┌┐│└┘]/);
-    expect(Math.max(...outline.flatMap(row => [...row.matchAll(/─+/g)].map(match => match[0].length)))).toBeLessThan(20);
+    const runs = outline.flatMap(row => [...row.matchAll(/─+/g)].map(match => match[0].length));
+    expect(runs.length).toBeGreaterThan(0);
+    expect(Math.max(...runs)).toBeLessThan(20);
   });
   it("leaves missing, non-finite and sub-floor readings blank", () => {
     for (const values of [[], [NaN, Infinity, -Infinity], [-120, -66, -65]]) {

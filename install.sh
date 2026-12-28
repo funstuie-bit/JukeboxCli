@@ -13,7 +13,7 @@ install_browser_cookies=0
 install_cream=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --prefix) [ "$#" -ge 2 ] || { echo "--prefix needs a directory" >&2; exit 2; }; install_prefix=$2; shift 2 ;;
+    --prefix) [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "--prefix needs a directory" >&2; exit 2; }; install_prefix=$2; shift 2 ;;
     --check) install_check=1; shift ;;
     --no-system-deps) install_system_deps=0; shift ;;
     --no-visualizer) install_visualizer=0; shift ;;
@@ -44,7 +44,6 @@ if [ "$install_check" -eq 0 ] && [ "$install_system_deps" -eq 1 ]; then
   ensure_linux_dependencies
 fi
 
-# Node version check (needs >= 22)
 if ! command -v node >/dev/null 2>&1; then
   if [ "$(uname -s)" = "Darwin" ]; then
     echo "Node.js not found. Install it first: brew install node@22"
@@ -114,6 +113,11 @@ fi
 
 echo "Installing global command..."
 install_stage=$(mktemp -d "${TMPDIR:-/tmp}/jukeboxcli-install.XXXXXX")
+# npm 12 reads <prefix>/etc/npmignore while packing. An unusable configured
+# prefix must be replaced before packing, including on explicit reinstalls.
+if [ -n "$install_prefix" ]; then
+  export npm_config_prefix="$install_prefix"
+fi
 install_archive=$(node --import tsx scripts/pack-install.ts "$install_stage")
 if [ -n "$install_prefix" ]; then
   npm install --global --ignore-scripts --prefix "$install_prefix" "$install_stage/$install_archive"

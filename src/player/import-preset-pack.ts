@@ -33,7 +33,6 @@ export async function previewPresetImport(source: string, base = importedRoot): 
   const result: PackPreview = { id: `import:${randomUUID()}`, name: path.basename(source).replace(/\.zip$/i, "").replace(/[\x00-\x1f\x7f-\x9f]/g, "").slice(0, 80), presets: 0, textures: 0, bytes: 0, stage, names: [] };
   const seen = new Set<string>();
   let entries = 0;
-  await fs.mkdir(path.join(stage, "presets")); await fs.mkdir(path.join(stage, "notices"));
   const destination = (name: string, size: number): string | null => {
     if (++entries > MAX_FILES || size > MAX_FILE || size < 0) throw Error("Pack exceeds import limits (25,000 files; 16 MiB each).");
     result.bytes += size;
@@ -55,6 +54,8 @@ export async function previewPresetImport(source: string, base = importedRoot): 
     return path.join(stage, folder, output);
   };
   try {
+    await fs.mkdir(path.join(stage, "presets"));
+    await fs.mkdir(path.join(stage, "notices"));
     const stat = await fs.lstat(source);
     if (stat.isSymbolicLink()) throw Error("Choose a real folder or ZIP, not a symbolic link.");
     if (stat.isDirectory()) {

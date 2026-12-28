@@ -1,3 +1,4 @@
+import { polling } from "./smoke-wait";
 // Real mpv timing with invented local LRC and generated silence; no real library.
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,13 +19,7 @@ const result = await createLyricsService({ fetcher: async () => { throw Error("U
 assert.equal(result.lyrics?.source, "Local LRC");
 const lines = result.lyrics!.lines;
 const p = new Playback("mpv", () => { throw Error("Unexpected fallback"); });
-const waitFor = async (fn: () => boolean) => {
-  const deadline = Date.now() + 5000;
-  while (!fn()) {
-    if (Date.now() > deadline) throw Error("mpv timing timed out");
-    await new Promise(r => setTimeout(r, 25));
-  }
-};
+const waitFor = polling(5000, 25, () => "mpv timing timed out");
 try {
   await p.setVolume(0); await p.play(track, [track], 0, true);
   await waitFor(() => p.getState().duration === 5);

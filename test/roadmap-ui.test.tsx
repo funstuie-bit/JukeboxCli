@@ -1,11 +1,12 @@
 import { expect, it, vi } from "vitest";
+import * as diagnostics from "../src/diagnostics/log";
 import { renderReady, press, act } from "./ink-input";
 import { makeStore } from "../scripts/fake-data";
 import { StoreContext } from "../src/ui/store";
 import { Playlists } from "../src/ui/sections/Playlists";
 import { Diagnostics } from "../src/ui/components/Diagnostics";
 import { artworkAccent } from "../src/ui/hooks/useArtworkPalette";
-import { mousePresses, mouseEvents } from "../src/ui/mouse";
+import { MouseDecoder, mouseEvents } from "../src/ui/mouse";
 import { Library } from "../src/library/library";
 import { SongList } from "../src/ui/components/SongList";
 import { PortablePlaylist } from "../src/ui/components/PortablePlaylist";
@@ -26,11 +27,20 @@ it("opens portable import/export even with an empty library, without playback", 
   await press(view, "\x1b"); await vi.waitFor(() => expect(view.lastFrame()).toContain("No playlists yet"));
   expect(store.playback.enqueueMany).not.toHaveBeenCalled(); expect(store.playback.selectTrack).not.toHaveBeenCalled();
 });
-it("renders empty diagnostics and refreshes safely", async () => {
+it("refreshes empty diagnostics and scrolls a full page", async ({ onTestFinished }) => {
+  onTestFinished(() => { vi.restoreAllMocks(); });
   const store = makeStore({ region: "content", listRows: 25 });
   const view = await renderReady(<StoreContext.Provider value={store}><Diagnostics focused /></StoreContext.Provider>);
   await vi.waitFor(() => expect(view.lastFrame()).toContain("No entries yet"));
-  await press(view, "R"); await press(view, "\x1b[6~");
+  vi.spyOn(diagnostics, "diagnosticReport").mockResolvedValueOnce(
+    Array.from({ length: 45 }, (_, i) => `Diagnostic entry ${i + 1}`).join("\n"),
+  );
+  await press(view, "R");
+  await vi.waitFor(() => expect(view.lastFrame()).toContain("Diagnostic entry 20"));
+  expect(view.lastFrame()).toContain("1–20 / 45");
+  await press(view, "\x1b[6~");
+  expect(view.lastFrame()).toContain("21–40 / 45");
+  expect(view.lastFrame()).toContain("Diagnostic entry 40");
   expect(view.lastFrame()).toContain("Export sanitised report");
 });
 it("lifts saturated artwork accents and falls back for monochrome art", () => {
@@ -38,7 +48,7 @@ it("lifts saturated artwork accents and falls back for monochrome art", () => {
   expect(artworkAccent({ cols: 1, rows: 1, brightness: 0.2, cells: [{ top: [0, 0, 0], bottom: [240, 240, 240] }] })).toBeUndefined();
 });
 it("decodes only left-button press coordinates, not release or wheel", () => {
-  expect(mousePresses("\x1b[<0;5;8M\x1b[<0;5;8m\x1b[<65;5;8M")).toEqual([{ x: 4, y: 7 }]);
+  expect(new MouseDecoder().push("\x1b[<0;5;8M\x1b[<0;5;8m\x1b[<65;5;8M").filter(e => e.kind === "press")).toEqual([{ x: 4, y: 7, kind: "press", button: "left" }]);
 });
 it("mouse clicks play a visible song row and retain keyboard selection", async () => {
   const store = makeStore({ region: "content", listRows: 10 }); store.config.mouseMode = "click";
@@ -61,5 +71,7 @@ it("previews an imported stream and only queues it after A, once", async () => {
   expect(store.playback.enqueueMany).not.toHaveBeenCalled();
   await press(view, "A"); await press(view, "A");
   expect(store.playback.enqueueMany).toHaveBeenCalledTimes(1);
+  expect(view.lastFrame()).toContain("1 entries queued");
+  expect(view.lastFrame()).not.toContain("A Append");
   expect(store.playback.selectTrack).not.toHaveBeenCalled();
 });

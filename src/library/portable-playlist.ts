@@ -69,11 +69,11 @@ export function decodePlaylist(raw: string, tracks: readonly Track[], root: stri
       byPath ??= new Map(tracks.map(t => [path.resolve(t.filePath), t]));
       const track = byPath.get(path.resolve(root, e.path));
       if (track) result.tracks.push(track); else result.missing++;
-    } else if (e.kind === "stream" && isHttpUrl(e.url) && (e.type === undefined || ["radio", "direct", "extractor"].includes(String(e.type)))) {
+    } else if (e.kind === "stream" && isHttpUrl(e.url) && (e.type === undefined || e.type === "radio" || e.type === "direct" || e.type === "extractor")) {
       try {
         const track = trackFromUrl(e.url, e.type === "radio");
         result.tracks.push({ ...track, title: text(e.title) || track.title, artist: text(e.artist) || undefined,
-          streamType: e.type as "radio" | "direct" | "extractor" | undefined ?? track.streamType });
+          streamType: e.type ?? track.streamType });
       } catch { result.invalid++; }
     } else result.invalid++;
   }

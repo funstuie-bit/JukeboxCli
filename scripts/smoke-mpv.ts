@@ -1,5 +1,7 @@
 // Verifies the real mpv IPC player: load a file, read position/duration, pause.
-//   npx tsx scripts/smoke-mpv.ts
+//   npx tsx scripts/smoke-mpv.ts <audio file longer than three seconds>
+import assert from "node:assert/strict";
+import { polling } from "./smoke-wait";
 import { detectMpv } from "../src/bin/binaries";
 import { Playback } from "../src/player/playback";
 import type { Track } from "../src/library/types";
@@ -8,9 +10,8 @@ const mpv = await detectMpv();
 console.log("detected mpv:", mpv ?? "(none)");
 if (!mpv) process.exit(1);
 
-const file =
-  process.argv[2] ??
-  "C:\\Users\\dustin\\Music\\soundcli\\YouTube\\Singles\\jawed - Me at the zoo.mp3";
+const file = process.argv[2];
+assert(file, "Pass an audio file longer than three seconds.");
 
 const track: Track = {
   id: "t",
@@ -22,24 +23,17 @@ const track: Track = {
   addedAt: new Date().toISOString(),
 };
 
-const pb = new Playback(mpv);
-const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-await pb.play(track, [track]);
-await pb.changeVolume(-100); // mute the verification blip
-await wait(2000);
-
-let s = pb.getState();
-console.log(
-  `engine=${s.engine} position=${s.position}s duration=${s.duration}s paused=${s.paused}`,
-);
-
-await pb.togglePause();
-await wait(400);
-s = pb.getState();
-console.log(`after toggle -> paused=${s.paused}`);
-
-pb.quit();
-await wait(300);
-console.log("mpv player OK");
-process.exit(0);
+const pb = new Playback(mpv, () => { throw Error("Unexpected external playback"); });
+const wait = polling(8000, 50, () => pb.getState().error ?? "mpv did not advance or pause");
+try {
+  await pb.setVolume(0);
+  await pb.play(track, [track]);
+  await wait(() => pb.getState().position > 0 && pb.getState().duration > 0);
+  assert.equal(pb.getState().engine, "mpv");
+  await pb.togglePause();
+  await wait(() => pb.getState().paused);
+  assert(!pb.getState().error);
+  console.log("mpv player OK");
+} finally {
+  pb.quit();
+}

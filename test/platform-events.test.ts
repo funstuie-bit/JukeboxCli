@@ -22,7 +22,7 @@ it("Linux observer reports logind events and removes its owned monitor on parent
   } finally {child.kill("SIGTERM");if(owned)try{process.kill(owned,"SIGTERM");}catch{} await rm(dir,{recursive:true,force:true});}
 });
 
-it("Linux MPRIS2 helper registers bus name, serves metadata/methods and exits cleanly on EOF", async () => {
+it.each([false, true])("Linux MPRIS2 serves metadata and methods (name taken %s)", async taken => {
   if (process.platform === "win32") return;
   const dir = await mkdtemp(path.join(os.tmpdir(), "jukebox-mpris-"));
   const sockPath = path.join(dir, "bus");
@@ -33,7 +33,6 @@ it("Linux MPRIS2 helper registers bus name, serves metadata/methods and exits cl
     const push = (b: Buffer) => { chunks.push(b); pos += b.length; };
     const align = (a: number) => { const n = pad(pos, a); if (n) push(Buffer.alloc(n)); };
     const u32 = (v: number) => { align(4); const b = Buffer.alloc(4); b.writeUInt32LE(v, 0); push(b); };
-    const str = (s: string) => { const u = Buffer.from(s, "utf8"); u32(u.length); push(u); push(Buffer.from([0])); };
     const sigBuf = (s: string) => { const a = Buffer.from(s, "ascii"); push(Buffer.from([a.length])); push(a); push(Buffer.from([0])); };
     push(Buffer.from([0x6c, type, 0, 1]));
     u32(body.length); u32(serial);
@@ -51,6 +50,7 @@ it("Linux MPRIS2 helper registers bus name, serves metadata/methods and exits cl
   const dbusU32 = (v: number) => { const b = Buffer.alloc(4); b.writeUInt32LE(v, 0); return b; };
 
   const seenBodies: string[] = [];
+  const replies = new Set<number>();
   let serverSerial = 100;
   let clientConn: net.Socket | undefined;
   const server = net.createServer((conn) => {
@@ -58,7 +58,7 @@ it("Linux MPRIS2 helper registers bus name, serves metadata/methods and exits cl
     let buf = Buffer.alloc(0);
     let authed = false;
     conn.on("data", (chunk) => {
-      buf = Buffer.concat([buf, chunk]);
+      buf = Buffer.concat([buf, typeof chunk === "string" ? Buffer.from(chunk) : chunk]);
       if (!authed) {
         const nl = buf.indexOf("\r\n");
         if (nl < 0) return;
@@ -76,10 +76,12 @@ it("Linux MPRIS2 helper registers bus name, serves metadata/methods and exits cl
         buf = buf.subarray(total);
         const text = pkt.toString("utf8");
         seenBodies.push(text);
+        // The helper puts the uint32 ReplySerial field first on successful replies.
+        if (pkt[1] === 2 && pkt[16] === 5) replies.add(pkt.readUInt32LE(20));
         if (text.includes("Hello")) {
           conn.write(buildMsg(2, serverSerial++, [[5, "u", dbusU32(serial)]], "s", dbusStr(":1.99")));
         } else if (text.includes("RequestName")) {
-          conn.write(buildMsg(2, serverSerial++, [[5, "u", dbusU32(serial)]], "u", dbusU32(1)));
+          conn.write(buildMsg(2, serverSerial++, [[5, "u", dbusU32(serial)]], "u", dbusU32(taken && !text.includes(".instance") ? 3 : 1)));
         }
       }
     });
@@ -100,20 +102,27 @@ it("Linux MPRIS2 helper registers bus name, serves metadata/methods and exits cl
 
   try {
     await wait(() => stdout.includes('"type":"ready"'));
-    expect(stdout).toContain("org.mpris.MediaPlayer2.jukeboxcli");
+    expect(stdout).toContain(taken ? ".instance" + child.pid : 'jukeboxcli"');
     expect(seenBodies.some((s) => s.includes("org.mpris.MediaPlayer2.jukeboxcli"))).toBe(true);
 
-    child.stdin.write(JSON.stringify({ status: "Playing", title: "Track One", artist: "Artist", album: "Album", lengthUs: 120_000_000, positionUs: 10_000_000 }) + "\n");
+    const track = { status: "Playing", title: "Track One", artist: "Artist", album: "Album", lengthUs: 120_000_000, positionUs: 10_000_000 };
+    const sendTrack = (trackId: string) => child.stdin.write(JSON.stringify({ ...track, trackId }) + "\n");
+    sendTrack("local:/private/one");
     await wait(() => seenBodies.some((s) => s.includes("PropertiesChanged") && s.includes("Track One")));
 
-    // Send PlayPause method call from mock bus and expect action + reply
-    clientConn!.write(buildMsg(1, serverSerial++, [
+    sendTrack("local:/private/two");
+    const paths = () => seenBodies.filter(s => s.includes("Track One")).map(s => s.match(/\/org\/jukeboxcli\/track\/t[0-9a-f]+/)?.[0]);
+    await wait(() => paths().length >= 2);
+    expect(new Set(paths()).size).toBe(2);
+    expect(seenBodies.join("")).not.toContain("local:/private");
+    const playPause = serverSerial++;
+    clientConn!.write(buildMsg(1, playPause, [
       [1, "o", dbusStr("/org/mpris/MediaPlayer2")],
       [2, "s", dbusStr("org.mpris.MediaPlayer2.Player")],
       [3, "s", dbusStr("PlayPause")],
       [7, "s", dbusStr(":1.1")],
     ]));
-    await wait(() => stdout.includes('"type":"play-pause"'));
+    await wait(() => stdout.includes('"type":"play-pause"') && replies.has(playPause));
 
     child.stdin.end();
     const code = await Promise.race([exited, new Promise<never>((_, rej) => setTimeout(() => rej(Error("MPRIS helper did not exit")), 4000))]);

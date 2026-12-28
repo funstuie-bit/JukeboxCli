@@ -1,4 +1,6 @@
-import { promises as fs } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { entryAt } from "./file-safety";
+import { constants, promises as fs, realpathSync } from "node:fs";
 import path from "node:path";
 import type { Track } from "./types";
 
@@ -10,11 +12,19 @@ export interface MoveProgress {
 export interface MoveResult {
   movedFiles: number;
   totalFiles: number;
+  /** Successful regular-file transfers, keyed by normalized source path. */
+  movedPaths: ReadonlyMap<string, string>;
   /** Paths that could not be moved; they stay behind in the old folder. */
   failures: string[];
 }
 
 export interface MoveOptions {
+  /** Explicit user consent to replace conflicting files. */
+  overwrite?: boolean;
+  /** Refuse to switch roots when indexed files are unavailable. */
+  indexedTracks?: readonly Track[];
+  /** Runs once after source checks, before moving the first entry. */
+  onReady?: () => void;
   onProgress?: (p: MoveProgress) => void;
   /** Injectable so tests can force the cross-device (EXDEV) fallback. */
   rename?: (from: string, to: string) => Promise<void>;
@@ -39,7 +49,18 @@ export function samePath(a: string, b: string): boolean {
 /** True when `child` sits at or under `parent`. */
 function isWithin(parent: string, child: string): boolean {
   const rel = path.relative(foldPath(parent), foldPath(child));
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+// Resolve symlinked ancestors even before Settings creates the new folder.
+function physicalPath(file: string): string {
+  try {
+    return realpathSync(file);
+  } catch (error) {
+    const parent = path.dirname(file);
+    if (parent === file || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return path.join(physicalPath(parent), path.basename(file));
+  }
 }
 
 /**
@@ -51,6 +72,16 @@ export function validateMoveRoots(
   oldRoot: string,
   newRoot: string,
 ): string | null {
+  const invalid = checkRoots(oldRoot, newRoot);
+  if (invalid) return invalid;
+  try {
+    return checkRoots(physicalPath(oldRoot), physicalPath(newRoot));
+  } catch {
+    return "Can't verify the music folders";
+  }
+}
+
+function checkRoots(oldRoot: string, newRoot: string): string | null {
   if (samePath(oldRoot, newRoot)) {
     return "That's already the music folder";
   }
@@ -64,12 +95,13 @@ export function validateMoveRoots(
 }
 
 /** Count the files under `p` (a file counts as 1, dirs recurse). */
-async function countFiles(p: string): Promise<number> {
+async function countFiles(p: string, files: string[]): Promise<number> {
   const stat = await fs.lstat(p);
+  if (stat.isFile()) files.push(p);
   if (!stat.isDirectory()) return 1;
   const entries = await fs.readdir(p, { withFileTypes: true });
   let n = 0;
-  for (const e of entries) n += await countFiles(path.join(p, e.name));
+  for (const e of entries) n += await countFiles(path.join(p, e.name), files);
   return n;
 }
 
@@ -78,8 +110,8 @@ async function countFiles(p: string): Promise<number> {
  * emptied. Each top-level entry first tries a plain rename (instant on the
  * same volume); any rename failure (EXDEV across drives, ENOTEMPTY/EPERM when
  * the target already exists) falls back to a per-file copy+delete so the move
- * still works across devices and merges into non-empty folders. Copies
- * overwrite, so re-running an interrupted move converges. Per-file errors are
+ * still works across devices and merges into non-empty folders. Conflicts
+ * stay in place unless replacement was explicitly selected. Per-file errors are
  * collected in `failures` and never abort the rest of the move.
  */
 export async function moveLibraryDir(
@@ -88,53 +120,78 @@ export async function moveLibraryDir(
   opts: MoveOptions = {},
 ): Promise<MoveResult> {
   const rename = opts.rename ?? ((from: string, to: string) => fs.rename(from, to));
-  const result: MoveResult = { movedFiles: 0, totalFiles: 0, failures: [] };
+  const movedPaths = new Map<string, string>();
+  const result: MoveResult = { movedFiles: 0, totalFiles: 0, movedPaths, failures: [] };
   const tick = (): void =>
     opts.onProgress?.({
       movedFiles: result.movedFiles,
       totalFiles: result.totalFiles,
     });
 
+  const invalid = validateMoveRoots(oldRoot, newRoot);
+  if (invalid) throw new Error(invalid);
   await fs.mkdir(newRoot, { recursive: true });
   let entries;
   try {
     entries = await fs.readdir(oldRoot, { withFileTypes: true });
-  } catch {
-    return result; // old folder never existed: nothing to move
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" && !opts.indexedTracks?.length) {
+      opts.onReady?.(); // First use, before any music has been saved.
+    } else {
+      result.failures.push(oldRoot);
+    }
+    return result;
   }
 
-  // Count first so the progress label can show "Moving N/M" from tick one.
-  const counts = new Map<string, number>();
+  // Snapshot actual regular files for whole-directory renames. Destination
+  // existence alone cannot distinguish our moves from unrelated recordings.
+  const trees = new Map<string, { count: number; files: string[] }>();
+  const pending = new Set(opts.indexedTracks?.filter(t => isWithin(oldRoot, t.filePath))
+    .map(t => path.resolve(t.filePath)));
   for (const e of entries) {
-    const src = path.join(oldRoot, e.name);
-    counts.set(e.name, await countFiles(src).catch(() => 0));
-    result.totalFiles += counts.get(e.name)!;
+    const files: string[] = [];
+    const count = await countFiles(path.join(oldRoot, e.name), files).catch(() => 0);
+    trees.set(e.name, { count, files });
+    for (const file of files) pending.delete(path.resolve(file));
+    result.totalFiles += count;
   }
+  // Only accept a case variant if the volume itself resolves it to an
+  // observed file. A case-sensitive Mac volume can hold both A.mp3 and a.mp3.
+  const aliases = new Map<string, string>();
+  if (foldsCase && pending.size) {
+    const observed = new Set(Array.from(trees.values()).flatMap(tree => tree.files));
+    const root = await fs.realpath(oldRoot);
+    for (const file of pending) {
+      const resolved = await fs.realpath(file).catch(() => null);
+      if (!resolved) break;
+      const source = path.join(oldRoot, path.relative(root, resolved));
+      if (!observed.has(source) || !samePath(file, source)) break;
+      aliases.set(file, path.resolve(source));
+      pending.delete(file);
+    }
+  }
+  // Even an empty, readable mount point can mean the volume is offline.
+  // Switching roots would let the next scan relink missing songs by name.
+  if (pending.size) {
+    result.failures.push(oldRoot);
+    return result;
+  }
+  opts.onReady?.();
   tick();
 
   /** Copy+delete one file or dir, recursing; the slow but universal path. */
   async function moveTree(src: string, dst: string): Promise<void> {
-    let stat;
+    let stat, existing;
     try {
       stat = await fs.lstat(src);
-    } catch {
-      result.failures.push(src);
-      return;
-    }
-    if (stat.isSymbolicLink()) {
-      // Recreate the link instead of copying through it (a dir target would
-      // EISDIR, a file target would silently duplicate its bytes).
-      try {
-        const target = await fs.readlink(src);
-        await fs.rm(dst, { force: true }).catch(() => {});
-        await fs.symlink(target, dst);
-      } catch {
+      existing = await entryAt(dst);
+      if (existing && (stat.isDirectory() ? !existing.isDirectory() :
+          !opts.overwrite || !existing.isFile())) {
         result.failures.push(src);
         return;
       }
-      result.movedFiles++;
-      tick();
-      await fs.rm(src, { force: true }).catch(() => result.failures.push(src));
+    } catch {
+      result.failures.push(src);
       return;
     }
     if (stat.isDirectory()) {
@@ -159,7 +216,19 @@ export async function moveLibraryDir(
       return;
     }
     try {
-      await fs.copyFile(src, dst);
+      // Stage replacements beside the target. Never copy through a link
+      // or truncate the existing file on a failed cross-device copy.
+      const output = existing ? `${dst}.${randomUUID()}.tmp` : dst;
+      if (stat.isSymbolicLink()) await fs.symlink(await fs.readlink(src), output);
+      else if (stat.isFile()) await fs.copyFile(src, output, constants.COPYFILE_EXCL);
+      else throw new Error("Unsupported file type");
+      if (existing) {
+        try {
+          await fs.rename(output, dst);
+        } finally {
+          await fs.rm(output, { force: true });
+        }
+      }
     } catch {
       result.failures.push(src);
       return;
@@ -167,51 +236,55 @@ export async function moveLibraryDir(
     result.movedFiles++;
     tick();
     // The copy landed; a stuck source file is a leftover, not a lost move.
-    await fs.rm(src, { force: true }).catch(() => result.failures.push(src));
+    try {
+      await fs.rm(src);
+      if (stat.isFile()) movedPaths.set(path.resolve(src), dst);
+    } catch {
+      result.failures.push(src);
+    }
   }
 
   for (const e of entries) {
     const src = path.join(oldRoot, e.name);
     const dst = path.join(newRoot, e.name);
     try {
+      // Only rename a new directory wholesale. Individual files use
+      // exclusive creation, even if another process races the move.
+      if (!e.isDirectory() || await entryAt(dst)) {
+        await moveTree(src, dst);
+        continue;
+      }
       await rename(src, dst);
-      result.movedFiles += counts.get(e.name) ?? 0;
+      const tree = trees.get(e.name)!;
+      for (const file of tree.files) {
+        movedPaths.set(path.resolve(file), path.join(dst, path.relative(src, file)));
+      }
+      result.movedFiles += tree.count;
       tick();
     } catch {
       await moveTree(src, dst);
     }
   }
 
+  for (const [alias, source] of aliases) {
+    const moved = movedPaths.get(source);
+    if (moved) movedPaths.set(alias, moved);
+  }
   await fs.rmdir(oldRoot).catch(() => {}); // only removes if emptied
   return result;
 }
 
-/**
- * Re-point tracks that lived under `oldRoot` to `newRoot`, keeping the same
- * relative layout. A track is only retargeted when its file actually exists
- * at the new path: a file the move failed to carry keeps its still-valid old
- * path, so nothing gets pruned by the next scan. Returns changed tracks only.
- */
+/** Only retarget files confirmed by this move, never skipped collisions. */
 export async function retargetTracks(
   tracks: readonly Track[],
-  oldRoot: string,
-  newRoot: string,
+  result: MoveResult,
 ): Promise<Track[]> {
-  // Fold-aware prefix check ending at a separator boundary (displayPath's
-  // idiom): path.relative would miss case-variant paths on darwin, and the
-  // slice keeps the track's original casing for the rebuilt path.
-  const root = oldRoot.replace(/[\\/]+$/, "");
-  const foldedRoot = foldPath(root);
   const changed: Track[] = [];
   for (const t of tracks) {
-    if (!foldPath(t.filePath).startsWith(foldedRoot)) continue;
-    const boundary = t.filePath[root.length];
-    if (boundary !== "/" && boundary !== "\\") continue;
-    const rel = t.filePath.slice(root.length + 1);
-    if (!rel) continue;
-    const candidate = path.join(newRoot, rel);
+    const candidate = result.movedPaths.get(path.resolve(t.filePath));
+    if (!candidate) continue;
     try {
-      await fs.access(candidate);
+      if (await entryAt(t.filePath) || !(await entryAt(candidate))?.isFile()) continue;
     } catch {
       continue;
     }

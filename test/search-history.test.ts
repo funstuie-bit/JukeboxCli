@@ -45,7 +45,11 @@ it("bounds results and recents, deduplicates query/type and isolates different p
 
 it("ignores corrupt/oversized/unsupported files and strips invalid rows and artwork", () => {
   const target = file();
-  for (const data of ["{", "x".repeat(1024 * 1024 + 1), '{"version":99}']) {
+  const videos = { recent: [{ query: "populated", kind: "video" }] };
+  const valid = JSON.stringify({ version: 1, videos });
+  writeFileSync(target, valid);
+  expect(new SearchHistory(target).recent(true)).toEqual(videos.recent);
+  for (const data of ["{", valid.padEnd(1024 * 1024 + 1), JSON.stringify({ version: 99, videos })]) {
     writeFileSync(target, data); expect(new SearchHistory(target).recent(true)).toEqual([]);
   }
   const history = new SearchHistory(target); const results = page();

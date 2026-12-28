@@ -26,6 +26,9 @@ import {
   validateMoveRoots,
   type MoveProgress,
 } from "../../library/move-library";
+import { SOURCE_LABELS } from "../../library/types";
+import { wipeDownloads } from "../../library/wipe-downloads";
+import type { Library } from "../../library/library";
 import { defaultLibraryDir } from "../../config/paths";
 import { COLOR, ICON, nextPlayerTheme, playerThemeLabel } from "../theme";
 import { nextSpectrumMode, spectrumModeLabel } from "../../player/spectrum";
@@ -61,6 +64,17 @@ import { ShortcutEditor } from "../components/ShortcutEditor";
 import { installMacVisualizer, macVisualizerSupported } from "../../player/macos-visualizer-install";
 import pkg from "../../../package.json";
 
+const convertFormats: Array<{ label: string; value: ConvertFormat }> = [
+  { label: "MP3", value: "mp3" },
+  { label: "FLAC", value: "flac" },
+  { label: "WAV", value: "wav" },
+  { label: "M4A", value: "m4a" },
+  { label: "Opus", value: "opus" },
+];
+
+// Sidebar clicks can remount Settings before an in-flight file operation settles.
+const busyLibraries = new WeakSet<Library>();
+
 type Mode =
   | "theme-editor"
   | "shortcuts"
@@ -79,6 +93,7 @@ type Mode =
   | "folder-confirm"
   | "moving"
   | "wipe-all"
+  | "wiping"
   | "format"
   | "cookies"
   | "cookies-file"
@@ -106,7 +121,7 @@ export function Settings() {
   const store = useStore();
   const [choiceFocus, setChoiceFocus] = useState<{ appearance?: string; controls?: string }>({});
   const { config, setConfig, library, queue, playback, binaries, region, setCaptureMode, listRows } =
-    useStore();
+    store;
   const [presetImportText, setPresetImportText] = useState(false);
   const focused = region === "content";
   const [mode, setMode] = useState<Mode>("menu");
@@ -114,14 +129,14 @@ export function Settings() {
   const [folderDraft, setFolderDraft] = useState("");
   const [folderError, setFolderError] = useState<string | null>(null);
   const [moveProgress, setMoveProgress] = useState<MoveProgress | null>(null);
-  const [moveNote, setMoveNote] = useState<string | null>(null);
-  // Download-settings sub-pages: cookies + import do async detection.
+  const [libraryNote, setLibraryNote] = useState<string | null>(null);
   const [browserProfiles, setBrowserProfiles] = useState<BrowserProfile[]>([]);
   const [profilesLoading, setProfilesLoading] = useState(false);
   const [cookiesError, setCookiesError] = useState<string | null>(null);
   const [ytdlpStatus, setYtdlpStatus] = useState("");
   const [ytdlpBusy, setYtdlpBusy] = useState(false);
   const [fullscreenStatus, setFullscreenStatus] = useState("");
+  const [installStatus, setInstallStatus] = useState("");
   const [visualizerBusy, setVisualizerBusy] = useState(false);
   const [visualizerFailed, setVisualizerFailed] = useState(false);
   const [visualizerSteps, setVisualizerSteps] = useState<string[]>([]);
@@ -132,10 +147,8 @@ export function Settings() {
   const [importResult, setImportResult] = useState<ImportResult | null>(null);
   const [importLoading, setImportLoading] = useState(false);
   const [importConfigPath, setImportConfigPath] = useState<string | null>(null);
-  // Pacing sub-page: cursor to track which of the 3 text fields is active.
+  const [pacingError, setPacingError] = useState(false);
   const [pacingCursor, setPacingCursor] = useState(0);
-  // Convert-library sub-pages: chosen format, live progress, stop request,
-  // and the finished result (kept so the run page can render the summary).
   const [convertFormat, setConvertFormat] = useState<ConvertFormat | null>(
     null,
   );
@@ -148,8 +161,29 @@ export function Settings() {
   // Ref mirror of the stop request: the run's shouldStop closure must see the
   // latest value without re-launching the run on every state change.
   const convertStopRef = useRef(false);
-  // Keeps the confirm page's downloads-running gate live while it's open.
+  useEffect(() => () => { convertStopRef.current = true; }, []);
+
+  async function runLibraryJob(job: () => Promise<void>) {
+    if (busyLibraries.has(library)) {
+      setLibraryNote("A library operation is still finishing. Try again in a moment.");
+      setMode("menu");
+      return;
+    }
+    busyLibraries.add(library);
+    setLibraryNote(null);
+    try {
+      await job();
+    } catch {
+      setConvertRunning(false);
+      setLibraryNote("Library operation interrupted. Check the music folder before retrying.");
+      setMode("menu");
+    } finally {
+      busyLibraries.delete(library);
+    }
+  }
+
   useQueueItems(queue);
+  const downloadsBusy = () => queue.activeCount > 0 || queue.gathering;
 
   const entries: {
     value: Mode | "open-folder";
@@ -157,8 +191,6 @@ export function Settings() {
     detail: string;
     set?: boolean;
     danger?: boolean;
-    /** Blank line above: opens a new visual cluster (handles / folder / danger). */
-    gap?: boolean;
   }[] = [
     {
       value: "youtube",
@@ -191,7 +223,6 @@ export function Settings() {
           : "Best",
       set:
         Boolean(config.audioFormat) && config.audioFormat !== "best",
-      gap: true,
     },
     {
       value: "cookies",
@@ -234,7 +265,6 @@ export function Settings() {
       value: "open-folder",
       name: "Music folder",
       detail: displayPath(config.libraryDir),
-      gap: true,
     },
     {
       value: "folder",
@@ -244,7 +274,7 @@ export function Settings() {
     {
       value: "wipe-all",
       name: "Wipe all",
-      detail: "Delete every download",
+      detail: "Delete downloads in the music folder",
       danger: true,
     },
     { value: "appearance", name: "Player appearance", detail: `${playerThemeLabel(config.playerTheme)} · visualizer ${config.visualizerMode ?? "classic"}` },
@@ -265,6 +295,7 @@ export function Settings() {
         .then(() => openPath(config.libraryDir));
       return;
     }
+    if (v === "pacing") setPacingError(false);
     if (v === "folder") setFolderError(null);
     if (v === "cookies") {
       setCookiesError(null);
@@ -320,13 +351,10 @@ export function Settings() {
     { isActive: focused && mode === "menu" },
   );
 
-  // Any sub-page (not the menu) owns esc while open, so esc backs up exactly
-  // one level instead of jumping to the sidebar. Text sub-pages take the whole
-  // keyboard; the wipe page only claims space + esc, so a stray space
-  // can't toggle the player mid-confirmation. The moving page also claims the
-  // whole keyboard ("text"): quitting or firing a download mid-move would
-  // race the file shuffle, so only ctrl-c gets through.
+  // Hold keyboard and mouse navigation until the file operation settles.
+  // Conversion still owns Escape so it can stop after the current song.
   const inSubPage = focused && mode !== "menu";
+  const writingFiles = mode === "moving" || mode === "wiping" || (mode === "convert-run" && convertRunning);
   const isTextPage =
     (mode === "preset-packs" && presetImportText) ||
     mode === "youtube" ||
@@ -334,12 +362,12 @@ export function Settings() {
     mode === "spotify" ||
     mode === "folder" ||
     mode === "cookies-file" || mode === "cookies-browser" ||
-    mode === "moving" ||
     mode === "pacing" || mode === "theme-editor" || mode === "shortcuts" || (mode === "visualizer-install" && visualizerBusy);
+  const capture = writingFiles ? "busy" : !inSubPage ? "none" : isTextPage ? "text" : "picker";
   useEffect(() => {
-    setCaptureMode(!inSubPage ? "none" : isTextPage ? "text" : "picker");
+    setCaptureMode(capture);
     return () => setCaptureMode("none");
-  }, [inSubPage, isTextPage, setCaptureMode]);
+  }, [capture, setCaptureMode]);
 
   useInput(
     (_input, key) => {
@@ -347,12 +375,12 @@ export function Settings() {
     },
     // While a conversion runs, esc belongs to the run page (stop), not to
     // navigating away from the summary that is about to appear.
-    { isActive: inSubPage && mode !== "cookies-file" && mode !== "cookies-browser" && mode !== "theme-editor" && mode !== "shortcuts" && mode !== "preset-packs" && mode !== "moving" && mode !== "visualizer-install" && !(mode === "convert-run" && convertRunning) },
+    { isActive: inSubPage && mode !== "cookies-file" && mode !== "cookies-browser" && mode !== "theme-editor" && mode !== "shortcuts" && mode !== "preset-packs" && mode !== "visualizer-install" && !writingFiles },
   );
 
-  // Hooks must run on every render, including the menu and other sub-pages.
   useInput(
     (_input, key) => {
+      if (key.upArrow || key.downArrow) setPacingError(false);
       if (key.upArrow) setPacingCursor((c) => wrapStep(c, -1, 3));
       else if (key.downArrow) setPacingCursor((c) => wrapStep(c, 1, 3));
     },
@@ -376,47 +404,6 @@ export function Settings() {
         <HintLine>{hint}</HintLine>
       </Box>
     );
-  }
-
-  function handleField(
-    title: string,
-    value: string | undefined,
-    placeholder: string,
-    save: (v: string | undefined) => void,
-  ) {
-    return frame(
-      title,
-      <Box flexDirection="column">
-        <Box>
-          <Text color={COLOR.accent}>{`${ICON.pointer} `}</Text>
-          <TextField
-            isDisabled={!focused}
-            defaultValue={value ?? ""}
-            placeholder={placeholder}
-            onSubmit={(v) => {
-              save(v.trim() || undefined);
-              setMode("menu");
-            }}
-          />
-        </Box>
-      </Box>,
-      `↵ Save  ${ICON.dot}  esc Back`,
-    );
-  }
-
-  function saveHandleField(
-    source: "youtube" | "soundcloud" | "spotify",
-    key: "youtubeHandle" | "soundcloudHandle" | "spotifyHandle",
-    title: string,
-    value: string | undefined,
-  ) {
-    return handleField(title, value, "@username", (v) => {
-      const raw = v ?? "";
-      const handle = persistableHandle(source, raw);
-      if (handle !== undefined || !raw.trim()) {
-        setConfig({ ...config, [key]: handle });
-      }
-    });
   }
 
   function submitFolder(raw: string): void {
@@ -452,26 +439,28 @@ export function Settings() {
       .catch(() => setFolderError("Can't create that folder"));
   }
 
-  function runMove(): void {
+  function runMove(overwrite: boolean): void {
     const oldRoot = path.resolve(config.libraryDir);
     const newRoot = folderDraft;
-    setMoveNote(null);
-    setMoveProgress(null);
-    setMode("moving");
-    void (async () => {
+    void runLibraryJob(async () => {
+      setMoveProgress(null);
+      setMode("moving");
       // Stop playback first: on Windows a folder rename fails while mpv
       // holds a file inside it open.
       await playback.stop();
-      // Point config at the new root BEFORE moving files: if the app dies
-      // mid-move, the next scan walks the new folder and relinks everything
-      // that already moved (by basename, then size), while unmoved tracks
-      // keep their still-valid old paths. Config-last would instead prune
-      // every moved track on a hard interrupt.
-      setConfig({ ...config, libraryDir: newRoot });
+      let started = false;
       let note: string | null = null;
       try {
         let lastTick = 0;
         const result = await moveLibraryDir(oldRoot, newRoot, {
+          overwrite,
+          indexedTracks: library.all(),
+          onReady: () => {
+            // Switch only after verifying the source, but before moving
+            // files so a crash can still be recovered by the next scan.
+            setConfig({ ...currentConfig.current, libraryDir: newRoot });
+            started = true;
+          },
           onProgress: (p) => {
             // Big libraries tick per file; ~10 updates a second is plenty.
             const now = Date.now();
@@ -480,23 +469,22 @@ export function Settings() {
             setMoveProgress(p);
           },
         });
-        if (result.failures.length) {
-          note = `Moved ${result.movedFiles} of ${result.totalFiles} files. The rest stayed in the old folder.`;
+        if (started) {
+          if (result.failures.length) {
+            note = `Moved ${result.movedFiles} of ${result.totalFiles} files. The rest stayed in the old folder.`;
+          }
+          const changed = await retargetTracks(library.all(), result);
+          if (changed.length) await library.upsertMany(changed);
+          library.flushSync();
         }
       } catch {
-        note = "Move interrupted. The library heals itself on the next scan.";
+        note = "Move interrupted. Check the music folders before retrying.";
       }
-      try {
-        const changed = await retargetTracks(library.all(), oldRoot, newRoot);
-        if (changed.length) await library.upsertMany(changed);
-        library.flushSync();
-      } catch {
-        note ??= "Move interrupted. The library heals itself on the next scan.";
-      }
-      setMoveNote(note);
+      if (!started) note = "Move cancelled. Check that the original folder and songs are available.";
+      setLibraryNote(note);
       setMoveProgress(null);
       setMode("menu");
-    })();
+    });
   }
 
   if (mode === "preset-packs") {
@@ -519,16 +507,16 @@ export function Settings() {
           if (value === "back") { setMode("appearance"); return; }
           setVisualizerBusy(true);
           setVisualizerFailed(false);
-          setFullscreenStatus("");
+          setInstallStatus("");
           setVisualizerSteps([]);
           visualizerInstallActive.current = true;
           void installMacVisualizer(message => {
-            setFullscreenStatus(message);
+            setInstallStatus(message);
             setVisualizerSteps(previous => [...previous.slice(-2), message]);
           })
             .catch(error => {
               setVisualizerFailed(true);
-              setFullscreenStatus(error instanceof Error ? error.message : "Visualiser installation failed.");
+              setInstallStatus(error instanceof Error ? error.message : "Visualiser installation failed.");
             })
             .finally(() => {
               // Reset Select's remembered choice: its onChange effect can
@@ -539,7 +527,7 @@ export function Settings() {
             });
         }} onCancel={() => setMode("appearance")} />}
       {listRows >= 20 && visualizerSteps.length > 1 ? visualizerSteps.slice(0, -1).map((step, i) => <Text key={i} color={COLOR.muted} wrap="truncate-end">✓ {step}</Text>) : null}
-      {fullscreenStatus ? <Text color={visualizerFailed ? COLOR.bad : COLOR.alt} wrap="truncate-end">{visualizerFailed ? "Install failed: " : ""}{fullscreenStatus}</Text> : null}
+      {installStatus ? <Text color={visualizerFailed ? COLOR.bad : COLOR.alt} wrap="truncate-end">{visualizerFailed ? "Install failed: " : ""}{installStatus}</Text> : null}
       {visualizerFailed ? <><Text color={COLOR.muted} wrap="truncate-end">Music still works. Retry below; a previous working pack is kept.</Text><Text color={COLOR.muted} wrap="truncate-end">Screenshot the error above if it fails again. Esc goes back.</Text></> : null}
     </Box>);
   }
@@ -634,30 +622,25 @@ export function Settings() {
     </Box>);
   }
 
-  if (mode === "youtube") {
-    return saveHandleField(
-      "youtube",
-      "youtubeHandle",
-      "Your YouTube handle",
-      config.youtubeHandle,
-    );
-  }
-
-  if (mode === "soundcloud") {
-    return saveHandleField(
-      "soundcloud",
-      "soundcloudHandle",
-      "Your SoundCloud handle",
-      config.soundcloudHandle,
-    );
-  }
-
-  if (mode === "spotify") {
-    return saveHandleField(
-      "spotify",
-      "spotifyHandle",
-      "Your Spotify handle",
-      config.spotifyHandle,
+  if (mode === "youtube" || mode === "soundcloud" || mode === "spotify") {
+    const key = `${mode}Handle` as const;
+    return frame(
+      `Your ${SOURCE_LABELS[mode]} handle`,
+      <Box>
+        <Text color={COLOR.accent}>{`${ICON.pointer} `}</Text>
+        <TextField
+          isDisabled={!focused}
+          defaultValue={config[key] ?? ""}
+          placeholder="@username"
+          onSubmit={(value) => {
+            const raw = value.trim();
+            const handle = persistableHandle(mode, raw);
+            if (handle !== undefined || !raw) setConfig({ ...config, [key]: handle });
+            setMode("menu");
+          }}
+        />
+      </Box>,
+      `↵ Save  ${ICON.dot}  esc Back`,
     );
   }
 
@@ -685,7 +668,7 @@ export function Settings() {
   }
 
   if (mode === "folder-confirm") {
-    const busy = queue.activeCount > 0;
+    const busy = downloadsBusy();
     const tracks = library.all();
     const size = formatBytes(
       tracks.reduce((n, t) => n + (t.fileSize ?? 0), 0),
@@ -714,15 +697,16 @@ export function Settings() {
               isDisabled={!focused}
               options={[
                 { label: "‹ Cancel", value: "cancel" },
-                { label: "Move everything", value: "confirm" },
+                { label: "Move everything (skip conflicts)", value: "confirm" },
+                { label: "Move and replace same-name files", value: "replace" },
               ]}
               onChange={(v) => {
                 // A download may have started while the page sat open.
-                if (v !== "confirm" || queue.activeCount > 0) {
+                if ((v !== "confirm" && v !== "replace") || downloadsBusy()) {
                   setMode("menu");
                   return;
                 }
-                runMove();
+                runMove(v === "replace");
               }}
             />
           </>
@@ -756,48 +740,40 @@ export function Settings() {
     );
   }
 
+  if (mode === "wiping") return <Spinner label="Deleting downloads…" />;
+
   if (mode === "wipe-all") {
+    if (downloadsBusy()) {
+      return frame("Wipe downloads?", <Text>Wait for downloads to finish or cancel them first.</Text>);
+    }
+    const tracks = library.all();
     return frame(
-      "Wipe all songs?",
+      "Wipe downloads?",
       <Box flexDirection="column">
         <Box marginBottom={1} flexDirection="column">
-          <Text dimColor>{`${ICON.dot} Delete every downloaded file`}</Text>
-          <Text dimColor>{`${ICON.dot} Clear the library`}</Text>
-          <Text dimColor>{`${ICON.dot} Empty the download queue`}</Text>
-          <Text dimColor>{`${ICON.dot} Keep your handles & folder`}</Text>
+          <Text dimColor wrap="truncate-end">Delete tracked downloads in {displayPath(config.libraryDir)}</Text>
+          <Text dimColor>Keep local songs, other files and downloads outside this folder.</Text>
+          <Text dimColor>Empty the download queue and stop playback.</Text>
         </Box>
         <Select
           isDisabled={!focused}
           options={[
             { label: "‹ Cancel", value: "cancel" },
-            { label: "Yes, wipe everything", value: "confirm" },
+            { label: "Delete downloads", value: "confirm" },
           ]}
           onChange={(v) => {
-            if (v !== "confirm") {
+            if (v !== "confirm" || downloadsBusy()) {
               setMode("menu");
               return;
             }
-            void (async () => {
-              // Stop downloads first so nothing is mid-write while we delete.
+            void runLibraryJob(async () => {
+              setMode("wiping");
               queue.clearAll();
-              const tracked = library.all().map((t) => t.filePath);
-              await library.clear();
-              // Remove the folders soundcli creates (catches completed files,
-              // .part partials, orphans, and empty dirs), plus any tracked files
-              // that live outside the current music folder (e.g. an old folder).
-              const targets = [
-                ...["YouTube", "SoundCloud", "Spotify", "Links"].map((s) =>
-                  path.join(config.libraryDir, s),
-                ),
-                ...tracked,
-              ];
-              await Promise.all(
-                targets.map((p) =>
-                  fs.rm(p, { recursive: true, force: true }).catch(() => {}),
-                ),
-              );
+              await playback.stop();
+              const result = await wipeDownloads(library, tracks, config.libraryDir);
+              setLibraryNote(`Downloads: ${result.removed} deleted, ${result.skipped} skipped, ${result.failed} failed.`);
               setMode("menu");
-            })();
+            });
           }}
         />
       </Box>,
@@ -809,11 +785,7 @@ export function Settings() {
   if (mode === "format") {
     const formatOptions = [
       { label: "Best (no conversion)", value: "best" },
-      { label: "MP3", value: "mp3" },
-      { label: "FLAC", value: "flac" },
-      { label: "WAV", value: "wav" },
-      { label: "M4A", value: "m4a" },
-      { label: "Opus", value: "opus" },
+      ...convertFormats,
       { label: "Vorbis", value: "vorbis" },
     ];
     return frame(
@@ -858,7 +830,6 @@ export function Settings() {
     </Box>);
   }
   if (mode === "cookies") {
-    // Build the options for the cookies sub-page.
     const cookieOptions: { label: string; value: string }[] = [];
     if (config.cookiesFromBrowser || config.cookiesFile) cookieOptions.push({
       label: "Clear cookies (use anonymous playback)", value: "clear",
@@ -867,14 +838,11 @@ export function Settings() {
       label: "Keep anonymous playback (no browser cookies)", value: "anonymous",
     });
 
-    // Browser profiles (if detected)
-    if (browserProfiles.length > 0) {
-      for (const p of browserProfiles) {
-        cookieOptions.push({
-          label: p.label,
-          value: `browser:${browserCookieArg(p)}`,
-        });
-      }
+    for (const p of browserProfiles) {
+      cookieOptions.push({
+        label: p.label,
+        value: `browser:${browserCookieArg(p)}`,
+      });
     }
 
     // Automatic selectors bypass profile enumeration, but never authenticate
@@ -884,7 +852,6 @@ export function Settings() {
       { label: "Google Chrome · automatic profile", value: "browser:chrome" },
       { label: "Enter browser / profile…", value: "manual-browser" },
     );
-    // Manual cookies file option
     cookieOptions.push({
       label: "Choose cookies file…",
       value: "file",
@@ -958,9 +925,6 @@ export function Settings() {
 
   // ─── Download pacing ───────────────────────────────────────────────
   if (mode === "pacing") {
-    // Three text fields in sequence: sleep, max-sleep, retries.
-    // pacingCursor (declared at top level for hooks safety) tracks which
-    // field is active. ↑/↓ cycles, ↵ saves the active field.
     const pacingFields = [
       {
         key: "sleepInterval" as const,
@@ -985,11 +949,7 @@ export function Settings() {
     return frame(
       "Download pacing",
       <Box flexDirection="column">
-        <Box marginBottom={1}>
-          <Text dimColor>
-            {`${ICON.dot} ↑↓ to switch fields ${ICON.dot} ↵ to save`}
-          </Text>
-        </Box>
+        {pacingError ? <Text color={COLOR.bad}>Enter a whole number of zero or more.</Text> : null}
         {pacingFields.map((f, i) => {
           const isActive = i === pacingCursor;
           return (
@@ -1010,13 +970,12 @@ export function Settings() {
                       defaultValue={f.value}
                       placeholder={f.placeholder}
                       onSubmit={(v) => {
-                        const num = parseInt(v.trim(), 10);
-                        if (!isNaN(num) && num >= 0) {
-                          setConfig({
-                            ...config,
-                            [f.key]: num,
-                          });
+                        const num = Number(v.trim());
+                        if (!/^\d+$/.test(v.trim()) || !Number.isSafeInteger(num)) {
+                          setPacingError(true);
+                          return;
                         }
+                        setConfig({ ...config, [f.key]: num });
                         setMode("menu");
                       }}
                     />
@@ -1035,17 +994,12 @@ export function Settings() {
 
   // ─── Convert library ───────────────────────────────────────────────
   if (mode === "convert") {
-    // Only formats the converter can actually produce; "best" means "leave
-    // each file in whatever it arrived as", which is nothing to convert to.
-    const convertFormats: Array<{ label: string; value: ConvertFormat }> = [
-      { label: "MP3", value: "mp3" },
-      { label: "FLAC", value: "flac" },
-      { label: "WAV", value: "wav" },
-      { label: "M4A", value: "m4a" },
-      { label: "Opus", value: "opus" },
-    ];
+    if (downloadsBusy()) {
+      return frame("Convert library", <Text>Wait for downloads to finish or cancel them first.</Text>);
+    }
+    const downloads = library.all().filter(t => t.source !== "local");
     const counts = new Map<ConvertFormat, number>();
-    for (const t of library.all()) {
+    for (const t of downloads) {
       for (const f of convertFormats) {
         if (needsConversion(t, f.value)) {
           counts.set(f.value, (counts.get(f.value) ?? 0) + 1);
@@ -1070,20 +1024,23 @@ export function Settings() {
         }))}
         focused={focused}
         onSelect={(v) => {
-          const fmt = v as ConvertFormat;
-          setConvertFormat(fmt);
-          setConvertResult(null);
-          setConvertProgress(null);
-          convertStopRef.current = false;
-          setConvertRunning(true);
-          setMode("convert-run");
-          void convertTracks(library.all(), fmt, {
-            onProgress: (p) => setConvertProgress({ ...p }),
-            onConverted: (t, newPath) =>
-              library.upsert({ ...t, filePath: newPath }),
-            shouldStop: () => convertStopRef.current,
-          }).then((res) => {
-            setConvertResult(res);
+          void runLibraryJob(async () => {
+            if (downloadsBusy()) return;
+            const fmt = v as ConvertFormat;
+            setConvertFormat(fmt);
+            setConvertResult(null);
+            setConvertProgress(null);
+            convertStopRef.current = false;
+            setConvertRunning(true);
+            setMode("convert-run");
+            const result = await convertTracks(downloads, fmt, {
+              libraryDir: config.libraryDir,
+              library,
+              onProgress: (p) => setConvertProgress({ ...p }),
+              onConverted: (t, newPath, fileSize) => library.upsert({ ...t, filePath: newPath, fileSize }),
+              shouldStop: () => convertStopRef.current,
+            });
+            setConvertResult(result);
             setConvertRunning(false);
           });
         }}
@@ -1138,19 +1095,9 @@ export function Settings() {
             ) : null}
           </Box>
         ) : null}
-        {convertRunning ? (
-          <Box>
-            <Text dimColor>{`esc Stop  ${ICON.dot}  already-converted songs are skipped`}</Text>
-          </Box>
-        ) : (
-          <Box>
-            <Text dimColor>esc Back</Text>
-          </Box>
-        )}
+        {convertRunning ? <Text dimColor>Already-converted songs are skipped.</Text> : null}
       </Box>,
-      convertRunning
-        ? `esc Stop (first press stops after the current song)`
-        : "esc Back",
+      convertRunning ? "esc Stop after the current song" : "esc Back",
     );
   }
 
@@ -1271,7 +1218,7 @@ export function Settings() {
   // edge-pinned with flex — that leaves an ugly dead zone in wide terminals.
   const nameWidth = Math.max(...entries.map((e) => e.name.length));
   const DETAIL_MAX = 48;
-  const menuRows = Math.max(1, listRows - 4);
+  const menuRows = Math.max(1, listRows - 4 - (libraryNote ? 2 : 0));
   const menuStart = Math.max(0, Math.min(cursor - Math.floor(menuRows / 2), entries.length - menuRows));
 
   return (
@@ -1279,8 +1226,7 @@ export function Settings() {
       <Header title={`Settings · JukeboxCli v${pkg.version}`} focused={focused} />
       <Box flexDirection="column">
         {entries.slice(menuStart, menuStart + menuRows).map((it, i) => {
-          const here = i + menuStart === cursor && focused;
-          const active = here && focused;
+          const active = i + menuStart === cursor && focused;
           const detailColor =
             it.danger ? COLOR.bad : it.set ? COLOR.alt : undefined;
           return (
@@ -1307,9 +1253,9 @@ export function Settings() {
           );
         })}
       </Box>
-      {moveNote && (
+      {libraryNote && (
         <Box marginTop={1}>
-          <Text dimColor>{moveNote}</Text>
+          <Text dimColor>{libraryNote}</Text>
         </Box>
       )}
       <HintLine>{`↑↓ Move  ${ICON.dot}  ↵ Choose  ${ICON.dot}  ${cursor + 1}/${entries.length}`}</HintLine>

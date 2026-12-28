@@ -33,9 +33,7 @@ export function useMouseWheel(mode: "off" | "wheel" | "click" = "wheel", suppres
       // and the read loop that just delivered this chunk drains them in the
       // same pass, split into one arrow event per notch. One chunk per wheel
       // burst keeps React folding the cursor updates into a single render.
-      const buf = Buffer.from(arrows);
-      if (typeof stdin.unshift === "function") stdin.unshift(buf);
-      else stdin.emit("data", buf);
+      stdin.unshift(Buffer.from(arrows));
     };
 
     // Prepend so we see the raw data before Ink's parser. Ink ignores the

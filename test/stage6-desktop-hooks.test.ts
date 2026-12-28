@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { createServer } from "node:net";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { parseCliArgs } from "../src/cli/args";
@@ -21,8 +21,9 @@ describe("Stage 6: remote CLI, desktop notifications, MPRIS & Omarchy live theme
     expect(parseCliArgs(["--play", "lo-fi beats"])).toEqual({ kind: "run", initialAdd: undefined, initialPlay: "lo-fi beats", overrides: undefined });
   });
 
-  it("serves profile-scoped control socket commands and Waybar/Omarchy bar JSON", async () => {
+  it("serves profile-scoped control socket commands and Waybar/Omarchy bar JSON", async ({ onTestFinished }) => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "jukebox-ctl-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
     const sock = path.join(dir, "control.sock");
     const p = new Playback(null);
     const t = trackFromUrl("https://youtu.be/dQw4w9WgXcQ");
@@ -119,7 +120,15 @@ describe("Stage 6: remote CLI, desktop notifications, MPRIS & Omarchy live theme
     // Too-dark #111111 color1 must fall back to readable bad role
     expect(contrastRatio(palette.bad, "#10131b")).toBeGreaterThanOrEqual(4.5);
     expect(contrastRatio(palette.selectedText, palette.selection)).toBeGreaterThanOrEqual(4.5);
-    // macOS gracefully returns null (falling back to default dark palette)
-    expect(readOmarchyPalette("/nonexistent", "darwin")).toBeNull();
+  });
+
+  it("loads an installed Omarchy theme only on Linux", async ({ onTestFinished }) => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "jukebox-theme-"));
+    onTestFinished(() => rm(home, { recursive: true, force: true }));
+    const dir = path.join(home, ".config", "omarchy", "current", "theme");
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, "colors.toml"), 'accent = "#88c0d0"');
+    expect(readOmarchyPalette(home, "linux")?.accent).toBe("#88c0d0");
+    expect(readOmarchyPalette(home, "darwin")).toBeNull();
   });
 });

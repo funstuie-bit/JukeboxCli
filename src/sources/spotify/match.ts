@@ -88,7 +88,6 @@ function indelRatio(a: string, b: string): number {
     const tmp = prev;
     prev = curr;
     curr = tmp;
-    curr.fill(0);
   }
   const lcs = prev[n] ?? 0;
   const dist = total - 2 * lcs;
@@ -104,15 +103,13 @@ function sortTokens(slug: string): string {
  * Compact token-sort ratio in 0..100. Mirrors spotDL's approach of slugifying,
  * sorting tokens (based_sort), then calling ratio. We take the better of the
  * raw-slug ratio and the token-sorted ratio so reordered words still match.
- *
- * @param a - First string.
- * @param b - Second string.
- * @returns Similarity from 0 (nothing alike) to 100 (identical).
  */
 export function ratio(a: string, b: string): number {
   const sa = slugify(a);
   const sb = slugify(b);
-  if (!sa && !sb) return 100;
+  // ASCII folding can erase both strings. Require actual equality in that
+  // case, including for equivalent Unicode compositions or two empty inputs.
+  if (!sa && !sb) return a.normalize("NFC") === b.normalize("NFC") ? 100 : 0;
   const direct = indelRatio(sa, sb);
   const sorted = indelRatio(sortTokens(sa), sortTokens(sb));
   return Math.max(direct, sorted);
@@ -157,16 +154,11 @@ const FORBIDDEN_PENALTY = 45; // increased to 45 to ensure a hard reject (< 60)
  * signals spotDL's order_results does:
  *   - name match (token-sorted title vs "artist title"),
  *   - artist match (folded into the name when the target has an artist),
- *   - a forbidden-word penalty (-15 each) for altered versions,
  *   - duration proximity (averaged in, like calc_time_match), with the same
  *     hard skips (name <= 60, time < 25, or time < 50 with a weak average).
  *
  * Returns 0 for any candidate spotDL would discard, so pickBest's floor drops
  * remixes / live cuts / hour-loops that drift far from the target length.
- *
- * @param target - The Spotify track (title, optional artist, optional duration).
- * @param cand - The YouTube candidate.
- * @returns A 0..100 score (0 means "reject").
  */
 export function scoreCandidate(target: MatchTarget, cand: MatchCandidate): number {
   // Name match: compare the candidate title both to the bare target title and
@@ -229,10 +221,6 @@ const PICK_FLOOR = 55; // sane overall floor; below this we return no match.
  * Mirrors spotDL's get_best_result: score all, take the highest. We add a
  * conservative floor so "no acceptable match" yields null (the caller then
  * falls back to the blind ytsearch1 URL).
- *
- * @param target - The Spotify track to match.
- * @param candidates - YouTube candidates to choose among.
- * @returns The best candidate, or null when nothing scores well enough.
  */
 export function pickBest<T extends MatchCandidate>(
   target: MatchTarget,

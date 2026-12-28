@@ -27,6 +27,7 @@ describe("matching playlist selections", () => {
     }));
     const result = selectedPlaylists(source, lists.map((list) => list.id));
     expect(visits).toBe(lists.length);
+    expect(result).toHaveLength(source.length);
     expect(result.every((item, i) => item === source[i])).toBe(true);
   });
 

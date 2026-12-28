@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Box, Text } from "ink";
 import { useActionInput as useInput } from "../hooks/useActionInput";
 import { searchMusic, type MusicPage } from "../../sources/music";
-import type { PlayableTrack } from "../../player/media";
+import type { PlayableTrack, PlaybackMode } from "../../player/media";
 import { isStream } from "../../player/media";
 import { cleanText, formatDuration } from "../../util/format";
 import { useStore } from "../store";
@@ -31,8 +31,6 @@ export function PlayerSearch({ width, height, active, onClose, onDownload }: {
   const [source, setSource] = useState("Local");
   const request = useRef(0);
   const controller = useRef<AbortController | null>(null);
-  const mounted = useRef(true);
-  useEffect(() => () => { mounted.current = false; request.current++; controller.current?.abort(); }, []);
   useEffect(() => {
     if (!active) { request.current++; setBusy(false); return; }
     store.setCaptureMode("text");
@@ -67,13 +65,19 @@ export function PlayerSearch({ width, height, active, onClose, onDownload }: {
       setNotice(results.length ? "Enter play · A append · P next · already saved locally" : "No local matches · / edit search");
     } else void load(signal => searchMusic(parsed.query, parsed.mode === "v" ? "video" : "song", signal));
   };
+  const play = (track: PlayableTrack, mode: PlaybackMode = "audio") => {
+    const token = ++request.current;
+    void store.playback.selectTrack(track, [track], mode).catch(() => {
+      if (token === request.current) setNotice("Could not play · try again");
+    });
+  };
   const rows = Math.max(1, height - 6), selected = Math.min(cursor, Math.max(0, tracks.length - 1));
   const start = Math.max(0, Math.min(selected - Math.floor(rows / 2), tracks.length - rows));
   useInput((input, key) => {
     if (key.escape) { request.current++; controller.current?.abort(); onClose(); return; }
     if (editing) return;
     if (input === "/") { request.current++; controller.current?.abort(); setBusy(false); setEditing(true); return; }
-    if (busy) return;
+    if (busy || (!tracks.length && input !== "L")) return;
     if (key.upArrow) setCursor(Math.max(0, selected - 1));
     else if (key.downArrow) setCursor(Math.min(tracks.length - 1, selected + 1));
     else if (key.pageUp) setCursor(Math.max(0, selected - rows));
@@ -82,9 +86,7 @@ export function PlayerSearch({ width, height, active, onClose, onDownload }: {
     else {
       const track = tracks[selected]; if (!track) return;
       if (key.return) {
-        void store.playback.selectTrack(track, [track]).catch(() => {
-          if (mounted.current) setNotice("Could not play · try again");
-        });
+        play(track);
         setNotice("Playing selection · Esc returns to player");
       } else if (input === "A" || input === "P") {
         store.playback.enqueue(track, input === "P");
@@ -103,8 +105,8 @@ export function PlayerSearch({ width, height, active, onClose, onDownload }: {
       <Text color={palette.accent} wrap="truncate-end">{cleanText(query)}</Text>}</Box>
     <Text color={palette.muted} wrap="truncate-end">{notice}</Text>
     <Box height={rows} overflow="hidden" flexDirection="column">{tracks.slice(start, start + rows).map((track, i) =>
-      <MouseRow key={track.id} active={active && !editing && !busy} allowDuringText onClick={() => { setCursor(start + i); void store.playback.selectTrack(track, [track]).catch(() => setNotice("Could not play · try again")); }} menuTitle={cleanText(track.title)} menuActions={[
-        ...playbackActions(track, mode => { void store.playback.selectTrack(track, [track], mode).catch(() => setNotice("Could not play · try again")); }),
+      <MouseRow key={track.id} active={active && !editing && !busy} allowDuringText onClick={() => { setCursor(start + i); play(track); }} menuTitle={cleanText(track.title)} menuActions={[
+        ...playbackActions(track, mode => play(track, mode)),
         { label: "Play next", run: () => store.playback.enqueue(track, true) },
         { label: "Add to queue", run: () => store.playback.enqueue(track, false) },
       ]}><Text color={start + i === selected ? palette.accent : palette.text} wrap="truncate-end">

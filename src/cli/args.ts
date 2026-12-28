@@ -31,14 +31,14 @@ function tryParseFlag(
   }
   // --flag value (next arg is the value)
   const spaceMatch = arg.match(/^--([\w-]+)$/);
-  if (spaceMatch && i + 1 < args.length) {
+  if (spaceMatch && i + 1 < args.length && !args[i + 1]!.startsWith("-")) {
     return { name: spaceMatch[1]!, value: args[i + 1]!, nextIndex: i + 2 };
   }
   return null;
 }
 
 /** Map a CLI flag name to a Config field. */
-function flagToConfig(name: string, value: string): Partial<Config> {
+function flagToConfig(name: string, value: string): Partial<Config> | undefined {
   switch (name) {
     case "format":
     case "audio-format":
@@ -71,7 +71,7 @@ function flagToConfig(name: string, value: string): Partial<Config> {
     case "reencode":
       return { reencodeAudio: value === "true" || value === "1" };
     default:
-      return {};
+      return undefined;
   }
 }
 
@@ -99,13 +99,10 @@ export function parseCliArgs(argv: string[]): CliCommand {
       ? { kind: "preset-pack", pack } : { kind: "invalid", arg: "--preset-pack (expected classic, cream-of-the-crop, combined, milkdrop-original, en-d or import:<id>)" };
   }
 
-  // Check for version/help first
   if (args.length === 1) {
     const a = args[0]!;
     if (a === "--doctor") return { kind: "doctor" };
     if (a === "--install-visualizer") return { kind: "install-visualizer" };
-    if (a === "--version" || a === "-v") return { kind: "version" };
-    if (a === "--help" || a === "-h") return { kind: "help" };
   }
 
   // Walk args: collect flags and the first non-flag (link/handle)
@@ -123,13 +120,16 @@ export function parseCliArgs(argv: string[]): CliCommand {
     // Try to parse as a flag
     if (arg.startsWith("--")) {
       const parsed = tryParseFlag(args, i);
-      if (parsed) {
+      if (parsed?.value) {
         if (parsed.name === "play") initialPlay = parsed.value;
-        else Object.assign(overrides, flagToConfig(parsed.name, parsed.value));
+        else {
+          const override = flagToConfig(parsed.name, parsed.value);
+          if (!override) return { kind: "invalid", arg };
+          Object.assign(overrides, override);
+        }
         i = parsed.nextIndex;
         continue;
       }
-      // Unknown flag with no value
       return { kind: "invalid", arg };
     }
 

@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { promises as fs } from "node:fs";
-import os from "node:os";
+import { tempDir } from "./temp-dir";
 import path from "node:path";
 import {
   convertTracks,
@@ -20,8 +20,16 @@ function trackAt(filePath: string): Track {
     sourceTrackId: name,
     title: name,
     filePath,
+    fileSize: 4,
     addedAt: "2026-01-01T00:00:00.000Z",
   };
+}
+
+async function fixture(...names: string[]) {
+  const libraryDir = await fs.realpath(await tempDir());
+  const tracks = names.map(name => trackAt(path.join(libraryDir, name)));
+  for (const t of tracks) await fs.writeFile(t.filePath, "orig");
+  return { tracks, libraryDir };
 }
 
 describe("convert: paths and classification", () => {
@@ -73,17 +81,18 @@ describe("convert: ffmpeg arguments", () => {
         calls.push(args);
         return { ok: false, errText: "skip rename" };
       };
-      await convertTracks([trackAt("/x/Song.webm")], format, { exec });
+      const { tracks, libraryDir } = await fixture("Song.webm");
+      await convertTracks(tracks, format, { exec, libraryDir });
       expect(calls.length).toBe(1);
       expect(calls[0]).toEqual([
-        "-y",
+        "-n",
         "-i",
-        "/x/Song.webm",
+        tracks[0]!.filePath,
         ...encoder,
         ...art,
         "-f",
         muxer,
-        "/x/Song." + format + ".tmp",
+        expect.stringMatching(new RegExp(`Song[.]${format}[.][a-f0-9-]+[.]tmp$`)),
       ]);
     });
   }
@@ -91,9 +100,9 @@ describe("convert: ffmpeg arguments", () => {
 
 describe("convert: runs", () => {
   it("swaps files atomically and reports the new path", async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "sndcli-convert-"));
+    const dir = await tempDir();
     const original = path.join(dir, "a.opus");
-    await fs.writeFile(original, "old-bytes");
+    await fs.writeFile(original, "orig");
     const converted: Array<{ id: string; newPath: string }> = [];
     const exec: ConvertExec = async (_file, args) => {
       await fs.writeFile(args[args.length - 1]!, "new-bytes");
@@ -101,7 +110,9 @@ describe("convert: runs", () => {
     };
     const res = await convertTracks([trackAt(original)], "mp3", {
       exec,
-      onConverted: (t, newPath) => {
+      libraryDir: dir,
+      onConverted: (t, newPath, size) => {
+        expect(size).toBe(9);
         converted.push({ id: t.id, newPath });
       },
     });
@@ -110,7 +121,6 @@ describe("convert: runs", () => {
     expect(converted).toEqual([
       { id: "t-a.opus", newPath: path.join(dir, "a.mp3") },
     ]);
-    // New file in place, old file gone, no .tmp left behind.
     expect(await fs.readFile(path.join(dir, "a.mp3"), "utf8")).toBe(
       "new-bytes",
     );
@@ -119,68 +129,67 @@ describe("convert: runs", () => {
   });
 
   it("skips tracks already in the target format", async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "sndcli-convert-"));
+    const dir = await tempDir();
     const a = trackAt(path.join(dir, "a.mp3"));
     const b = trackAt(path.join(dir, "b.opus"));
+    await fs.writeFile(b.filePath, "orig");
     let calls = 0;
     const exec: ConvertExec = async (_file, args) => {
       calls++;
       await fs.writeFile(args[args.length - 1]!, "x");
       return { ok: true, errText: "" };
     };
-    const res = await convertTracks([a, b], "mp3", { exec });
+    const res = await convertTracks([a, b], "mp3", { exec, libraryDir: dir });
     expect(calls).toBe(1);
     expect(res.converted).toBe(1);
   });
 
   it("a missing encoder ends the run instead of failing every song", async () => {
-    const tracks = [trackAt("/x/a.webm"), trackAt("/x/b.webm"), trackAt("/x/c.webm")];
+    const { tracks, libraryDir } = await fixture("a.webm", "b.webm", "c.webm");
     let calls = 0;
     const exec: ConvertExec = async () => {
       calls++;
       return { ok: false, errText: "Unknown encoder 'libopus'" };
     };
-    const res = await convertTracks(tracks, "opus", { exec });
+    const res = await convertTracks(tracks, "opus", { exec, libraryDir });
     expect(calls).toBe(1);
     expect(res.missingEncoder).toBe(true);
-    expect(res.failed).toEqual(["/x/a.webm"]);
+    expect(res.failed).toEqual([tracks[0]!.filePath]);
   });
 
   it("ordinary failures are logged and the run continues", async () => {
-    const tracks = [trackAt("/x/a.webm"), trackAt("/x/b.webm"), trackAt("/x/c.webm")];
+    const { tracks, libraryDir } = await fixture("a.webm", "b.webm", "c.webm");
     let calls = 0;
     const exec: ConvertExec = async () => {
       calls++;
       return { ok: false, errText: "Permission denied" };
     };
-    const res = await convertTracks(tracks, "mp3", { exec });
+    const res = await convertTracks(tracks, "mp3", { exec, libraryDir });
     expect(calls).toBe(3);
     expect(res.missingEncoder).toBe(false);
-    expect(res.failed).toEqual(["/x/a.webm", "/x/b.webm", "/x/c.webm"]);
+    expect(res.failed).toEqual(tracks.map(t => t.filePath));
     expect(res.converted).toBe(0);
   });
 
   it("respects a stop request between files", async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "sndcli-convert-"));
+    const dir = await tempDir();
     const tracks = [trackAt(path.join(dir, "a.opus")), trackAt(path.join(dir, "b.opus"))];
     // Both originals exist on disk: the untouched one must survive the stop.
     for (const t of tracks) await fs.writeFile(t.filePath, "orig");
-    let stopped = false;
     let calls = 0;
     const exec: ConvertExec = async (_file, args) => {
       calls++;
       await fs.writeFile(args[args.length - 1]!, "x");
-      if (calls >= 1) stopped = true;
       return { ok: true, errText: "" };
     };
     const res = await convertTracks(tracks, "mp3", {
       exec,
-      shouldStop: () => stopped,
+      libraryDir: dir,
+      shouldStop: () => calls > 0,
     });
     expect(calls).toBe(1);
     expect(res.stopped).toBe(true);
     expect(res.converted).toBe(1);
-    // The untouched original is still there.
     expect(await fs.stat(tracks[1]!.filePath)).toBeTruthy();
   });
 });

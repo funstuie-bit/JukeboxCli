@@ -39,30 +39,6 @@ function looseMatch(a: string, b: string): boolean {
   return normLetters(a) === normLetters(b);
 }
 
-/**
- * If `filepath`'s basename looks mangled, scan its directory for the real
- * file. Returns the recovered path only when exactly one entry matches, so an
- * ambiguous directory can never mis-assign a track to the wrong file.
- * Windows-only: "?" is a legal filename character on POSIX.
- */
-export async function recoverMangledPath(
-  filepath: string,
-): Promise<string | undefined> {
-  if (process.platform !== "win32") return undefined;
-  const base = path.basename(filepath);
-  if (!MANGLED.test(base)) return undefined;
-  let entries: string[];
-  try {
-    entries = await fs.readdir(path.dirname(filepath));
-  } catch {
-    return undefined;
-  }
-  const re = mangledNameToRegex(base);
-  const matches = entries.filter((e) => re.test(e));
-  if (matches.length !== 1) return undefined;
-  return path.join(path.dirname(filepath), matches[0]!);
-}
-
 /** Audio containers yt-dlp can leave behind after `-x` extraction. */
 const AUDIO_EXTS = new Set([
   ".opus",
@@ -105,20 +81,16 @@ function titleMatchesStem(
   title: string,
   artist?: string,
 ): boolean {
-  if (looseMatch(stem, title)) return true;
+  const nTitle = normLetters(title);
+  const nStem = normLetters(stem);
+  if (!nTitle || !nStem) return false;
+  if (nTitle === nStem) return true;
   if (artist && looseMatch(stem, `${artist} - ${title}`)) return true;
   const suffix = titleFromStem(stem);
   if (looseMatch(suffix, title)) return true;
   // yt-dlp sometimes prints "- Title" with the uploader missing from the path.
-  const nTitle = normLetters(title);
-  if (!nTitle) return false;
-  const nStem = normLetters(stem);
-  if (nStem === nTitle) return true;
-  // Require a reasonable title length so short stems don't collide.
-  if (nTitle.length >= 8 && (nStem.endsWith(nTitle) || nTitle.endsWith(nStem))) {
-    return true;
-  }
-  return false;
+  return Math.min(nTitle.length, nStem.length) >= 8 &&
+    (nStem.endsWith(nTitle) || nTitle.endsWith(nStem));
 }
 
 /**
@@ -162,7 +134,7 @@ export async function findDownloadedFile(
   const audioMatches = entries.filter((e) => {
     if (!AUDIO_EXTS.has(path.extname(e).toLowerCase())) return false;
     const s = stemOf(e);
-    return win ? looseMatch(s, target) : s === target;
+    return s === target || (win && Boolean(normLetters(target)) && looseMatch(s, target));
   });
   if (audioMatches.length === 1) return path.join(dir, audioMatches[0]!);
 

@@ -77,6 +77,9 @@ describe("detectBrowserProfiles: Linux Chromium browsers", () => {
       expect(await detectBrowserProfiles("linux", base, null)).toContainEqual({
         browser: "chromium", profileName: "Default", label: "Chromium · Default", profilePath: profile,
       });
+      const [found] = await detectBrowserProfiles("linux", base, "gnomekeyring");
+      expect(found?.keyring).toBe("gnomekeyring");
+      expect(browserCookieArg(found!)).toBe("chromium+gnomekeyring:Default");
     } finally { await fs.rm(base, { recursive: true, force: true }); }
   });
 
@@ -93,18 +96,6 @@ describe("detectBrowserProfiles: Linux Chromium browsers", () => {
     expect(withDetectedLinuxKeyring("chromium:Default", "linux", keyring)).toBe("chromium+gnomekeyring:Default");
     expect(withDetectedLinuxKeyring("firefox:main.default", "linux", keyring)).toBe("firefox:main.default");
     expect(withDetectedLinuxKeyring("chromium+kwallet6:Default", "linux", keyring)).toBe("chromium+kwallet6:Default");
-  });
-
-  it("stores an explicit detected keyring in the yt-dlp browser selector", async () => {
-    const base = await fs.mkdtemp(path.join(os.tmpdir(), "jukeboxcli-linux-cookies-"));
-    const profile = path.join(base, ".config/chromium/Default");
-    await fs.mkdir(profile, { recursive: true });
-    await fs.writeFile(path.join(profile, "Cookies"), "sqlite-bytes");
-    try {
-      const [found] = await detectBrowserProfiles("linux", base, "gnomekeyring");
-      expect(found?.keyring).toBe("gnomekeyring");
-      expect(browserCookieArg(found!)).toBe("chromium+gnomekeyring:Default");
-    } finally { await fs.rm(base, { recursive: true, force: true }); }
   });
 });
 
@@ -144,7 +135,6 @@ it("reports denied profile access without exposing a home path", async () => {
   const warn = vi.fn();
   try {
     await detectBrowserProfiles("darwin", "/nonexistent-cookie-test-home", null, warn);
-    expect(warn).toHaveBeenCalled();
     expect(warn.mock.calls.flat().join(" ")).toContain("Access to Firefox profiles was denied");
     expect(warn.mock.calls.flat().join(" ")).not.toMatch(/private-path|nonexistent-cookie-test-home/);
   } finally { denied.mockRestore(); }

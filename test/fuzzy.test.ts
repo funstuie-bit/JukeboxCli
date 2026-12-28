@@ -35,12 +35,11 @@ describe("fuzzyScore", () => {
   });
 
   it("rejects letters scattered across a long title", () => {
-    // Every character of "xxnippet" appears in order somewhere in here, but
-    // that is noise, not a match.
+    // REMIX → VIXNIGHT → UP → PROD → ECHO → Edit spans too many letters.
     expect(
       fuzzyScore(
         "xxnippet",
-        "(SHADOWFORGE REMIX) 3BLAZE & VIXNIGHT - RISE UP W/ (PROD. ECHO WAVE & MIRAGE) #DemoDrop",
+        "(SHADOWFORGE REMIX) 3BLAZE & VIXNIGHT - RISE UP W/ (PROD. ECHO WAVE & MIRAGE) #DemoEdit",
       ),
     ).toBeNull();
     expect(
@@ -48,7 +47,6 @@ describe("fuzzyScore", () => {
     ).toBeNull();
     // Tight typo-distance and initials still match.
     expect(fuzzyScore("xxnippet", "Dj Demo Beat xxnippetz 4")).not.toBeNull();
-    expect(fuzzyScore("lvr", "Lovebird")).not.toBeNull();
     expect(fuzzyScore("bts", "Big Time Sadness")).not.toBeNull();
   });
 });

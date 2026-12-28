@@ -1,16 +1,10 @@
-// Freshness check for the yt-dlp binary, run at every launch. Platforms
-// change their APIs out from under extractors and upstream ships fixes within
-// days, so a binary that never updates quietly turns every download from one
-// source into "failed" (exactly what a stale SoundCloud extractor did). The
-// check is silent and async: a newer binary is staged next to the live one,
-// then promoted the moment nothing is running it (right away on an idle boot,
-// otherwise on the next launch).
+// Extractors need frequent updates. Stage verified releases for the next launch.
 
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { execa } from "execa";
 import { toolEnv } from "./binaries";
-import { downloadYtDlp, downloadVerified, stagedYtDlpPath, ytDlpPath, type YtDlpChannel } from "./ytdlp-fetch";
+import { YTDLP_STARTUP_TIMEOUT_MS, downloadYtDlp, downloadVerified, stagedYtDlpPath, ytDlpPath, type YtDlpChannel } from "./ytdlp-fetch";
 import { binDir } from "../config/paths";
 import { USER_AGENT, type FetchImpl } from "../util/net";
 
@@ -117,7 +111,7 @@ export async function localYtDlpVersion(): Promise<string | null> {
   try {
     const { stdout } = await execa(ytDlpPath(), ["--version"], {
       env: toolEnv(),
-      timeout: 15_000,
+      timeout: YTDLP_STARTUP_TIMEOUT_MS,
     });
     return stdout.trim() || null;
   } catch {

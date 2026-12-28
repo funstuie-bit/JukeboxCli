@@ -1,27 +1,8 @@
 import { existsSync, promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { execa } from "execa";
 
-/**
- * Browser cookie extraction for yt-dlp.
- *
- * Supports two sources:
- * 1. Netscape cookies.txt file (user-provided or exported)
- * 2. Direct extraction from Chrome/Firefox profile via yt-dlp's --cookies-from-browser
- *
- * Standard locations include:
- * - Chrome: ~/Library/Application Support/Google/Chrome/Default/Cookies
- * - Firefox: ~/Library/Application Support/Firefox/Profiles/*.default-release/cookies.sqlite
- * - Edge: ~/Library/Application Support/Microsoft Edge/Default/Cookies
- * - Brave: ~/Library/Application Support/BraveSoftware/Brave-Browser/Default/Cookies
- * - Linux Chromium: ~/.config/chromium/Default/Cookies
- * - Linux Firefox: ~/.mozilla/firefox/*.default-release/cookies.sqlite
- *
- * yt-dlp can read cookies directly from the browser with --cookies-from-browser <browser>:<profile>
- * which is simpler and keeps cookies fresh. We write a cookies.txt only if the user wants
- * a portable file.
- */
+// yt-dlp reads either a selected browser profile or a user-supplied Netscape file.
 
 export interface BrowserProfile {
   browser: "chrome" | "chromium" | "firefox" | "edge" | "brave" | "safari";
@@ -105,27 +86,16 @@ export async function detectBrowserProfiles(
   for (const c of candidates) {
     try {
       const entries = await fs.readdir(c.basePath, { withFileTypes: true });
-      // Default profile
-      const hasDefault = entries.some(
-        (e) => e.name === "Default",
-      ) && await hasCookies(path.join(c.basePath, "Default"), c.label);
-      if (hasDefault) {
-        profiles.push({
-          browser: c.browser,
-          profileName: "Default",
-          label: `${c.label} · Default`,
-          profilePath: path.join(c.basePath, "Default"),
-          ...(linuxKeyring ? { keyring: linuxKeyring } : {}),
-        });
-      }
-      // Additional profiles (Profile 1, Profile 2, etc.)
-      for (const e of entries) {
-        if (/^Profile \d+$/.test(e.name) && await isDirectory(path.join(c.basePath, e.name)) && await hasCookies(path.join(c.basePath, e.name), c.label)) {
+      const profilesByName = entries.filter(e => e.name === "Default" || /^Profile \d+$/.test(e.name));
+      profilesByName.sort((a, b) => Number(b.name === "Default") - Number(a.name === "Default"));
+      for (const e of profilesByName) {
+        const dir = path.join(c.basePath, e.name);
+        if (await isDirectory(dir) && await hasCookies(dir, c.label)) {
           profiles.push({
             browser: c.browser,
             profileName: e.name,
             label: `${c.label} · ${e.name}`,
-            profilePath: path.join(c.basePath, e.name),
+            profilePath: dir,
             ...(linuxKeyring ? { keyring: linuxKeyring } : {}),
           });
         }
@@ -184,32 +154,6 @@ export function validBrowserCookieArg(value: string): boolean {
   return !/[\x00-\x1f\x7f]/.test(value) && /^(chrome|chromium|firefox|edge|brave|safari)(?:\+[\w-]+)?(?::\S.*)?$/.test(value);
 }
 
-/**
- * Use yt-dlp to extract cookies from a browser profile into a Netscape cookies.txt file.
- * yt-dlp's --cookies-from-browser flag handles the SQLite decryption.
- */
-export async function extractCookies(
-  browser: BrowserProfile["browser"],
-  profile: string,
-  outputPath: string,
-  ytDlpPath: string,
-): Promise<{ success: boolean; error?: string }> {
-  try {
-    // yt-dlp --cookies-from-browser <browser>:<profile> --cookies <output>
-    // Actually, yt-dlp doesn't support exporting cookies directly.
-    // We use --cookies-from-browser as a passthrough flag instead.
-    // For a portable cookies.txt, the user needs to export manually.
-    //
-    // But we CAN use yt-dlp with --cookies-from-browser directly by storing
-    // the browser string in config instead of a cookies file path.
-    throw new Error(
-      "Direct cookie extraction requires yt-dlp's --cookies-from-browser flag. " +
-      "Store the browser identifier instead of a cookies file path.",
-    );
-  } catch (e) {
-    return { success: false, error: e instanceof Error ? e.message : String(e) };
-  }
-}
 
 /**
  * Build a yt-dlp --cookies-from-browser argument from a browser profile.
@@ -229,8 +173,7 @@ export function browserCookieArg(profile: BrowserProfile): string {
 export async function validateCookiesFile(filePath: string): Promise<boolean> {
   try {
     const content = await fs.readFile(filePath, "utf-8");
-    // Netscape format starts with "# Netscape HTTP Cookie File" or has tab-separated lines
-    return content.includes("# Netscape HTTP Cookie File") || content.includes("\tHttpOnly\t");
+    return /^# (?:Netscape )?HTTP Cookie File(?:\s|$)/.test(content);
   } catch {
     return false;
   }

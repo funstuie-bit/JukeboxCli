@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Box, Text } from "ink";
 import { useActionInput as useInput } from "../hooks/useActionInput";
 import stringWidth from "string-width";
 import { usePlayback, useStore } from "../store";
 import { playerPalette, RULE } from "../theme";
-import { loadLyrics, lyricIndex, lyricTitle, lyricsOffsets, safeLyricMatch, saveLocalLrc, lyricsSignature, clampLyricLead, type LyricsOptions, type LyricsResult } from "../../player/lyrics";
+import { loadLyrics, lyricIndex, lyricTitle, lyricsOffsets, safeLyricMatch, saveLocalLrc, lyricsSignature, clampLyricOffset, clampLyricLead, type LyricsOptions, type LyricsResult } from "../../player/lyrics";
 import { isLive, isStream } from "../../player/media";
 import { cleanText, formatDuration, trackDisplayTitle } from "../../util/format";
 import { TextField } from "./TextField";
@@ -20,6 +20,7 @@ export function LyricsPanel({ width, height, active, expanded = false, onToggleE
   const [selection, setSelection] = useState(0);
   const [loading, setLoading] = useState(false);
   const [offsetSec, setOffsetSec] = useState(0);
+  const offset = useRef(0);
   const [saveNotice, setSaveNotice] = useState("");
   const [edit, setEdit] = useState<{ key: string; provider: "LRCLIB" | "lyrics.ovh" } | null>(null);
   const [action, setAction] = useState<{ key: string; options: Partial<LyricsOptions> } | null>(null);
@@ -31,17 +32,21 @@ export function LyricsPanel({ width, height, active, expanded = false, onToggleE
   const searching = loading && action?.key === requestKey && (action.options.query !== undefined || !!action.options.alternate);
   const captures = !!editing || !!candidates?.length || searching;
   useEffect(() => {
-    if (!active || !captures) return;
-    store.setCaptureMode("text");
+    if (!active) return;
+    store.setCaptureMode(captures ? "text" : "lyrics");
     return () => store.setCaptureMode("none");
   }, [active, captures, store.setCaptureMode]);
   useEffect(() => {
     setManual(null); setSelection(0); setSaveNotice("");
   }, [requestKey, action]);
   useEffect(() => {
+    offset.current = 0;
+    setOffsetSec(0);
+    if (!track) return;
     let cancelled = false;
-    if (!track) { setOffsetSec(0); return; }
-    void lyricsOffsets.get(track.id).then(v => { if (!cancelled) setOffsetSec(v); });
+    void lyricsOffsets.get(track.id).then(value => {
+      if (!cancelled) { offset.current = value; setOffsetSec(value); }
+    });
     return () => { cancelled = true; };
   }, [track?.id]);
   useEffect(() => {
@@ -63,7 +68,11 @@ export function LyricsPanel({ width, height, active, expanded = false, onToggleE
   const current = synced ? lyricIndex(lyrics.lines, effectivePos) : -1;
   const currentWords = synced && current >= 0 ? lyrics.lines[current]?.words : undefined;
   const currentWord = currentWords ? lyricIndex(currentWords, effectivePos) : -1;
-  const dense = height < 9, rows = Math.max(0, height - (dense ? height >= 5 ? 4 : 3 : expanded ? 7 : 6));
+  const dense = height < 9;
+  const showTrack = expanded && track && height >= 5;
+  const showOnlineHint = height >= (showTrack ? 6 : 5);
+  const reserved = 3 + (showTrack ? 1 : 0) + (showOnlineHint ? 1 : 0) + (dense ? 0 : 2);
+  const rows = Math.max(0, height - reserved);
   const inner = Math.max(2, width - 4);
   // Timing and scrolling select rows from the same cell-width layout.
   const allRows = useMemo(() => {
@@ -84,12 +93,15 @@ export function LyricsPanel({ width, height, active, expanded = false, onToggleE
     setEdit({ key: requestKey, provider });
   };
   const nudgeOffset = (delta: number) => {
-    if (!track || !synced) return;
-    const next = Math.round((offsetSec + delta) * 10) / 10;
-    void lyricsOffsets.set(track.id, next).then(saved => {
-      setOffsetSec(saved);
-      setSaveNotice(`Lyrics offset: ${saved >= 0 ? "+" : ""}${saved.toFixed(1)}s`);
-    });
+    if (!track || (delta !== 0 && !synced)) return;
+    // Multiple input events can arrive in one render. Disk writes are serialized
+    // by the store and must never update a later track's UI.
+    const next = delta === 0 ? 0 : clampLyricOffset(offset.current + delta);
+    offset.current = next;
+    setOffsetSec(next);
+    setSaveNotice(delta === 0 ? "Lyrics offset reset to 0.0s" :
+      `Lyrics offset: ${next >= 0 ? "+" : ""}${next.toFixed(1)}s`);
+    void lyricsOffsets.set(track.id, next);
   };
   useInput((input, key) => {
     if (editing) {
@@ -116,13 +128,13 @@ export function LyricsPanel({ width, height, active, expanded = false, onToggleE
     if (input === "]") { nudgeOffset(0.1); return; }
     if (input === "{") { nudgeOffset(-0.5); return; }
     if (input === "}") { nudgeOffset(0.5); return; }
-    if (input === "\\" && track && offsetSec !== 0) {
-      void lyricsOffsets.set(track.id, 0).then(() => { setOffsetSec(0); setSaveNotice("Lyrics offset reset to 0.0s"); });
+    if (input === "\\" && track && offset.current !== 0) {
+      nudgeOffset(0);
       return;
     }
     if (input === "s" && track && lyrics) {
       if (isStream(track)) { setSaveNotice("Save .lrc is for local library files only."); return; }
-      void saveLocalLrc(track, lyrics, offsetSec).then(() => setSaveNotice("Saved .lrc beside local track"))
+      void saveLocalLrc(track, lyrics).then(() => setSaveNotice("Saved .lrc beside local track"))
         .catch(e => setSaveNotice(e instanceof Error ? e.message : "Could not save .lrc"));
       return;
     }
@@ -143,7 +155,7 @@ export function LyricsPanel({ width, height, active, expanded = false, onToggleE
   const choicesStart = Math.max(0, selection - Math.max(0, rows - 1));
   return <Box width={width} height={height} borderStyle="round" borderColor={RULE} paddingX={1} flexDirection="column">
     <Text color={palette.alt} bold wrap="truncate-end">LYRICS{expanded ? " · FULL" : ""} · {editing?.provider ?? lyrics?.source ?? "local / cached / online"}{!editing && lyrics?.match ? " · " + lyrics.match : ""}{offsetSec !== 0 ? ` · offset ${offsetSec > 0 ? "+" : ""}${offsetSec.toFixed(1)}s` : ""}</Text>
-    {expanded && track ? <Text color={palette.accent} wrap="truncate-end">{cleanText(trackDisplayTitle(track))}{track.artist ? ` — ${cleanText(track.artist)}` : ""} · {live ? "LIVE" : `${formatDuration(state.position)} / ${state.duration > 0 ? formatDuration(state.duration) : "—"}`}</Text> : null}
+    {showTrack ? <Text color={palette.accent} wrap="truncate-end">{cleanText(trackDisplayTitle(track))}{track.artist ? ` — ${cleanText(track.artist)}` : ""} · {live ? "LIVE" : `${formatDuration(state.position)} / ${state.duration > 0 ? formatDuration(state.duration) : "—"}`}</Text> : null}
     {!dense ? <Text color={palette.muted} wrap="truncate-end">{status}</Text> : null}
     <Box height={rows} overflow="hidden" flexDirection="column" justifyContent={editing || candidates?.length ? "flex-start" : "center"}>
       {editing ? <>
@@ -160,7 +172,7 @@ export function LyricsPanel({ width, height, active, expanded = false, onToggleE
         <Text color={palette.muted} wrap="truncate-end">{result.message.startsWith("Use Artist") ? result.message : "Enter search · Esc cancel"}</Text>
       </> : candidates?.length ? candidates.slice(choicesStart, choicesStart + rows).map((c, i) =>
         <Text key={c.id} wrap="truncate-end" color={choicesStart + i === selection ? palette.accent : palette.muted} bold={choicesStart + i === selection}>
-          {choicesStart + i === selection ? "› " : "  "}{c.artist} — {c.title} · {Math.floor(c.duration / 60)}:{String(Math.round(c.duration % 60)).padStart(2, "0")} · {c.album} · {c.instrumental ? "instrumental" : c.syncedLyrics && signature && safeLyricMatch(signature, c) ? "timed" : "plain"}
+          {choicesStart + i === selection ? "› " : "  "}{c.artist} — {c.title} · {formatDuration(Math.round(c.duration))} · {c.album} · {c.instrumental ? "instrumental" : c.syncedLyrics && signature && safeLyricMatch(signature, c) ? "timed" : "plain"}
         </Text>) : lyrics?.instrumental ? <Text color={palette.accent}>Instrumental · no lyrics</Text> : visible.length ? visible.map((row, i) => {
         const highlighted = synced && row.line === current;
         const content = row.parts.map(p => p.text).join("");
@@ -171,6 +183,6 @@ export function LyricsPanel({ width, height, active, expanded = false, onToggleE
       }) : <Text color={palette.muted}>{result.message}</Text>}
     </Box>
     {!dense ? <Text color={palette.muted} wrap="truncate-end">{captures ? "↑↓ choose · Enter select · Esc cancel" : `↑↓/Pg scroll · f follow · [/] sync${onToggleExpand ? " · e full" : ""}${track && !isStream(track) && lyrics ? " · s save .lrc" : ""} · / search · R retry · l queue`}</Text> : null}
-    {height >= 5 ? <Text color={palette.alt} wrap="truncate-end">Shift+L Online {online ? "on" : "off"} · O lyrics.ovh (plain)</Text> : null}
+    {showOnlineHint ? <Text color={palette.alt} wrap="truncate-end">Shift+L Online {online ? "on" : "off"} · O lyrics.ovh (plain)</Text> : null}
   </Box>;
 }

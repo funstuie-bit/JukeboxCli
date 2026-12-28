@@ -17,10 +17,8 @@ import { Download } from "../src/ui/sections/Download";
 import { Settings } from "../src/ui/sections/Settings";
 import { Library as LibrarySection } from "../src/ui/sections/Library";
 import {
-  PLACEHOLDER_TRACKS,
   FakeQueue,
   asQueue,
-  makeFakePlayback,
   makeStore,
 } from "./fake-data";
 import type { QueueItem } from "../src/download/queue";
@@ -60,16 +58,7 @@ function Frame({ section }: { section: React.ReactNode }) {
 }
 
 function show(label: string, store: Store, section: React.ReactNode) {
-  const { lastFrame, unmount } = render(
-    <ThemeProvider theme={uiTheme}>
-      <StoreContext.Provider value={store}>
-        <Frame section={section} />
-      </StoreContext.Provider>
-    </ThemeProvider>,
-  );
-  console.log(`\n=== ${label} ===`);
-  console.log(lastFrame());
-  unmount();
+  showRaw(label, <StoreContext.Provider value={store}><Frame section={section} /></StoreContext.Provider>);
 }
 
 const libStore: Store = { ...base, section: "library", region: "content" };
@@ -137,13 +126,7 @@ showRaw(
   </StoreContext.Provider>,
 );
 
-// The mpv now-playing bar (progress + clock + volume + shuffle/repeat badges),
-// which the empty-queue store above can't show.
-const npStore: Store = {
-  ...base,
-  cols: 80,
-  playback: makeFakePlayback({ track: PLACEHOLDER_TRACKS[0] }),
-};
+const npStore: Store = { ...base, cols: 80 };
 showRaw(
   "NOW PLAYING (mpv: progress, clock, volume, shuffle+repeat)",
   <StoreContext.Provider value={npStore}>

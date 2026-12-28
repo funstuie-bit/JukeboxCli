@@ -18,7 +18,6 @@ import { Library as LibraryStore } from "../library/library";
 import { migrateOwnerLayout } from "../library/migrate";
 import { reconcileLibrary } from "../library/reconcile";
 import { legacyArchiveFile } from "../config/paths";
-import type { Track } from "../library/types";
 import { isLive, isStream, type PlayableTrack } from "../player/media";
 import { PaletteProvider } from "./palette";
 import { appearancePalette } from "./appearance";
@@ -67,7 +66,7 @@ import {
   playerCanControl,
   shouldBlockPlayerSpace,
 } from "./player-keys";
-import { COLOR, ICON, RULE, playerPalette } from "./theme";
+import { COLOR, ICON, RULE } from "./theme";
 import { Library as LibrarySection } from "./sections/Library";
 import { Playlists } from "./sections/Playlists";
 import { History } from "./sections/History";
@@ -123,7 +122,14 @@ function Content({ section }: { section: Section }) {
   }
 }
 
-export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?: string; initialPlay?: string; initialOverrides?: Partial<Config> } = {}) {
+interface AppProps {
+  initialAdd?: string;
+  initialPlay?: string;
+  initialOverrides?: Partial<Config>;
+  registerFlush?: (flush: () => Promise<void>) => void;
+}
+
+export function App({ initialAdd, initialPlay, initialOverrides, registerFlush }: AppProps = {}) {
   // Own bracketed paste for the whole session. Specific text fields subscribe
   // separately; elsewhere a paste must never be interpreted as app shortcuts.
   usePaste(() => {});
@@ -160,6 +166,13 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
 
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState("Getting your music ready…");
+  const [saveWarning, setSaveWarning] = useState("");
+  const [notice, setNotice] = useState("");
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(""), 8000);
+    return () => clearTimeout(timer);
+  }, [notice]);
   const [mpvStatus, setMpvStatus] = useState<string | null>(null);
   const [boot, setBoot] = useState<Boot | null>(null);
   const [config, setConfigState] = useState<Config | null>(null);
@@ -240,7 +253,8 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
   const showTopRule = compact || showLogo;
   const showDivider = rows >= 12;
   const showFooter = !compact;
-  const brandHeight = showLogo ? LOGO_LINES.length : mpvStatus ? 1 : 0;
+  const headerStatus = saveWarning || notice || mpvStatus;
+  const brandHeight = showLogo ? LOGO_LINES.length : headerStatus ? 1 : 0;
   const chrome =
     brandHeight +
     (showTopRule ? 1 : 0) +
@@ -264,7 +278,7 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
   useEffect(() => { if (!sidebarVisible && region === "sidebar") setRegion("content"); }, [sidebarVisible,region]);
   const [captureMode, setCaptureMode] = useState<CaptureMode>("none");
   // Overlays own input without destroying the underlying section's text mode.
-  const uiCaptureMode = commands || listeningTools ? "menu" : miniVisible ? "none" : captureMode;
+  const uiCaptureMode = commands || listeningTools ? "menu" : miniVisible || captureMode === "lyrics" ? "none" : captureMode;
   useMouseWheel(uiCaptureMode === "text" && config?.mouseMode !== "click" ? "off" : config?.mouseMode ?? "off", uiCaptureMode === "text");
   const [showHelp, setShowHelp] = useState(false);
   // Full-screen Now Playing view, toggled with `m` from any section. The
@@ -280,14 +294,18 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
   useEffect(() => {
     if (booting.current) return;
     booting.current = true;
+    let failure = "Could not load settings.";
     void (async () => {
       const sessionConfig = new ConfigSession(await loadConfig(), initialOverrides);
       configSession.current = sessionConfig;
       const cfg = sessionConfig.get();
-      // A link passed on the command line means the user has self-onboarded:
-      // skip the welcome tour and drop straight into downloading it (the
-      // sessionConfig below persists only the flag, not CLI overrides).
-      if (initialAdd) cfg.firstRunComplete = true;
+      // Explicit CLI actions skip onboarding. Only the flag is persisted.
+      if (initialAdd || initialPlay) {
+        failure = "Could not save settings. Check the configuration folder permissions.";
+        cfg.firstRunComplete = true;
+        await sessionConfig.save(cfg);
+      }
+      failure = "Could not open the music library.";
       const library = await LibraryStore.load();
       // One-time layout migration (pre-owner files move into their handle
       // folder) must finish before anything reads the library; the existence
@@ -297,7 +315,9 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
       await migrateOwnerLayout(library, cfg, exists);
       // Library is now the source of truth, so drop the legacy yt-dlp archive.
       void fs.rm(legacyArchiveFile, { force: true }).catch(() => {});
+      failure = "Couldn’t set up the audio tools. Check your connection or install yt-dlp and ffmpeg.";
       const binaries = await ensureBinaries(setStatus, cfg.ytdlpChannel ?? "nightly", cfg.ytdlpProvider);
+      failure = "Could not restore the listening session.";
       const mediaServers = await MediaServerStore.load();
       const podcasts = await PodcastStore.load();
       const playback = new Playback(binaries.mpv, undefined, createStreamResolver(async () => sessionConfig.get(), id => mediaServers.get(id)));
@@ -338,16 +358,19 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
             exists.set(lastTrack.filePath, present);
           }
           if (present) {
-            lastPlayedId = lastTrack.id;
             void playback
               .play(lastTrack, [lastTrack], 0, true)
               .catch(() => {});
+            lastPlayedId = lastTrack.id;
           }
         }
       }
 
       playback.on("state", (s: PlaybackState) => {
         const id = s.track?.id;
+        // A stop or new load begins a fresh play even if the same stream
+        // was removed from History. Ordinary ticks must leave removals alone.
+        if (!id || (s.loading && !s.paused)) lastPlayedId = undefined;
         if (id && s.track && !s.loading && !s.error && !s.paused &&
             (!isStream(s.track) || (s.engine === "mpv" && s.canControl)) && id !== lastPlayedId) {
           lastPlayedId = id;
@@ -363,13 +386,11 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
       // one (adoption can't know it without probing audio), so their rows
       // render no time. mpv reports the real duration on load; teach the
       // library once per track and the row shows a time forever.
-      let lastHealedId: string | undefined;
       playback.on("state", (s: PlaybackState) => {
         const id = s.track?.id;
-        if (!id || s.duration <= 0 || id === lastHealedId) return;
+        if (!id || s.duration <= 0) return;
         const entry = library.get(id);
         if (!entry || entry.durationSec !== undefined) return;
-        lastHealedId = id;
         void library
           .upsert({ ...entry, durationSec: s.duration })
           .catch(() => {});
@@ -422,31 +443,18 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
         void maybeUpdateYtDlp(undefined, cfg.ytdlpChannel ?? "nightly")
           .catch(() => {});
       }
-      await sessionConfig.save(cfg);
-      setConfigState(cfg);
-      setBoot({ library, binaries, queue, playback, history, watchLater, savedPlaylists, podcasts, mediaServers, session: persistListeningSession(playback) });
+      registerFlush?.(async () => {
+        const writes = [sessionConfig, history, watchLater, savedPlaylists, podcasts, mediaServers];
+        const results = await Promise.allSettled(writes.map(store => store.flush()));
+        if (results.some(result => result.status === "rejected")) {
+          console.error("Some changes could not be saved before exit.");
+        }
+      });
+      const ready = { library, binaries, queue, playback, history, watchLater, savedPlaylists, podcasts, mediaServers, session: persistListeningSession(playback) };
       void logEvent("app", "Session ready");
-      // Silent drift hygiene (drop dead entries + dupes) runs behind the
-      // first paint: a full music-dir walk on a big library kept the user on
-      // the boot spinner, and every heal bumps the library version so the UI
-      // catches up on its own. It holds the same in-flight flag runReconcile
-      // checks, so a focus-triggered run can't overlap it. A failure stays
-      // silent: the app is fully usable with a stale index, the next
-      // section-focus reconcile retries anyway, and throwing the setup-error
-      // screen over a working session (with the r retry gated off once boot
-      // is set) would be worse than the drift.
-      if (!reconciling.current) {
-        reconciling.current = true;
-        void reconcileLibrary(library, exists, cfg.libraryDir)
-          .then((r) => {
-            if (r.prunedMissing > 0) history.retain((id) => library.has(id));
-          })
-          .catch(() => {})
-          .finally(() => {
-            lastReconcile.current = Date.now();
-            reconciling.current = false;
-          });
-      }
+      void reconcile(library, history, exists, cfg.libraryDir);
+      setConfigState(cfg);
+      setBoot(ready);
       if (initialAdd) {
         setSection("download");
         setRegion("content");
@@ -454,26 +462,13 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
       } else if (initialPlay) {
         setSection("player");
         setRegion("content");
-        const localMatch = fuzzyFilter(initialPlay, library.all(), t => [t.title, t.artist, t.album])[0];
-        if (localMatch) {
-          void playback.selectTrack(localMatch, [localMatch]).catch(() => {});
-        } else {
-          void searchMusic(initialPlay, "song").then(res => {
-            const first = res.items.find(i => i.track)?.track;
-            if (first) void playback.selectTrack(first, [first]).catch(() => {});
-          }).catch(() => {});
-        }
       }
     })()
-      .catch((e: unknown) =>
-        setError(e instanceof Error ? e.message : String(e)),
-      )
+      .catch(() => setError(failure))
       .finally(() => {
         booting.current = false;
       });
-    // Boot once per attempt (r on the setup-failed screen bumps bootAttempt);
-    // initialAdd is fixed for the process lifetime.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // CLI arguments are fixed for the process. Only retry repeats bootstrap.
   }, [bootAttempt]);
 
   useEffect(
@@ -489,32 +484,50 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
     [boot],
   );
 
-  // Keep the library in step with disk without a restart: re-link files the
-  // user moved or reorganized inside the library folder, adopt hand-added
-  // audio, prune real deletions, and dedupe. Runs when landing on a
-  // library-backed section, guarded so runs never stack and coalesced so rapid
-  // tab-hops don't restat. The folder rescan is readdir-only, so a run that
-  // finds no drift stays cheap.
+  // Run both scans behind the first paint. Boot reuses migration stats, while
+  // focus needs a fresh view of disk. A failed scan is retried on later focus.
   const reconciling = useRef(false);
   const lastReconcile = useRef(0);
-  const runReconcile = useCallback(() => {
-    const library = boot?.library;
-    if (!library || reconciling.current) return;
-    if (Date.now() - lastReconcile.current < 5_000) return;
+  const reconcile = useCallback(async (library: LibraryStore, history: PlayHistory,
+    cache: Map<string, boolean>, root: string) => {
+    if (reconciling.current) return;
     reconciling.current = true;
-    // A fresh cache per run so the missing-check and prune passes share stats
-    // (one access per track, not two), while each run still sees current disk.
-    void reconcileLibrary(library, new Map<string, boolean>(), config?.libraryDir)
-      .then((r) => {
-        // Only touch recently-played when a prune actually removed tracks, so a
-        // reconcile that changed nothing writes nothing.
-        if (r.prunedMissing > 0) boot.history.retain((id) => library.has(id));
-      })
-      .finally(() => {
-        lastReconcile.current = Date.now();
-        reconciling.current = false;
+    try {
+      const result = await reconcileLibrary(library, cache, root);
+      if (result.prunedMissing > 0) history.retain(id => library.has(id));
+    } catch {
+      // A stale index is still usable.
+    } finally {
+      lastReconcile.current = Date.now();
+      reconciling.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!boot) return;
+    if (!initialPlay || initialAdd) return;
+    const { playback, library } = boot;
+    const controller = new AbortController();
+    const request = playback.requestVersion;
+    const current = () => !controller.signal.aborted && playback.requestVersion === request;
+    void (async () => {
+      const local = fuzzyFilter(initialPlay, library.all(), t => [t.title, t.artist, t.album])[0];
+      const track = local ?? (await searchMusic(initialPlay, "song", controller.signal)).items.find(i => i.track)?.track;
+      if (!current()) return;
+      if (!track) { setNotice("No songs found. Press S to search."); return; }
+      await playback.selectTrack(track, [track]).catch(() => {
+        if (!controller.signal.aborted) setNotice("Could not start playback. Press S to search.");
       });
-  }, [boot, config]);
+    })().catch(() => {
+      if (current()) setNotice("Could not find a song. Press S to search.");
+    });
+    return () => controller.abort();
+  }, [boot, initialPlay, initialAdd]);
+
+  const runReconcile = useCallback(() => {
+    if (!boot || !config || Date.now() - lastReconcile.current < 5_000) return;
+    void reconcile(boot.library, boot.history, new Map(), config.libraryDir);
+  }, [boot, config, reconcile]);
 
   useEffect(() => {
     if (
@@ -544,7 +557,9 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
         return;
       }
       // A TextField owns the whole keyboard while the user is typing.
-      if (uiCaptureMode === "text" || uiCaptureMode === "menu") return;
+      if (uiCaptureMode === "text" || uiCaptureMode === "menu" || uiCaptureMode === "busy") return;
+      // Claim only the physical lyrics save key. Rebound shuffle still works.
+      if (captureMode === "lyrics" && input === "s" && !key.ctrl && !key.meta) return;
       const userBindings = Object.values(config?.keybindings ?? {});
       if (key.ctrl && input === "k" && !userBindings.includes("ctrl+k")) { setCommands(true); return; }
       if (key.ctrl && input === "e" && !userBindings.includes("ctrl+e")) { setListeningTools(true); return; }
@@ -558,7 +573,7 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
       // Optional Vim-style vertical navigation applies to all arrow-driven
       // widgets, including third-party pickers. Space still pauses; j/k no
       // longer seek/pause in this mode. Text fields retain literal letters.
-      if (config?.vimNavigation && !key.ctrl && !key.meta && (input === "j" || input === "k")) {
+      if (config?.vimNavigation && (input === "j" || input === "k")) {
         const arrow = Buffer.from(input === "j" ? "\x1b[B" : "\x1b[A");
         if (typeof stdin.unshift === "function") stdin.unshift(arrow);
         else (stdin as NodeJS.ReadStream & { write?: (data: string) => void }).write?.(arrow.toString());
@@ -599,12 +614,14 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
         return;
       }
       if (nowPlayingView && key.escape) {
+        if (uiCaptureMode === "esc") return;
         setNowPlayingView(false);
         return;
       }
-      if (nowPlayingView && sectionForDigit(input)) {
+      const jump = sectionForDigit(input);
+      if (nowPlayingView && jump) {
         setNowPlayingView(false);
-        setSection(sectionForDigit(input)!);
+        setSection(jump);
         setRegion("content");
         return;
       }
@@ -618,28 +635,9 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
       if (pb) {
         // k pauses everywhere space does, including pickers (where space is
         // busy toggling rows): that's the point of having two pause keys.
-        const transport =
-          input === " " || input === "k"
-            ? input === "k" || !shouldBlockPlayerSpace(uiCaptureMode)
-            : playerCanControl(pb) &&
-              (input === "n" ||
-                input === "p" ||
-                input === "0" ||
-                input === "," ||
-                input === "." ||
-                input === "+" ||
-                input === "=" ||
-                input === "-" ||
-                input === "_" ||
-                input === "j" ||
-                input === "l" ||
-                key.leftArrow ||
-                key.rightArrow);
-        if (transport) {
-          if (input === " " || input === "k") void pb.togglePause();
-          else handlePlayerTransport(pb, input, key);
-          return;
-        }
+        const allowed = input === " " ? !shouldBlockPlayerSpace(uiCaptureMode)
+          : input === "k" || playerCanControl(pb);
+        if (allowed && handlePlayerTransport(pb, input, key)) return;
         if (
           handlePlayerMode(
             pb,
@@ -659,10 +657,6 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
         // Pickers and drill-down views run their own esc (back one step), so
         // the global one stays out.
         if (uiCaptureMode === "picker" || uiCaptureMode === "esc") return;
-        if (nowPlayingView) {
-          setNowPlayingView(false);
-          return;
-        }
         if (region === "content") setRegion("sidebar");
         return;
       }
@@ -675,17 +669,15 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
       }
       if (uiCaptureMode === "none" || uiCaptureMode === "esc") {
         // Digits jump straight to a section, no sidebar round-trip.
-        const jump = sectionForDigit(input);
         if (jump) {
           setSection(jump);
           setRegion("content");
           return;
         }
-        // Search is one key away from anywhere: land in the Library with the
-        // search box already open. Sections with their own search (playlists,
-        // history) or paste (download) keep "/" local via this guard.
+        // Home opens Discover. Other sections without local search open Library.
         if (input === "/") {
           if (
+            (section === "library" && region === "content") ||
             section === "playlists" ||
             section === "download" ||
             section === "history" || section === "videos" || section === "discover" || section === "listen" || section === "podcasts" || section === "servers"
@@ -701,9 +693,7 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
     { isActive: isRawModeSupported && !welcome && !!boot },
   );
 
-  // First-run setup can fail before anything exists (no network yet): r
-  // retries the whole bootstrap, q quits. Only live on that error screen, so
-  // it never overlaps the main handler above.
+  // Failed startup has its own retry and quit keys before the main UI exists.
   useInput(
     (input) => {
       if (input === "r") {
@@ -718,11 +708,18 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
   );
 
   const setConfig = useCallback(
-    (c: Config) => {
+    (next: Config | ((current: Config) => Config)) => {
+      // ConfigSession updates its effective snapshot synchronously before queuing disk writes.
+      const session = configSession.current;
+      if (!session) return;
+      const c = typeof next === "function" ? next(session.get()) : next;
       setConfigState(c);
       boot?.queue.updateConfig(c);
       boot?.playback.setContinuationEnabled(c.queueContinuation === true);
-      void configSession.current?.save(c).catch(() => setMpvStatus("Could not save settings; changes apply to this launch only."));
+      void session.save(c).then(
+        () => setSaveWarning(""),
+        () => setSaveWarning("Could not save settings. Changes apply to this launch only."),
+      );
     },
     [boot],
   );
@@ -805,13 +802,9 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
   ]);
 
   if (error) {
-    // Almost always a first run with no network: stay calm, offer a retry.
     return (
       <Box flexDirection="column" paddingX={1} paddingY={1}>
-        <Text color={COLOR.warn}>
-          Couldn&apos;t set up the audio tools. Check your connection, or
-          install yt-dlp and ffmpeg with your package manager.
-        </Text>
+        <Text color={COLOR.warn}>{error}</Text>
         <Box marginTop={1}>
           <Text wrap="truncate-end">
             <Text color={COLOR.alt}>r</Text>
@@ -843,15 +836,15 @@ export function App({ initialAdd, initialPlay, initialOverrides }: { initialAdd?
     <StoreContext.Provider value={store}><PaletteProvider config={store.config}><RowMenuProvider>
       {!welcome && !commands && !listeningTools && miniVisible ? <MiniPlayer close={() => setMini(false)} /> : null}
       {commands ? <CommandPalette close={() => setCommands(false)} navigate={section => { setSection(section); setNowPlayingView(false); setMini(false); setRegion("content"); }}
-        reportError={setMpvStatus}
+        reportError={setNotice}
         mini={() => setMini(v => !v)} sidebar={() => { setSidebarCollapsed(v => !v); setRegion("content"); }}
         playerAction={id => { if (id === "help") setShowHelp(true); else { setNowPlayingView(true); setPendingPlayerAction(id); } }} /> : null}
       {listeningTools && !commands ? <ListeningTools close={() => setListeningTools(false)} /> : null}
       <Box flexDirection="column" paddingX={1} display={!welcome && (commands || listeningTools || miniVisible) ? "none" : "flex"}>
         <Box justifyContent="space-between">
           {showLogo ? <Logo /> : null}
-          {!welcome ? <MouseRow active onClick={openCommands}><Text color={appearancePalette(store.config.playerTheme,store.config.appearance).muted}>{shortcutLabel("H", config?.keybindings)} Home · {shortcutLabel("m", config?.keybindings)} Player · ^K Commands · ^E Tools</Text></MouseRow> : null}
-          {mpvStatus ? <Text dimColor>{mpvStatus}</Text> : null}
+          {!welcome && !headerStatus ? <MouseRow active onClick={openCommands}><Text color={appearancePalette(store.config.playerTheme,store.config.appearance).muted}>{shortcutLabel("H", config?.keybindings)} Home · {shortcutLabel("m", config?.keybindings)} Player · ^K Commands · ^E Tools</Text></MouseRow> : null}
+          {headerStatus ? <Text color={COLOR.warn} wrap="truncate-end">{headerStatus}</Text> : null}
         </Box>
         {showTopRule ? <Rule width={ruleWidth} /> : null}
 

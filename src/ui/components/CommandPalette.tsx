@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Box, Text, useInput } from "ink";
 import { ACTIONS, shortcutLabel } from "../shortcuts";
+import { handlePlayerMode } from "../player-keys";
 import { NAV } from "../navigation";
 import { nextReplayGain, validPlaybackSpeed, validReplayGain } from "../../player/audio-tools";
 import { youtubeVideoId } from "../../player/sponsorblock";
@@ -22,7 +23,7 @@ export function CommandPalette({ close, navigate, mini, sidebar, playerAction, r
   const global: Record<string, () => void | Promise<unknown>> = {
     pause: () => s.playback.togglePause(), next: () => s.playback.next(), previous: () => s.playback.prev(),
     volumeUp: () => s.playback.changeVolume(5), volumeDown: () => s.playback.changeVolume(-5),
-    restart: () => s.playback.restart(), shuffle: () => s.playback.toggleShuffle(), repeat: () => s.playback.cycleRepeat(),
+    restart: () => s.playback.restart(), shuffle: () => { handlePlayerMode(s.playback, "s", s.playTrack, s.library.all()); }, repeat: () => s.playback.cycleRepeat(),
     home: () => navigate("home"), player: () => navigate("player"), help: () => playerAction("help"),
   };
   const controls: PaletteAction[] = ACTIONS.filter(a => a.id !== "quit" && (global[a.id] || a.scope === "player")).map(a => ({
@@ -35,13 +36,13 @@ export function CommandPalette({ close, navigate, mini, sidebar, playerAction, r
   };
   const actions = filterCommands([...controls,
     ...ACTIONS.filter(a=>a.scope==="queue").map(a=>({id:a.id,label:`${a.label} (playing entry)`,key:shortcutLabel(a.key,s.config.keybindings,"queue"),disabled:!st.track||st.index<0,run:queue[a.id]!})),
-    ...NAV.map(n => ({ id: `section:${n.key}`, label: `Open ${n.label}`, key: n.shortcut, run: () => navigate(n.key) })),
+    ...NAV.map(n => ({ id: `section:${n.key}`, label: `Open ${n.label}`, key: shortcutLabel(n.shortcut, s.config.keybindings, "global"), run: () => navigate(n.key) })),
     { id: "tools", label: "Listening tools: equaliser, sleep timer, speed, loudness and audio format", key: "Ctrl+E", run: () => s.openListeningTools?.() },
-    { id: "speed-up", label: `Playback speed faster (${validPlaybackSpeed((s.config.playbackSpeed ?? 1) + 0.25)}×)`, disabled: !st.track, run: async () => { const next = validPlaybackSpeed((s.config.playbackSpeed ?? 1) + 0.25); await s.playback.setSpeed(next); s.setConfig({ ...s.config, playbackSpeed: next }); } },
-    { id: "speed-down", label: `Playback speed slower (${validPlaybackSpeed((s.config.playbackSpeed ?? 1) - 0.25)}×)`, disabled: !st.track, run: async () => { const next = validPlaybackSpeed((s.config.playbackSpeed ?? 1) - 0.25); await s.playback.setSpeed(next); s.setConfig({ ...s.config, playbackSpeed: next }); } },
-    { id: "speed-reset", label: "Reset playback speed to 1×", disabled: (s.config.playbackSpeed ?? 1) === 1, run: async () => { await s.playback.setSpeed(1); s.setConfig({ ...s.config, playbackSpeed: 1 }); } },
-    { id: "loudness-toggle", label: `Toggle loudness normalisation (${s.config.loudnessNorm ? "ON" : "bypassed"})`, run: async () => { const next = !s.config.loudnessNorm; await s.playback.setLoudnessNorm(next); s.setConfig({ ...s.config, loudnessNorm: next }); } },
-    { id: "replaygain-cycle", label: `Cycle ReplayGain (${validReplayGain(s.config.replayGain)} → ${nextReplayGain(s.config.replayGain)})`, run: async () => { const next = nextReplayGain(s.config.replayGain); await s.playback.setReplayGain(next); s.setConfig({ ...s.config, replayGain: next }); } },
+    { id: "speed-up", label: `Playback speed faster (${validPlaybackSpeed((s.config.playbackSpeed ?? 1) + 0.25)}×)`, disabled: !st.track, run: async () => { const next = validPlaybackSpeed((s.config.playbackSpeed ?? 1) + 0.25); await s.playback.setSpeed(next); s.setConfig(current => ({ ...current, playbackSpeed: next })); } },
+    { id: "speed-down", label: `Playback speed slower (${validPlaybackSpeed((s.config.playbackSpeed ?? 1) - 0.25)}×)`, disabled: !st.track, run: async () => { const next = validPlaybackSpeed((s.config.playbackSpeed ?? 1) - 0.25); await s.playback.setSpeed(next); s.setConfig(current => ({ ...current, playbackSpeed: next })); } },
+    { id: "speed-reset", label: "Reset playback speed to 1×", disabled: (s.config.playbackSpeed ?? 1) === 1, run: async () => { await s.playback.setSpeed(1); s.setConfig(current => ({ ...current, playbackSpeed: 1 })); } },
+    { id: "loudness-toggle", label: `Toggle loudness normalisation (${s.config.loudnessNorm ? "ON" : "bypassed"})`, run: async () => { const next = !s.config.loudnessNorm; await s.playback.setLoudnessNorm(next); s.setConfig(current => ({ ...current, loudnessNorm: next })); } },
+    { id: "replaygain-cycle", label: `Cycle ReplayGain (${validReplayGain(s.config.replayGain)} → ${nextReplayGain(s.config.replayGain)})`, run: async () => { const next = nextReplayGain(s.config.replayGain); await s.playback.setReplayGain(next); s.setConfig(current => ({ ...current, replayGain: next })); } },
     { id: "fullscreen-lyrics", label: "Toggle full-screen lyrics", run: () => playerAction("fullscreenLyrics") },
     { id: "pip-ontop", label: `Toggle video Picture-in-Picture (on top: ${st.onTop ? "ON" : "off"})`, disabled: st.mode !== "video", run: () => s.playback.setOnTop(!st.onTop) },
     { id: "sub-toggle", label: `Toggle subtitles (${st.subVisible === false ? "hidden" : "visible"})`, disabled: !(st.mediaTracks ?? []).some(t => t.type === "sub"), run: () => s.playback.toggleSubtitles() },
@@ -77,7 +78,7 @@ export function CommandPalette({ close, navigate, mini, sidebar, playerAction, r
     { id: "sidebar", label: "Show / hide sidebar", key: "Ctrl+B", run: sidebar },
     { id: "chapter-prev", label: "Previous chapter", disabled: !st.chapters?.length || st.seekable === false, run: () => s.playback.seekChapter(Math.max(0, (st.chapters ?? []).findLastIndex(c => c.time < st.position - 3))) },
     { id: "chapter-next", label: "Next chapter", disabled: !st.chapters?.some(c => c.time > st.position) || st.seekable === false, run: () => s.playback.seekChapter((st.chapters ?? []).findIndex(c => c.time > st.position)) },
-    ...(st.chapters ?? []).map((c, i) => ({ id: `chapter:${i}`, label: `Chapter: ${c.title}`, run: () => s.playback.seekChapter(i) })),
+    ...(st.chapters ?? []).map((c, i) => ({ id: `chapter:${i}`, label: `Chapter: ${c.title}`, disabled: st.seekable === false, run: () => s.playback.seekChapter(i) })),
   ], query);
   const cursor = Math.min(selected, Math.max(0, actions.length - 1));
   const run = (i: number) => { const a = actions[i]; if (!a || a.disabled) return; close(); void Promise.resolve().then(a.run).catch(() => reportError?.("Command failed; try the section directly.")); };

@@ -16,14 +16,6 @@ function searchText(track: SourceTrack): string {
   return `${track.artist ?? ""} ${track.title}`.replace(/\s+/g, " ").trim();
 }
 
-/**
- * Resolve a Spotify SourceTrack to an exact YouTube video URL via candidate
- * search + scoring. Returns null when no candidate is a good enough match (the
- * download path then falls back to the stored ytsearch1: URL).
- *
- * @param track - The Spotify-sourced track (title, artist, duration).
- * @returns A video URL string, or null if nothing matched well.
- */
 export async function resolveSpotifyDownloadUrl(
   track: SourceTrack,
 ): Promise<string | null> {
@@ -37,7 +29,6 @@ export async function resolveSpotifyDownloadUrl(
     // A failed search is not fatal: let the caller fall back to ytsearch1.
     return null;
   }
-  if (candidates.length === 0) return null;
 
   const target: MatchTarget = {
     title: track.title,

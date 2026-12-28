@@ -1,3 +1,4 @@
+import { replaceDirectory } from "./replace-directory";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -117,7 +118,6 @@ export async function flattenPack(presetSource: string, textureSource: string, d
 }
 
 let installing: Promise<void> | undefined;
-export function installCreamPack(progress: (message: string) => void = () => {}): Promise<void> { return installPresetPack("cream-of-the-crop", progress); }
 export function installPresetPack(pack: DownloadablePack, progress: (message: string) => void = () => {}): Promise<void> {
   if (process.platform !== "linux") return Promise.reject(Error("This preset installer currently supports Linux only."));
   if (installing) return Promise.reject(Error("Another preset download is already running."));
@@ -154,12 +154,7 @@ async function install(progress: (message: string) => void, pack: DownloadablePa
     // No changes to the selected pack or a healthy installation before success.
     const target = packDir(root, pack);
     if (await downloadedPackInstalled(pack)) return; // Another process finished first.
-    const backup = `${target}.old-${process.pid}`;
-    const exists = await fs.stat(target).catch(() => null);
-    if (exists) await fs.rename(target, backup);
-    try { await fs.rename(ready, target); }
-    catch (error) { if (exists) await fs.rename(backup, target); throw error; }
-    await fs.rm(backup, { recursive: true, force: true });
+    await replaceDirectory(ready, target);
     progress(`Installed ${counts.presets.toLocaleString()} presets and ${counts.textures} textures.`);
   } finally { await fs.rm(stage, { recursive: true, force: true }); }
 }

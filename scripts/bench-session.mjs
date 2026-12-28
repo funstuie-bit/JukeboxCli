@@ -5,14 +5,14 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+// Pass 125 saves to include two periodic full snapshots during steady playback.
+const saves = Number(process.argv[2] ?? 25);
+assert(Number.isSafeInteger(saves) && saves > 0);
+
 const profile = mkdtempSync(join(tmpdir(), "jukeboxcli-session-"));
 process.env.JUKEBOXCLI_HOME = profile;
 const { Playback } = await import(join(process.cwd(), "src/player/playback.ts"));
 const { persistListeningSession, readSession } = await import(join(process.cwd(), "src/player/session.ts"));
-
-// Pass 125 saves to include two periodic full snapshots during steady playback.
-const saves = Number(process.argv[2] ?? 25);
-assert(Number.isSafeInteger(saves) && saves > 0);
 
 function median(samples) {
   return samples.slice().sort((a, b) => a - b)[Math.floor(samples.length / 2)];

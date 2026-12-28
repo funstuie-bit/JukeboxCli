@@ -1,21 +1,7 @@
 import { Box, Text } from "ink";
 import { useEffect, useState } from "react";
-import { COLOR, type PlayerPalette } from "../theme";
+import type { PlayerPalette } from "../theme";
 import { usePalette } from "../palette";
-
-/** Original terminal-native mark: no font, image protocol or startup delay. */
-export const JUKEBOX_MARK = [
-  "       ╭━━━━━━━━━╮       ",
-  "    ╭━━┫ JUKEBOX ┣━━╮    ",
-  "   ╭╯ ╭┻━━━━━━━━━┻╮ ╰╮   ",
-  "  ╭╯ ╭╯  ♫  ◉  ♬  ╰╮ ╰╮  ",
-  "  ┃░ ┃ ═══════════ ┃ ░┃  ",
-  "  ┃▒ ╰┳━━━━━━━━━━━┳╯ ▒┃  ",
-  "  ┃▓  ┃ [ C L I ] ┃  ▓┃  ",
-  "  ┃▒  ┃ ╠═░▒▓▒░═╣ ┃  ▒┃  ",
-  "  ┃░  ┃ ░▒▓▓█▓▓▒░ ┃  ░┃  ",
-  "  ╰━━━┻━━━━━━━━━━━┻━━━╯  ",
-].join("\n");
 
 export const ASCII_JUKEBOX = [
   "       .---------.       ",
@@ -28,15 +14,6 @@ export const ASCII_JUKEBOX = [
   "  |:  | |=::#::=| |  :|  ",
   "  |.  | ::::::::: |  .|  ",
   "  '---+-----------+---'  ",
-].join("\n");
-
-export const COMPACT_JUKEBOX = [
-  "   ╭━━━━━━━━━╮   ",
-  " ╭━┫ JUKEBOX ┣━╮ ",
-  "╭╯ ┃ ♫  ◉  ♬ ┃ ╰╮",
-  "┃░ ┃ [C·L·I] ┃ ░┃",
-  "┃▒ ┃ ▅▇█▆█▅▄ ┃ ▒┃",
-  "╰━━┻━━━━━━━━━┻━━╯",
 ].join("\n");
 
 export const ASCII_COMPACT_JUKEBOX = [
@@ -62,17 +39,15 @@ const EQ_BARS = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"] as cons
 
 export function JukeboxMark({
   animate = false,
-  color,
   compact = false,
   palette,
 }: {
   animate?: boolean;
-  color?: string;
   compact?: boolean;
   palette?: PlayerPalette;
 }) {
   const ctxPalette = usePalette();
-  const C = palette ?? ctxPalette ?? COLOR;
+  const C = palette ?? ctxPalette;
   const [phase, setPhase] = useState(0);
   useEffect(() => {
     if (!animate) return;
@@ -90,13 +65,13 @@ export function JukeboxMark({
         mark = mark.replace(":::::::::", [":::::::::", "::..:..::", ":..:::..:", "...:::..."][phase]!);
       }
     }
-    return <Text color={color ?? C.alt}>{mark}</Text>;
+    return <Text color={C.alt}>{mark}</Text>;
   }
 
   const neon = animate ? (phase % 2 === 0 ? C.accent : C.amber) : C.accent;
   const neonAlt = animate ? (phase % 2 === 0 ? C.amber : C.accent) : C.alt;
   const trim = C.text;
-  const dome = color ?? C.alt;
+  const dome = C.alt;
   const disc = animate ? DISC_FRAMES[phase]! : "◉";
   const noteLColor = animate && phase % 2 === 1 ? C.alt : C.amber;
   const noteRColor = animate && phase % 2 === 1 ? C.amber : C.alt;

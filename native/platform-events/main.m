@@ -6,7 +6,6 @@
 #include <stdatomic.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <errno.h>
 
 static io_connect_t powerPort;
 static AudioDeviceID output = kAudioObjectUnknown;
@@ -36,8 +35,8 @@ static void route(void) {
   }
   if (next != kAudioObjectUnknown) {
     bool hasJack = property(next, connected, &nextJack);
-    if (next == output && hasJack && jack && !nextJack) event("output-disconnected");
-    if (next != output) {
+    if (!disconnected && next == output && hasJack && jack && !nextJack) event("output-disconnected");
+    if (next != output || disconnected) {
       AudioObjectAddPropertyListener(next, &connected, changed, NULL);
       AudioObjectAddPropertyListener(next, &alive, changed, NULL);
     }

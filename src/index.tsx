@@ -9,7 +9,7 @@ process.on("unhandledRejection", () => {});
 
 // A truly-uncaught sync error is fatal, but at least leave the terminal usable
 // (restore the normal screen) instead of a garbled alternate buffer.
-process.on("uncaughtException", (err) => {
+function fatal(err: unknown) {
   try {
     if (process.stdout.isTTY) process.stdout.write(ALT_LEAVE);
   } catch {
@@ -17,7 +17,8 @@ process.on("uncaughtException", (err) => {
   }
   console.error(err);
   process.exit(1);
-});
+}
+process.on("uncaughtException", fatal);
 
 async function main(): Promise<void> {
   const command = parseCliArgs(process.argv.slice(2));
@@ -69,12 +70,4 @@ async function main(): Promise<void> {
   await runApplication(command, ALT_LEAVE);
 }
 
-main().catch((err: unknown) => {
-  try {
-    if (process.stdout.isTTY) process.stdout.write(ALT_LEAVE);
-  } catch {
-    // ignore
-  }
-  console.error(err);
-  process.exit(1);
-});
+main().catch(fatal);

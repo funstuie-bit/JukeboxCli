@@ -48,7 +48,7 @@ it("persists bounded progress safely, excludes live radio and clears only resume
   expect(await readFile(file,"utf8")).not.toContain('"position"');
 });
 it("size estimates are opted in, cancellable, cached and use the downloader format", async () => {
-  const lookup = vi.fn(async () => ({filesize_approx: 1048576,vcodec:"none"})), estimate = createSizeEstimator(lookup);
+  const lookup = vi.fn(async (_args: string[]) => ({filesize_approx: 1048576,vcodec:"none"})), estimate = createSizeEstimator(lookup);
   const t = trackFromUrl("https://youtu.be/abcdefghijk"), controller = new AbortController();
   expect(await estimate(t,defaultConfig,controller.signal)).toEqual({}); expect(lookup).not.toHaveBeenCalled();
   const cfg = {...defaultConfig,downloadEstimates:true,formatString:"bestaudio[ext=m4a]"};
