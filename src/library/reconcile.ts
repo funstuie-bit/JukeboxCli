@@ -58,6 +58,7 @@ export async function reconcileLibrary(
   library: Library,
   existsCache = new Map<string, boolean>(),
   libraryDir?: string,
+  signal?: AbortSignal,
 ): Promise<ReconcileResult> {
   let prunedMissing = 0;
   let mergedDuplicates = 0;
@@ -70,6 +71,7 @@ export async function reconcileLibrary(
     prunedMissing, mergedDuplicates, deletedFiles, relinked, adopted, healedOwners,
   });
 
+  if (signal?.aborted) return result();
   // A successful walk already proves the exact paths of regular audio files.
   // Never infer absence from the listing: symlinks, other extensions, case
   // differences and paths outside libraryDir still need an explicit check.
@@ -103,6 +105,7 @@ export async function reconcileLibrary(
   // transient I/O error. Only a confirmed absence can trigger a move or prune.
   const missing: Track[] = [];
   for (const t of library.all()) {
+    if (signal?.aborted) return result();
     if (existsCache.get(t.filePath)) continue;
     try {
       await fs.access(t.filePath);
@@ -112,8 +115,10 @@ export async function reconcileLibrary(
       missing.push(t);
     }
   }
+  if (signal?.aborted) return result();
   // A disappearing mount can also return ENOENT for every path.
   if (missing.length && libraryDir && !(await fileExists(libraryDir))) return result();
+  if (signal?.aborted) return result();
   // A download or library move may have changed the claims during the walk.
   if (library.getVersion() !== version) return result();
   if (missing.length > 0 && libraryDir && byBasename) {
@@ -202,21 +207,40 @@ export async function reconcileLibrary(
   }
 
   // 1) Prune entries whose file is still gone after the re-link pass.
+  if (signal?.aborted) return result();
   for (const t of missing) {
+    if (signal?.aborted) return result();
     if (library.get(t.id) === t) {
       await library.remove(t.id);
       prunedMissing++;
     }
   }
+  if (signal?.aborted) return result();
 
   // 2) Collapse duplicate songs among the survivors (all still on disk).
   //    Hand-added files never take part: the app manages what it downloaded,
   //    but it must never delete a file the user put there themselves.
   // Keep the local ownership evidence even after removing a shadow row.
-  const localPaths = new Set(library.all().filter(t => t.source === "local")
-    .map(t => path.resolve(t.filePath).normalize().toLowerCase()));
-  const shared = library.all().filter(t => t.source !== "local" && !t.preserveOriginal &&
-    localPaths.has(path.resolve(t.filePath).normalize().toLowerCase()));
+  const pathKey = (p: string) => path.resolve(p).normalize().toLowerCase();
+  const localPaths = new Set<string>();
+  for (const t of library.all()) {
+    if (t.source !== "local") continue;
+    localPaths.add(pathKey(t.filePath));
+    const real = await fs.realpath(t.filePath).catch(() => undefined);
+    if (real) localPaths.add(pathKey(real));
+  }
+  if (signal?.aborted) return result();
+  const shared: Track[] = [];
+  for (const t of library.all()) {
+    if (t.source === "local" || t.preserveOriginal) continue;
+    let matches = localPaths.has(pathKey(t.filePath));
+    if (!matches && localPaths.size > 0) {
+      const real = await fs.realpath(t.filePath).catch(() => undefined);
+      if (real && localPaths.has(pathKey(real))) matches = true;
+    }
+    if (matches) shared.push(t);
+  }
+  if (signal?.aborted) return result();
   if (shared.length) await library.upsertMany(shared.map(t => ({ ...t, preserveOriginal: true })));
   const groups = findDuplicates(library.all().filter(t => t.source !== "local" && !t.preserveOriginal));
   const claims = new Map<string, number>();
@@ -325,7 +349,7 @@ export async function reconcileLibrary(
         existsCache.set(p, true);
       }
     }
-    if (library.getVersion() !== beforeAdoptions) return result();
+    if (signal?.aborted || library.getVersion() !== beforeAdoptions) return result();
     if (adoptions.length > 0) {
       await library.upsertMany(adoptions);
       adopted = adoptions.length;

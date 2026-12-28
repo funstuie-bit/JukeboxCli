@@ -84,7 +84,7 @@ export function withProtocol(raw: string): string {
  * and dot segments so bare, literal Unicode, and percent-encoded URLs share
  * one identity while unsafe escapes fail cleanly.
  */
-function decodeProfileSegment(segment: string): string | null {
+export function decodeProfileSegment(segment: string): string | null {
   let decoded: string;
   try {
     decoded = decodeURIComponent(segment);

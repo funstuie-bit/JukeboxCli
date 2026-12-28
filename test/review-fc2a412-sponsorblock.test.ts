@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { Playback } from "../src/player/playback";
+import { MAX_SESSION_TRACKS } from "../src/player/session";
 import { trackFromUrl } from "../src/player/url";
 
 const mpvHolder = vi.hoisted(() => ({
@@ -94,6 +95,34 @@ describe("Finding 7: gapless playback continues skipping SponsorBlock segments",
     await new Promise(r => setTimeout(r, 20));
     expect(mpv.seekAbsolute).toHaveBeenCalledTimes(3);
 
+    p.quit();
+  });
+
+  it("clears the 50,000-track session notice on automatic gapless advance", async () => {
+    const p = new Playback("fixture", undefined, async track => ({
+      url: track.streamUrl,
+      expiresAt: Infinity,
+    }));
+    const list = Array.from({ length: MAX_SESSION_TRACKS + 1 }, (_, i) => ({
+      id: `local:${i}`,
+      title: `Track ${i}`,
+      source: "local" as const,
+      sourceTrackId: String(i),
+      filePath: `/tmp/t${i}.mp3`,
+      addedAt: "",
+    }));
+
+    await p.play(list[0]!, list, 0);
+    expect(p.getState().notice).toContain("50,000");
+
+    const mpv = mpvHolder.current!;
+    for (let i = 1; i <= 2; i++) {
+      await vi.waitFor(() => expect(p.getState().nextReady).toBe(true));
+      const token = (p as any).prepared.token as number;
+      mpv.emit("advanced", token);
+      expect(p.getState().track?.title).toBe(`Track ${i}`);
+      expect(p.getState().notice).toBeUndefined();
+    }
     p.quit();
   });
 });

@@ -128,6 +128,7 @@ export async function indexAudioByBasename(
     for (const e of entries) {
       const full = path.join(d, e.name);
       if (e.isDirectory()) {
+        if (e.name.startsWith(".jukebox-stage-")) continue;
         await walk(full);
       } else if (
         e.isFile() &&

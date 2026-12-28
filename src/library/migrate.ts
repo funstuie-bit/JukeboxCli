@@ -3,7 +3,7 @@ import path from "node:path";
 import type { Config } from "../config/config";
 import type { Library } from "./library";
 import { SOURCE_LABELS, libId } from "./types";
-import { entryAt } from "./file-safety";
+import { entryAt, inspectPathClaims } from "./file-safety";
 import { fileExists } from "./drift";
 import { ownerFromHandle } from "../sources/handle";
 import { sanitizeName } from "../ytdlp/args";
@@ -54,9 +54,22 @@ export async function migrateOwnerLayout(
     // dropping the track from the index with its file orphaned on disk.
     const newId = libId(t.source, t.sourceTrackId, owner);
     const idChanged = newId !== t.id;
-    const backfillOnly = async (pendingOwnerMove = false): Promise<void> => {
-      if (idChanged || !t.owner || Boolean(t.pendingOwnerMove) !== pendingOwnerMove) {
-        await library.upsert({ ...t, id: newId, owner, pendingOwnerMove: pendingOwnerMove || undefined });
+    const backfillOnly = async (pendingOwnerMove = false, preserveOriginal = t.preserveOriginal): Promise<void> => {
+      const live = library.get(t.id);
+      if (live !== t) return;
+      if (
+        idChanged ||
+        !t.owner ||
+        Boolean(t.pendingOwnerMove) !== pendingOwnerMove ||
+        Boolean(t.preserveOriginal) !== Boolean(preserveOriginal)
+      ) {
+        await library.upsert({
+          ...t,
+          id: newId,
+          owner,
+          preserveOriginal: preserveOriginal || undefined,
+          pendingOwnerMove: pendingOwnerMove || undefined,
+        });
       }
       if (idChanged) {
         await library.remove(t.id);
@@ -64,10 +77,18 @@ export async function migrateOwnerLayout(
       }
     };
 
-    // Don't drag an already-migrated track back to the canonical layout, and
-    // never relocate a file marked for preservation (e.g. an inferred relink
-    // or local alias): stamp canonical id/owner only and clear pending moves.
-    if (!needsMove || t.preserveOriginal) {
+    // Inspect live shared/local claims before touching any path: migration runs
+    // before startup reconcile, so a file shared with a local row may not yet
+    // have preserveOriginal stamped on the downloaded row.
+    const claims = await inspectPathClaims(library.all(), t);
+    if (claims.protectedOrShared) {
+      await backfillOnly(false, Boolean(t.preserveOriginal || claims.sharedWithLocal));
+      continue;
+    }
+
+    // Don't drag an already-migrated track back to the canonical layout: respect
+    // wherever the user has since moved it (reconcile re-links moves instead).
+    if (!needsMove) {
       await backfillOnly();
       continue;
     }
@@ -100,6 +121,14 @@ export async function migrateOwnerLayout(
       await fs.mkdir(path.dirname(canonical), { recursive: true });
       if (await entryAt(canonical)) {
         await backfillOnly(true);
+        continue;
+      }
+      // Recheck live claims immediately before relocating on disk.
+      const liveNow = library.get(t.id);
+      if (liveNow !== t) continue;
+      const liveClaims = await inspectPathClaims(library.all(), liveNow);
+      if (liveClaims.protectedOrShared) {
+        await backfillOnly(false, Boolean(liveNow.preserveOriginal || liveClaims.sharedWithLocal));
         continue;
       }
       await fs.rename(t.filePath, canonical);

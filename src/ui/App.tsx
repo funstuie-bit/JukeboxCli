@@ -494,21 +494,51 @@ export function App({ initialAdd, initialPlay, initialOverrides, registerFlush }
 
   // Run both scans behind the first paint. Boot reuses migration stats, while
   // focus needs a fresh view of disk. A failed scan is retried on later focus.
+  // Library writes (move, wipe, convert) cancel and drain any active scan first
+  // so a concurrent scan can never prune entries mid-move.
   const reconciling = useRef(false);
+  const reconcilePromise = useRef<Promise<void> | null>(null);
+  const reconcileAbort = useRef<AbortController | null>(null);
+  const libraryWritesActive = useRef(0);
   const lastReconcile = useRef(0);
   const reconcile = useCallback(async (library: LibraryStore, history: PlayHistory,
     cache: Map<string, boolean>, root: string) => {
-    if (reconciling.current || busyRef.current) return;
+    if (reconciling.current || busyRef.current || libraryWritesActive.current > 0) return;
     reconciling.current = true;
-    try {
-      const result = await reconcileLibrary(library, cache, root);
-      if (result.prunedMissing > 0) history.retain(id => library.has(id));
-    } catch {
-      // A stale index is still usable.
-    } finally {
-      lastReconcile.current = Date.now();
-      reconciling.current = false;
-    }
+    const controller = new AbortController();
+    reconcileAbort.current = controller;
+    const work = (async () => {
+      try {
+        const result = await reconcileLibrary(library, cache, root, controller.signal);
+        if (!controller.signal.aborted && result.prunedMissing > 0) {
+          history.retain(id => library.has(id));
+        }
+      } catch {
+        // A stale index is still usable.
+      } finally {
+        lastReconcile.current = Date.now();
+        reconciling.current = false;
+        if (reconcileAbort.current === controller) {
+          reconcileAbort.current = null;
+          reconcilePromise.current = null;
+        }
+      }
+    })();
+    reconcilePromise.current = work;
+    return work;
+  }, []);
+
+  const beginLibraryWrite = useCallback(async () => {
+    libraryWritesActive.current++;
+    reconcileAbort.current?.abort();
+    const active = reconcilePromise.current;
+    if (active) await active.catch(() => {});
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      libraryWritesActive.current = Math.max(0, libraryWritesActive.current - 1);
+    };
   }, []);
 
   useEffect(() => {
@@ -533,7 +563,7 @@ export function App({ initialAdd, initialPlay, initialOverrides, registerFlush }
   }, [boot, initialPlay, initialAdd]);
 
   const runReconcile = useCallback(() => {
-    if (!boot || !config || busyRef.current || Date.now() - lastReconcile.current < 5_000) return;
+    if (!boot || !config || busyRef.current || libraryWritesActive.current > 0 || Date.now() - lastReconcile.current < 5_000) return;
     void reconcile(boot.library, boot.history, new Map(), config.libraryDir);
   }, [boot, config, reconcile]);
 
@@ -782,6 +812,7 @@ export function App({ initialAdd, initialPlay, initialOverrides, registerFlush }
       contentWidth,
       cols,
       rows,
+      beginLibraryWrite,
       playTrack,
     };
   }, [
@@ -804,6 +835,7 @@ export function App({ initialAdd, initialPlay, initialOverrides, registerFlush }
     cols,
     rows,
     setConfig,
+    beginLibraryWrite,
     playTrack,
     previewConfig, commands, listeningTools, miniVisible, openCommands, openListeningTools, pendingPlayerAction,
     lifecycleStatus, systemLowPower,

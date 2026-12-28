@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { Track } from "./types";
-import { entryAt, publishExclusive } from "./file-safety";
+import { entryAt, publishExclusive, sameContents } from "./file-safety";
 import { sanitizeName } from "../ytdlp/args";
 
 export type RenameResult = "renamed" | "collision" | "failed" | "noop";
@@ -56,6 +56,8 @@ export async function renameTrack(
   // which would destroy the other track's audio. Publish exclusively with
   // hard-link/COPYFILE_EXCL so concurrent workers cannot race into an
   // overwrite; only verified same-inode case-only renames use fs.rename.
+  // Verify file identity right before unlinking source or rolling back dest so
+  // a concurrent writer's replacement is never deleted.
   try {
     const dest = await entryAt(newPath);
     if (dest) {
@@ -65,12 +67,38 @@ export async function renameTrack(
       signal?.throwIfAborted();
       await fs.rename(track.filePath, newPath);
     } else {
+      const before = await fs.lstat(track.filePath, { bigint: true });
+      if (!before.isFile()) return "failed";
       signal?.throwIfAborted();
       await publishExclusive(track.filePath, newPath);
+      const published = await fs.lstat(newPath, { bigint: true });
+      const current = await fs.lstat(track.filePath, { bigint: true });
+      const linked = published.isFile() && published.dev === current.dev && published.ino === current.ino;
+      const sameSource =
+        current.isFile() &&
+        current.dev === before.dev &&
+        current.ino === before.ino &&
+        current.size === before.size &&
+        current.mtimeNs === before.mtimeNs &&
+        (linked || (current.ctimeNs === before.ctimeNs && await sameContents(track.filePath, newPath)));
+      if (!sameSource) {
+        // Source was replaced or modified concurrently: leave both files intact for review.
+        return "failed";
+      }
       try {
         await fs.unlink(track.filePath);
       } catch {
-        await fs.unlink(newPath).catch(() => {});
+        // Roll back destination only if it is still the exact file we published.
+        const dstNow = await fs.lstat(newPath, { bigint: true }).catch(() => undefined);
+        if (
+          dstNow?.isFile() &&
+          dstNow.dev === published.dev &&
+          dstNow.ino === published.ino &&
+          dstNow.size === published.size &&
+          dstNow.mtimeNs === published.mtimeNs
+        ) {
+          await fs.unlink(newPath).catch(() => {});
+        }
         return "failed";
       }
     }

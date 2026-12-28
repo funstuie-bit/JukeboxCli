@@ -105,6 +105,8 @@ export interface Store {
   /** Full terminal height. */
   rows: number;
 
+  /** Hold new library scans and drain any active scan before moving/wiping/converting files. */
+  beginLibraryWrite?: () => Promise<() => void>;
   /** Play a track, optionally within an ordered list for next/prev. */
   playTrack: (t: Track, list?: Track[], mode?: PlaybackMode) => void;
 }

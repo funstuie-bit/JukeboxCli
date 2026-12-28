@@ -228,6 +228,63 @@ describe("Finding 3: terminal resize never bypasses library busy lock", () => {
       await fs.rm(base, { recursive: true, force: true });
     }
   });
+
+  it("cancels and drains an in-progress startup scan before moving files so both IDs retain metadata", async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), "ui-scan-move-"));
+    const oldDir = path.join(base, "old");
+    const newDir = path.join(base, "new");
+    await fs.mkdir(oldDir, { recursive: true });
+    const f1 = path.join(oldDir, "one.mp3");
+    const f2 = path.join(oldDir, "two.mp3");
+    await fs.writeFile(f1, "111");
+    await fs.writeFile(f2, "222");
+    try {
+      state.libraryDir = oldDir;
+      state.tracks = [
+        { id: "youtube:one", source: "youtube", sourceTrackId: "one", title: "One", artist: "Artist 1", filePath: f1, fileSize: 3, addedAt: "2026-01-01" },
+        { id: "youtube:two", source: "youtube", sourceTrackId: "two", title: "Two", artist: "Artist 2", filePath: f2, fileSize: 3, addedAt: "2026-01-02" },
+      ];
+
+      // Startup reconcile stays pending until aborted by Settings' beginLibraryWrite().
+      let scanAborted = false;
+      let scanFinished = false;
+      let moveSawScanFinished = false;
+      vi.mocked(reconcileLibrary).mockImplementationOnce(async (_lib, _cache, _root, signal) => {
+        await new Promise<void>(resolve => {
+          if (signal?.aborted) { scanAborted = true; resolve(); return; }
+          signal?.addEventListener("abort", () => { scanAborted = true; resolve(); }, { once: true });
+        });
+        scanFinished = true;
+        return { prunedMissing: 0, mergedDuplicates: 0, deletedFiles: 0, relinked: 0, adopted: 0, healedOwners: 0 };
+      });
+
+      const realMove = (await vi.importActual<typeof import("../src/library/move-library")>("../src/library/move-library")).moveLibraryDir;
+      vi.mocked(moveLibraryDir).mockImplementationOnce(async (from, to, opts) => {
+        moveSawScanFinished = scanFinished;
+        return realMove(from, to, opts);
+      });
+
+      const view = await bootApp();
+      await openSettingsItem(view, "Move music folder");
+      await press(view, "\x15");
+      await press(view, newDir);
+      await press(view, "\r");
+      await vi.waitFor(() => expect(view.lastFrame()).toContain("Move everything"));
+      await press(view, "\x1b[B");
+      await press(view, "\r");
+      await vi.waitFor(() => {
+        expect(state.library!.get("youtube:one")?.filePath).toBe(path.join(newDir, "one.mp3"));
+        expect(state.library!.get("youtube:two")?.filePath).toBe(path.join(newDir, "two.mp3"));
+      }, { timeout: 5000 });
+
+      expect(scanAborted).toBe(true);
+      expect(moveSawScanFinished).toBe(true);
+      expect(state.library!.get("youtube:one")).toMatchObject({ title: "One", artist: "Artist 1", filePath: path.join(newDir, "one.mp3") });
+      expect(state.library!.get("youtube:two")).toMatchObject({ title: "Two", artist: "Artist 2", filePath: path.join(newDir, "two.mp3") });
+    } finally {
+      await fs.rm(base, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("Finding 6: search on empty Playlists never traps keyboard input", () => {

@@ -3,7 +3,7 @@
 import { enumerate, type YtEntry } from "../ytdlp/ytdlp";
 import { slugTitle } from "../util/format";
 import { ownerFromHandle } from "./handle";
-import { siteFromUrl } from "./detect";
+import { decodeProfileSegment, siteFromUrl } from "./detect";
 import type { SourceId } from "../library/types";
 import type { SourceTrack } from "./types";
 import { makeSpotify } from "./spotify/adapter";
@@ -25,7 +25,8 @@ export function ownerFromTrackUrl(
     const parsed = new URL(url);
     if (!/^(?:www\.|m\.)?soundcloud\.com$/.test(parsed.hostname)) return undefined;
     const seg = parsed.pathname.split("/").filter(Boolean)[0];
-    return seg ? ownerFromHandle(seg) : undefined;
+    const handle = seg ? decodeProfileSegment(seg) : null;
+    return handle ? ownerFromHandle(handle) : undefined;
   } catch {
     return undefined;
   }

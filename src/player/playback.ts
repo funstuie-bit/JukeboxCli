@@ -146,6 +146,7 @@ export class Playback extends EventEmitter {
   }
   private pendingSkip?: SkipSegment;
   private sessionLimitWarned = false;
+  private sessionNoticeTimer: ReturnType<typeof setTimeout> | undefined;
   private checkSponsorSkip(posSec: number): void | Promise<void> {
     if (!this.sponsorBlock.enabled || !this.activeSegments.length || this.pendingSkip || !this.mpv ||
         this.state.seekable === false || !this.state.track || isLive(this.state.track) || this.state.paused || this.state.loading) return;
@@ -565,10 +566,23 @@ export class Playback extends EventEmitter {
     const overLimit = this.state.list.length > MAX_SESSION_TRACKS;
     if (overLimit && !this.sessionLimitWarned) {
       this.sessionLimitWarned = true;
-      this.state.notice ??= SESSION_LIMIT_NOTICE;
+      if (this.state.notice === undefined) {
+        this.state.notice = SESSION_LIMIT_NOTICE;
+        clearTimeout(this.sessionNoticeTimer);
+        this.sessionNoticeTimer = setTimeout(() => {
+          this.sessionNoticeTimer = undefined;
+          if (this.state.notice === SESSION_LIMIT_NOTICE) this.update({ notice: undefined });
+        }, 5_000);
+        this.sessionNoticeTimer.unref?.();
+      }
     } else if (!overLimit) {
       this.sessionLimitWarned = false;
+      clearTimeout(this.sessionNoticeTimer);
+      this.sessionNoticeTimer = undefined;
       if (this.state.notice === SESSION_LIMIT_NOTICE) this.state.notice = undefined;
+    } else if (this.state.notice !== SESSION_LIMIT_NOTICE && this.sessionNoticeTimer) {
+      clearTimeout(this.sessionNoticeTimer);
+      this.sessionNoticeTimer = undefined;
     }
     if (patch.track !== undefined || patch.broadcastTitle !== undefined || patch.loading === false) {
       const track = this.state.track;
@@ -694,7 +708,7 @@ export class Playback extends EventEmitter {
       this.prepared = null;
       this.resolvedChapters = next.media.chapters ?? [];
       this.update({ track: next.track, index: next.index, position: 0,
-        chapters: this.resolvedChapters, mediaTracks: [], lastSkippedSegment: undefined,
+        chapters: this.resolvedChapters, mediaTracks: [], lastSkippedSegment: undefined, notice: undefined,
         mode: "audio", duration: next.track.durationSec ?? 0, loading: false, engine: "mpv", canControl: true, error: undefined, cookieRetryAvailable: false, withoutCookies: next.withoutCookies,
         broadcastTitle: undefined, seekable: undefined });
       this.loadSponsorSegments(next.track);
@@ -1154,6 +1168,8 @@ export class Playback extends EventEmitter {
 
   quit(): void {
     clearTimeout(this.sleepTimeout);
+    clearTimeout(this.sessionNoticeTimer);
+    this.sessionNoticeTimer = undefined;
     this.sponsorAbort?.abort();
     this.clearContinuation();
     this.resolving?.abort(); this.cancelPrefetch();

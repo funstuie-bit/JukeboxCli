@@ -13,8 +13,10 @@ import { reconcileLibrary } from "../src/library/reconcile";
 import { renameTrack } from "../src/library/rename";
 import { libId, type Track } from "../src/library/types";
 import { sanitizeBindings, validBindings } from "../src/ui/shortcuts";
-import { detectInput } from "../src/sources/detect";
+import { detectInput, describePasteLink } from "../src/sources/detect";
+import { ownerFromTrackUrl } from "../src/sources/enqueue-url";
 import { normalizeHandle, ownerFromHandle } from "../src/sources/handle";
+import { wipeDownloads } from "../src/library/wipe-downloads";
 import { feedsFromPlaylist } from "../src/player/feeds";
 import { readStations, saveStation, stationTrack } from "../src/player/stations";
 import { trackFromUrl } from "../src/player/url";
@@ -36,9 +38,9 @@ afterEach(async () => {
   await fs.rm(root, { recursive: true, force: true });
 });
 
-function hasRealTool(cmd: string): boolean {
+function hasRealTool(cmd: string, extraArgs?: string[]): boolean {
   try {
-    execFileSync(cmd, [cmd.endsWith("ffmpeg") ? "-version" : "--version"], { stdio: "ignore", timeout: 5000 });
+    execFileSync(cmd, extraArgs ?? [cmd.endsWith("ffmpeg") ? "-version" : "--version"], { stdio: "ignore", timeout: 5000 });
     return true;
   } catch {
     return false;
@@ -69,7 +71,7 @@ describe("Finding 1: concurrent title repairs never overwrite distinct recording
     let releaseBoth!: () => void;
     const barrier = new Promise<void>(resolve => { releaseBoth = resolve; });
     vi.spyOn(fs, "lstat").mockImplementation((async (p: Parameters<typeof fs.lstat>[0], opts?: Parameters<typeof fs.lstat>[1]) => {
-      if (String(p).endsWith("New title.mp3")) {
+      if (String(p).endsWith("New title.mp3") && arrived < 2) {
         arrived++;
         if (arrived === 2) releaseBoth();
         else await barrier;
@@ -317,8 +319,10 @@ describe("Finding 9: forced re-encoding encodes even when source matches target 
     }
   });
 
-  const canRunOffline = hasRealTool("ffmpeg") && hasRealTool("yt-dlp");
-  it.skipIf(!canRunOffline)("re-encodes a 64 kb/s MP3 payload when format is mp3 and reencodeAudio is true", async () => {
+  const canRunOffline =
+    hasRealTool("ffmpeg") &&
+    hasRealTool("yt-dlp", ["--js-runtimes", "deno", "--version"]);
+  it.skipIf(!canRunOffline)("re-encodes a 64 kb/s MP3 payload and leaves colliding destination files untouched", async () => {
     const ffmpegBin = execFileSync("which", ["ffmpeg"], { encoding: "utf8" }).trim();
     const ytdlpBin = execFileSync("which", ["yt-dlp"], { encoding: "utf8" }).trim();
     vi.spyOn(binaries, "ffmpegPath").mockReturnValue(ffmpegBin);
@@ -329,9 +333,14 @@ describe("Finding 9: forced re-encoding encodes even when source matches target 
     await fs.mkdir(outDir, { recursive: true });
 
     const srcMp3 = path.join(srcDir, "tone.mp3");
+    const otherMp3 = path.join(srcDir, "other.mp3");
     execFileSync(ffmpegBin, [
       "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
       "-c:a", "libmp3lame", "-b:a", "64k", srcMp3,
+    ], { stdio: "ignore" });
+    execFileSync(ffmpegBin, [
+      "-y", "-f", "lavfi", "-i", "sine=frequency=880:duration=2",
+      "-c:a", "libmp3lame", "-b:a", "64k", otherMp3,
     ], { stdio: "ignore" });
     const streamMd5 = (file: string) =>
       execFileSync(ffmpegBin, ["-i", file, "-map", "0:a", "-c", "copy", "-f", "md5", "-"], {
@@ -339,6 +348,7 @@ describe("Finding 9: forced re-encoding encodes even when source matches target 
         stdio: ["ignore", "pipe", "ignore"],
       }).trim();
     const originalAudioMd5 = streamMd5(srcMp3);
+    const otherAudioMd5 = streamMd5(otherMp3);
 
     const server = http.createServer(async (_req, res) => {
       const data = await fs.readFile(srcMp3);
@@ -347,29 +357,37 @@ describe("Finding 9: forced re-encoding encodes even when source matches target 
     });
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
     const port = (server.address() as { port: number }).port;
+    const dl = () => downloadTrack({
+      url: `http://127.0.0.1:${port}/tone.mp3`,
+      config: {
+        ...defaultConfig,
+        libraryDir: outDir,
+        audioFormat: "mp3",
+        audioQuality: "0",
+        reencodeAudio: true,
+        sleepInterval: 0,
+        maxSleepInterval: 0,
+        retries: 1,
+      },
+      sourceLabel: "Links",
+    });
     try {
-      const res = await downloadTrack({
-        url: `http://127.0.0.1:${port}/tone.mp3`,
-        config: {
-          ...defaultConfig,
-          libraryDir: outDir,
-          audioFormat: "mp3",
-          audioQuality: "0",
-          reencodeAudio: true,
-          sleepInterval: 0,
-          maxSleepInterval: 0,
-          retries: 1,
-        },
-        sourceLabel: "Links",
-      });
-      expect(res.status).toBe("downloaded");
-      if (res.status !== "downloaded" || !res.meta) return;
-      const outAudioMd5 = streamMd5(res.meta.filepath);
-      expect(outAudioMd5).not.toBe(originalAudioMd5);
+      const first = await dl();
+      expect(first.status).toBe("downloaded");
+      if (first.status !== "downloaded" || !first.meta) return;
+      const dest = first.meta.filepath;
+      expect(streamMd5(dest)).not.toBe(originalAudioMd5);
+
+      // Replace destination with an unrelated 2s MP3; a second download must
+      // never re-encode it or report it as the requested download.
+      await fs.copyFile(otherMp3, dest);
+      const second = await dl();
+      expect(streamMd5(dest)).toBe(otherAudioMd5);
+      expect(second.status !== "downloaded" || second.meta?.filepath !== dest).toBe(true);
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
-  }, 20_000);
+  }, 30_000);
 });
 
 describe("Finding 10: verified HLS .m3u feeds survive save and reload while ordinary playlists stay rejected", () => {
@@ -420,5 +438,91 @@ describe("Finding 11: large queue warning is transient and never permanently hid
     expect(player.getState().notice).toBeUndefined();
     expect(player.getState().track?.title).toBe("Track 2");
     expect(player.getState().list).toHaveLength(MAX_SESSION_TRACKS + 1);
+  });
+});
+
+describe("Recheck blockers 1 & 3 + SoundCloud owner decoding", () => {
+  it.each(["migration", "restore"] as const)("preserves unflagged local+download shared file across %s, reconcile, and wipe", async mode => {
+    const dir = path.join(root, mode);
+    await fs.mkdir(dir, { recursive: true });
+    const file = path.join(dir, "user.mp3");
+    await fs.writeFile(file, "abc");
+    const lib = Library.empty();
+    const baseTrack: Track = {
+      id: "youtube:123", source: "youtube", title: "123", sourceTrackId: "123",
+      addedAt: "2026-01-01", fileSize: 3, filePath: file,
+    };
+    await lib.upsert({ ...baseTrack, source: "local", sourceTrackId: "user.mp3", id: "local:user.mp3" });
+    await lib.upsert(baseTrack);
+    const cfg = { ...defaultConfig, libraryDir: dir, youtubeHandle: mode === "migration" ? "alice" : undefined };
+    const cache = new Map<string, boolean>();
+
+    await migrateOwnerLayout(lib, cfg, cache);
+    const queue = new DownloadQueue(cfg, lib, 2, async () => { throw new Error("no network"); });
+    try {
+      if (mode === "restore") {
+        queue.restore([{
+          source: "youtube", sourceLabel: "YouTube", status: "pending",
+          track: { id: "123", title: "New title", downloadUrl: "fixture" },
+        }]);
+      }
+      await reconcileLibrary(lib, cache, dir);
+      await vi.waitFor(() => expect(queue.activeCount).toBe(0));
+    } finally {
+      queue.suspend();
+    }
+    await reconcileLibrary(lib, new Map(), dir);
+    const wipe = await wipeDownloads(lib, lib.all(), dir);
+    expect(wipe.removed).toBe(0);
+    expect(await fs.readFile(file, "utf8")).toBe("abc");
+    expect(lib.all().every(t => t.filePath === file && t.preserveOriginal === true)).toBe(true);
+  });
+
+  it.each(["link", "copy"] as const)("leaves both files intact if source is replaced concurrently during rename (%s)", async mode => {
+    const dir = path.join(root, `race-${mode}`);
+    await fs.mkdir(dir, { recursive: true });
+    const file = path.join(dir, "123.mp3");
+    await fs.writeFile(file, "AAA");
+    const lib = Library.empty();
+    const row: Track = {
+      id: "youtube:123", source: "youtube", title: "123", sourceTrackId: "123",
+      addedAt: "2026-01-01", fileSize: 3, filePath: file,
+    };
+    await lib.upsert(row);
+
+    const replace = async () => {
+      const tmp = path.join(dir, "sync.tmp");
+      await fs.writeFile(tmp, "BBB");
+      await fs.rename(tmp, file);
+    };
+    const realLink = fs.link.bind(fs);
+    const realCopy = fs.copyFile.bind(fs);
+    if (mode === "link") {
+      vi.spyOn(fs, "link").mockImplementationOnce(async (src, dst) => {
+        await realLink(src, dst);
+        await replace();
+      });
+    } else {
+      vi.spyOn(fs, "link").mockRejectedValueOnce(Object.assign(new Error("no links"), { code: "EPERM" }));
+      vi.spyOn(fs, "copyFile").mockImplementationOnce(async (src, dst, flags) => {
+        await realCopy(src, dst, flags);
+        await replace();
+      });
+    }
+
+    expect(await renameTrack(lib, row, "New title")).toBe("failed");
+    const contents = (await Promise.all((await fs.readdir(dir)).map(f => fs.readFile(path.join(dir, f), "utf8")))).sort();
+    expect(contents).toEqual(["AAA", "BBB"]);
+    expect(lib.get(row.id)?.filePath).toBe(file);
+  });
+
+  it("decodes percent-encoded SoundCloud track owners identically to preview and profile detection", () => {
+    const url = "https://soundcloud.com/%61lice/track";
+    expect(ownerFromTrackUrl("soundcloud", url)).toBe("alice");
+    expect(describePasteLink(url)).toMatchObject({ tone: "download", text: "SoundCloud song · saves to SoundCloud/alice/Singles" });
+    expect(detectInput("https://soundcloud.com/%61lice")).toEqual({ ok: true, source: "soundcloud", kind: "profile", value: "alice" });
+    expect(ownerFromTrackUrl("soundcloud", "https://soundcloud.com/caf%C3%A9/track")).toBe("café");
+    expect(ownerFromTrackUrl("soundcloud", "https://soundcloud.com/%ZZ/track")).toBeUndefined();
+    expect(ownerFromTrackUrl("soundcloud", "https://soundcloud.com/a%2Fb/track")).toBeUndefined();
   });
 });

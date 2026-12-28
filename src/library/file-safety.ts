@@ -32,14 +32,50 @@ export async function entryAt(file: string): Promise<Stats | undefined> {
   }
 }
 
+/**
+ * Inspect live index claims for a track before automatic relocation or rename.
+ * Returns whether the path is already protected/shared by another row (including
+ * symlink/realpath aliases) and whether any local row claims the same file.
+ */
+export async function inspectPathClaims(
+  rows: readonly Track[],
+  track: Track,
+): Promise<{ protectedOrShared: boolean; sharedWithLocal: boolean }> {
+  if (track.source === "local") return { protectedOrShared: true, sharedWithLocal: true };
+  const key = (file: string) => path.resolve(file).normalize().toLowerCase();
+  const targetKey = key(track.filePath);
+  const targetReal = await fs.realpath(track.filePath).catch(() => undefined);
+  const targetRealKey = targetReal ? key(targetReal) : undefined;
+  let shared = false;
+  let sharedWithLocal = false;
+  for (const row of rows) {
+    if (row.id === track.id) continue;
+    const rowKey = key(row.filePath);
+    let matches = rowKey === targetKey || (targetRealKey !== undefined && rowKey === targetRealKey);
+    if (!matches && (row.source === "local" || row.preserveOriginal || targetRealKey !== undefined)) {
+      const rowReal = await fs.realpath(row.filePath).catch(() => undefined);
+      const rowRealKey = rowReal ? key(rowReal) : undefined;
+      matches = rowRealKey !== undefined && (rowRealKey === targetKey || (targetRealKey !== undefined && rowRealKey === targetRealKey));
+    }
+    if (matches) {
+      shared = true;
+      if (row.source === "local") sharedWithLocal = true;
+    }
+  }
+  return {
+    protectedOrShared: Boolean(track.preserveOriginal) || shared,
+    sharedWithLocal,
+  };
+}
+
 /** Publish a finished file without ever replacing an occupied destination. */
 export async function publishExclusive(tmp: string, target: string): Promise<void> {
   try {
     await fs.link(tmp, target);
   } catch (error) {
-    // Removable media such as FAT may not allow hard links. Keep the
-    // original until an exclusive copy has completed on those volumes.
-    if (!["ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    // Removable media such as FAT (or cross-device staging) may not allow hard
+    // links. Keep the original until an exclusive copy has completed.
+    if (!["ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EPERM", "EXDEV"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
     await fs.copyFile(tmp, target, constants.COPYFILE_EXCL);
   }
 }

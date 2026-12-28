@@ -6,7 +6,7 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { constants as fsConstants, promises as fs } from "node:fs";
 import type { Config } from "../config/config";
 import { setTimeout as sleep } from "node:timers/promises";
-import { entryAt, publishExclusive, sameContents } from "../library/file-safety";
+import { entryAt, inspectPathClaims, publishExclusive, sameContents } from "../library/file-safety";
 import type { Library } from "../library/library";
 import { libId, localTrackId, type SourceId, type Track } from "../library/types";
 import type { SourceTrack } from "../sources/types";
@@ -684,9 +684,20 @@ export class DownloadQueue extends EventEmitter {
     return resolve(dirname(existing.filePath)) === resolve(folder);
   }
 
+  /** Fast sync check: true when another row in the index claims the same path. */
+  private hasSharedPathClaim(existing: Track): boolean {
+    const target = resolve(existing.filePath).normalize().toLowerCase();
+    for (const row of this.library.all()) {
+      if (row.id !== existing.id && resolve(row.filePath).normalize().toLowerCase() === target) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private needsLocalWork(existing: Track, item: EnqueueInput): boolean {
     return !this.isInRequestedFolder(existing, item) ||
-      (!existing.preserveOriginal && needsTitleHeal(existing.title));
+      (!existing.preserveOriginal && !this.hasSharedPathClaim(existing) && needsTitleHeal(existing.title));
   }
 
   /**
@@ -784,10 +795,9 @@ export class DownloadQueue extends EventEmitter {
    */
   private async healMissingTitle(item: QueueItem, signal: AbortSignal): Promise<boolean> {
     try {
-      const existing = this.library.get(
-        libId(item.source, item.track.id, item.track.owner),
-      );
-      if (!existing || existing.preserveOriginal || !needsTitleHeal(existing.title)) return false;
+      const id = libId(item.source, item.track.id, item.track.owner);
+      const existing = this.library.get(id);
+      if (!existing || existing.preserveOriginal || this.hasSharedPathClaim(existing) || !needsTitleHeal(existing.title)) return false;
       let title = item.track.title;
       let artist = item.track.artist;
       if (needsTitleHeal(title) && item.track.downloadUrl) {
@@ -798,9 +808,19 @@ export class DownloadQueue extends EventEmitter {
         artist = artist ?? e.uploader;
       }
       if (signal.aborted || needsTitleHeal(title)) return false;
+      // Recheck live claims (including symlink/realpath aliases) right before renaming on disk.
+      const live = this.library.get(id);
+      if (!live || live.preserveOriginal || !needsTitleHeal(live.title)) return false;
+      const liveClaims = await inspectPathClaims(this.library.all(), live);
+      if (liveClaims.protectedOrShared) {
+        if (liveClaims.sharedWithLocal && !live.preserveOriginal) {
+          await this.library.upsert({ ...live, preserveOriginal: true });
+        }
+        return false;
+      }
       const result = await renameTrack(
         this.library,
-        { ...existing, artist: existing.artist ?? artist },
+        { ...live, artist: live.artist ?? artist },
         title,
         signal,
       );

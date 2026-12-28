@@ -158,6 +158,7 @@ export function Settings() {
     null,
   );
   const [convertRunning, setConvertRunning] = useState(false);
+  const [drainingScan, setDrainingScan] = useState(false);
   // Ref mirror of the stop request: the run's shouldStop closure must see the
   // latest value without re-launching the run on every state change.
   const convertStopRef = useRef(false);
@@ -171,13 +172,23 @@ export function Settings() {
     }
     busyLibraries.add(library);
     setLibraryNote(null);
+    let releaseWrite: (() => void) | undefined;
     try {
+      if (store.beginLibraryWrite) {
+        setDrainingScan(true);
+        try {
+          releaseWrite = await store.beginLibraryWrite();
+        } finally {
+          setDrainingScan(false);
+        }
+      }
       await job();
     } catch {
       setConvertRunning(false);
       setLibraryNote("Library operation interrupted. Check the music folder before retrying.");
       setMode("menu");
     } finally {
+      releaseWrite?.();
       busyLibraries.delete(library);
     }
   }
@@ -354,7 +365,7 @@ export function Settings() {
   // Hold keyboard and mouse navigation until the file operation settles.
   // Conversion still owns Escape so it can stop after the current song.
   const inSubPage = focused && mode !== "menu";
-  const writingFiles = mode === "moving" || mode === "wiping" || (mode === "convert-run" && convertRunning);
+  const writingFiles = drainingScan || mode === "moving" || mode === "wiping" || (mode === "convert-run" && convertRunning);
   const isTextPage =
     (mode === "preset-packs" && presetImportText) ||
     mode === "youtube" ||
