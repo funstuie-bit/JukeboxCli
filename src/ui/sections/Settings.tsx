@@ -164,7 +164,7 @@ export function Settings() {
   const convertStopRef = useRef(false);
   useEffect(() => () => { convertStopRef.current = true; }, []);
 
-  async function runLibraryJob(job: () => Promise<void>) {
+  async function runLibraryJob(job: () => Promise<void>, enterBusy?: () => void) {
     if (busyLibraries.has(library)) {
       setLibraryNote("A library operation is still finishing. Try again in a moment.");
       setMode("menu");
@@ -172,6 +172,10 @@ export function Settings() {
     }
     busyLibraries.add(library);
     setLibraryNote(null);
+    // Immediately replace any confirmation UI with the noninteractive progress
+    // view before waiting for an active scan to drain so Cancel can never be
+    // selected for an operation that is already queued to run.
+    enterBusy?.();
     let releaseWrite: (() => void) | undefined;
     try {
       if (store.beginLibraryWrite) {
@@ -454,8 +458,6 @@ export function Settings() {
     const oldRoot = path.resolve(config.libraryDir);
     const newRoot = folderDraft;
     void runLibraryJob(async () => {
-      setMoveProgress(null);
-      setMode("moving");
       // Stop playback first: on Windows a folder rename fails while mpv
       // holds a file inside it open.
       await playback.stop();
@@ -495,6 +497,9 @@ export function Settings() {
       setLibraryNote(note);
       setMoveProgress(null);
       setMode("menu");
+    }, () => {
+      setMoveProgress(null);
+      setMode("moving");
     });
   }
 
@@ -778,13 +783,12 @@ export function Settings() {
               return;
             }
             void runLibraryJob(async () => {
-              setMode("wiping");
               queue.clearAll();
               await playback.stop();
               const result = await wipeDownloads(library, tracks, config.libraryDir);
               setLibraryNote(`Downloads: ${result.removed} deleted, ${result.skipped} skipped, ${result.failed} failed.`);
               setMode("menu");
-            });
+            }, () => setMode("wiping"));
           }}
         />
       </Box>,
@@ -1035,15 +1039,14 @@ export function Settings() {
         }))}
         focused={focused}
         onSelect={(v) => {
+          if (downloadsBusy()) return;
+          const fmt = v as ConvertFormat;
           void runLibraryJob(async () => {
-            if (downloadsBusy()) return;
-            const fmt = v as ConvertFormat;
-            setConvertFormat(fmt);
-            setConvertResult(null);
-            setConvertProgress(null);
-            convertStopRef.current = false;
-            setConvertRunning(true);
-            setMode("convert-run");
+            if (convertStopRef.current) {
+              setConvertResult({ converted: 0, failed: [], stopped: true, missingEncoder: false });
+              setConvertRunning(false);
+              return;
+            }
             const result = await convertTracks(downloads, fmt, {
               libraryDir: config.libraryDir,
               library,
@@ -1053,6 +1056,13 @@ export function Settings() {
             });
             setConvertResult(result);
             setConvertRunning(false);
+          }, () => {
+            setConvertFormat(fmt);
+            setConvertResult(null);
+            setConvertProgress(null);
+            convertStopRef.current = false;
+            setConvertRunning(true);
+            setMode("convert-run");
           });
         }}
         onCancel={() => setMode("menu")}

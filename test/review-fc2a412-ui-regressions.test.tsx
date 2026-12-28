@@ -285,6 +285,47 @@ describe("Finding 3: terminal resize never bypasses library busy lock", () => {
       await fs.rm(base, { recursive: true, force: true });
     }
   });
+
+  it("immediately replaces wipe confirmation with noninteractive progress while draining a slow scan", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ui-scan-cancel-wipe-"));
+    let releaseScan!: () => void;
+    const scanHold = new Promise<void>(r => { releaseScan = r; });
+    try {
+      state.libraryDir = dir;
+      const file = path.join(dir, "a.mp3");
+      await fs.writeFile(file, "abc");
+      state.tracks = [{
+        id: "youtube:a", source: "youtube", sourceTrackId: "a", title: "Song",
+        filePath: file, fileSize: 3, addedAt: "2026-01-01",
+      }];
+      vi.mocked(reconcileLibrary).mockImplementationOnce(async () => {
+        await scanHold;
+        return { prunedMissing: 0, mergedDuplicates: 0, deletedFiles: 0, relinked: 0, adopted: 0, healedOwners: 0 };
+      });
+      const realWipe = await vi.importActual<typeof import("../src/library/wipe-downloads")>("../src/library/wipe-downloads");
+      vi.mocked(wipeDownloads).mockImplementationOnce(realWipe.wipeDownloads);
+
+      const view = await bootApp();
+      await openSettingsItem(view, "Wipe all");
+      await press(view, "\x1b[B");
+      await press(view, "\r");
+      // Confirmation must already be gone while waiting for the scan to drain.
+      expect(view.lastFrame()).toContain("Deleting downloads");
+      expect(view.lastFrame()).not.toContain("‹ Cancel");
+      expect(wipeDownloads).not.toHaveBeenCalled();
+
+      // Up + Enter must not act as Cancel or return to menu.
+      await press(view, "\x1b[A");
+      await press(view, "\r");
+      expect(view.lastFrame()).toContain("Deleting downloads");
+
+      await act(async () => releaseScan());
+      await vi.waitFor(() => expect(wipeDownloads).toHaveBeenCalledOnce());
+    } finally {
+      releaseScan?.();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("Finding 6: search on empty Playlists never traps keyboard input", () => {

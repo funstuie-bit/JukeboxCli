@@ -21,6 +21,8 @@ import {
 } from "./args";
 import { publishExclusive, sameContents } from "../library/file-safety";
 import { parseProgress, type DownloadProgress } from "./progress";
+import { stageLocationFor } from "./stage";
+export { discardDownloadStage } from "./stage";
 
 const META_FIELDS = [
   "id",
@@ -188,22 +190,6 @@ export function isRateLimitError(text: string): boolean {
   );
 }
 
-/** Split a custom outputTemplate into its static base directory and relative template. */
-function splitOutputTemplate(template: string): { destBase: string; relTpl: string } {
-  const tokenAt = template.indexOf("%(");
-  if (tokenAt < 0) {
-    return { destBase: path.dirname(path.resolve(template)), relTpl: path.basename(template) };
-  }
-  const prefix = template.slice(0, tokenAt);
-  const sepIdx = Math.max(prefix.lastIndexOf("/"), prefix.lastIndexOf("\\"));
-  if (sepIdx >= 0) {
-    const baseRaw = prefix.slice(0, sepIdx + 1);
-    const relTpl = template.slice(sepIdx + 1);
-    if (relTpl) return { destBase: path.resolve(baseRaw), relTpl };
-  }
-  return { destBase: process.cwd(), relTpl: template };
-}
-
 /**
  * Publish a staged download exclusively to its destination. If an existing file
  * occupies the destination, leave it completely untouched: identical bytes yield
@@ -257,13 +243,13 @@ export async function downloadTrack(
   if (params.signal?.aborted) return { status: "canceled" };
   const { url, config, sourceLabel, fixedStem, playlistName, owner } = params;
 
-  // Stage every download and post-process inside a job-owned directory so
-  // yt-dlp and forced re-encoding can never reuse, retag, or overwrite an
-  // unrelated file that already sits at the destination path.
-  const custom = config.outputTemplate ? splitOutputTemplate(config.outputTemplate) : undefined;
-  const destBase = custom ? custom.destBase : path.resolve(config.libraryDir);
-  await fs.mkdir(destBase, { recursive: true });
-  const stageDir = await fs.mkdtemp(path.join(destBase, ".jukebox-stage-"));
+  // Stage every download and post-process inside a deterministic job-owned
+  // directory so yt-dlp and forced re-encoding can never reuse, retag, or
+  // overwrite an unrelated destination file while paused/retried jobs still
+  // resume from their .part file.
+  const { destBase, stageDir, custom } = stageLocationFor(params);
+  await fs.mkdir(stageDir, { recursive: true });
+  let cleanupStage = false;
 
   try {
     const outTpl = custom
@@ -373,7 +359,10 @@ export async function downloadTrack(
       return { status: "canceled" };
     }
     // yt-dlp uses 101 for a break-match-filter rejection, even in quiet mode.
-    if (result.exitCode === 101 || rejectedLive) throw new Error(LIVE_DOWNLOAD_ERROR);
+    if (result.exitCode === 101 || rejectedLive) {
+      cleanupStage = true;
+      throw new Error(LIVE_DOWNLOAD_ERROR);
+    }
     if (result.exitCode !== 0) {
       const msg = errLines.slice(-5).join(" | ");
       if (isRateLimitError(msg)) return { status: "ratelimited", error: msg };
@@ -419,6 +408,7 @@ export async function downloadTrack(
         const finalPath = path.join(destBase, rel);
         try {
           const pub = await publishStagedDownload(stagedReal, finalPath, meta.id, params.signal);
+          cleanupStage = true;
           if (pub.status === "already") {
             onProgress?.({ status: "done", percent: 100 });
             return { status: "already" };
@@ -428,13 +418,18 @@ export async function downloadTrack(
           if (params.signal?.aborted) return { status: "canceled" };
           throw error;
         }
+      } else {
+        cleanupStage = true;
       }
       onProgress?.({ status: "done", percent: 100 });
       return { status: "downloaded", meta };
     }
     if (metadataReceived) throw new Error("Invalid yt-dlp download metadata");
+    cleanupStage = true;
     return { status: "already" };
   } finally {
-    await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    if (cleanupStage) {
+      await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 }

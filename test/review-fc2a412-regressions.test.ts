@@ -47,6 +47,16 @@ function hasRealTool(cmd: string, extraArgs?: string[]): boolean {
   }
 }
 
+function hasModernYtDlp(): boolean {
+  try {
+    return execFileSync("yt-dlp", ["--help"], { encoding: "utf8", timeout: 15_000 }).includes("--js-runtimes");
+  } catch {
+    return false;
+  }
+}
+
+const CAN_RUN_OFFLINE = hasRealTool("ffmpeg") && hasModernYtDlp();
+
 describe("Finding 1: concurrent title repairs never overwrite distinct recordings", () => {
   async function runGatedRenameRace(mode: "restore" | "enqueue") {
     const library = Library.empty();
@@ -319,10 +329,7 @@ describe("Finding 9: forced re-encoding encodes even when source matches target 
     }
   });
 
-  const canRunOffline =
-    hasRealTool("ffmpeg") &&
-    hasRealTool("yt-dlp", ["--js-runtimes", "deno", "--version"]);
-  it.skipIf(!canRunOffline)("re-encodes a 64 kb/s MP3 payload and leaves colliding destination files untouched", async () => {
+  it.skipIf(!CAN_RUN_OFFLINE)("re-encodes a 64 kb/s MP3 payload and leaves colliding destination files untouched", async () => {
     const ffmpegBin = execFileSync("which", ["ffmpeg"], { encoding: "utf8" }).trim();
     const ytdlpBin = execFileSync("which", ["yt-dlp"], { encoding: "utf8" }).trim();
     vi.spyOn(binaries, "ffmpegPath").mockReturnValue(ffmpegBin);
@@ -525,4 +532,147 @@ describe("Recheck blockers 1 & 3 + SoundCloud owner decoding", () => {
     expect(ownerFromTrackUrl("soundcloud", "https://soundcloud.com/%ZZ/track")).toBeUndefined();
     expect(ownerFromTrackUrl("soundcloud", "https://soundcloud.com/a%2Fb/track")).toBeUndefined();
   });
+});
+
+describe("Recheck-7812fae regressions: claim race, O(N) migration/enqueue, resume staging, tilde templates", () => {
+  it("protects a path when another worker adds a local playlist copy while title repair checks realpath", async () => {
+    const libraryDir = path.join(root, "music");
+    const setDir = path.join(libraryDir, "YouTube", "Set");
+    const otherDir = path.join(libraryDir, "YouTube", "Another");
+    await fs.mkdir(setDir, { recursive: true });
+    await fs.mkdir(otherDir, { recursive: true });
+
+    const filePath = path.join(setDir, "user.mp3");
+    const otherPath = path.join(otherDir, "user.mp3");
+    await fs.writeFile(filePath, "abc");
+    await fs.writeFile(otherPath, "abc");
+
+    const lib = Library.empty();
+    await lib.upsert({
+      id: "youtube:123", source: "youtube", sourceTrackId: "123",
+      title: "123", addedAt: "2026-01-01", fileSize: 3, filePath,
+    });
+    await lib.upsert({
+      id: "youtube:456", source: "youtube", sourceTrackId: "456",
+      title: "Track 2", addedAt: "2026-01-01", fileSize: 3, filePath: otherPath,
+    });
+
+    const realRealpath = fs.realpath.bind(fs);
+    let gateReached = false;
+    vi.spyOn(fs, "realpath").mockImplementation((async (p: Parameters<typeof fs.realpath>[0], opts?: Parameters<typeof fs.realpath>[1]) => {
+      if (!gateReached && String(p) === filePath) {
+        gateReached = true;
+        await vi.waitFor(() => expect(lib.all().some(t => t.source === "local")).toBe(true), { timeout: 2000 });
+      }
+      return realRealpath(p, opts as never);
+    }) as typeof fs.realpath);
+
+    const q = new DownloadQueue({ ...defaultConfig, libraryDir }, lib, 2, async () => { throw new Error("no network"); });
+    try {
+      q.restore([
+        { source: "youtube", sourceLabel: "YouTube", track: { id: "123", title: "New title", downloadUrl: "fixture" }, status: "pending" },
+        { source: "youtube", sourceLabel: "YouTube", track: { id: "456", title: "Track 2", playlistTitle: "Set", downloadUrl: "fixture" }, status: "pending" },
+      ]);
+      await vi.waitFor(() => expect(q.activeCount).toBe(0), { timeout: 5000 });
+    } finally {
+      q.suspend();
+    }
+
+    expect(gateReached).toBe(true);
+    await reconcileLibrary(lib, new Map(), libraryDir);
+    await wipeDownloads(lib, lib.all(), libraryDir);
+    expect(await fs.readdir(setDir)).toContain("user.mp3");
+    expect(await fs.readFile(filePath, "utf8")).toBe("abc");
+  });
+
+  it("performs zero realpath calls during migration of already-migrated tracks", async () => {
+    const folder = path.join(root, "YouTube", "alice", "Singles");
+    await fs.mkdir(folder, { recursive: true });
+    const lib = Library.empty();
+    const rows: Track[] = Array.from({ length: 100 }, (_, i) => ({
+      source: "youtube", owner: "alice", id: `youtube:alice:${i}`, sourceTrackId: String(i),
+      title: `Song ${i}`, artist: "Band", addedAt: "2026-01-01",
+      filePath: path.join(folder, `Song ${i}.mp3`),
+    }));
+    await Promise.all(rows.map(r => fs.writeFile(r.filePath, "abc")));
+    await lib.upsertMany(rows);
+
+    const realpathSpy = vi.spyOn(fs, "realpath");
+    const result = await migrateOwnerLayout(lib, { ...defaultConfig, libraryDir: root, youtubeHandle: "alice" }, new Map());
+    expect(result).toEqual({ backfilled: 0, moved: 0 });
+    expect(realpathSpy).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(!CAN_RUN_OFFLINE)("expands ~/ in custom outputTemplate and resumes partial downloads with HTTP Range", async () => {
+    const ffmpegBin = execFileSync("which", ["ffmpeg"], { encoding: "utf8" }).trim();
+    const ytdlpBin = execFileSync("which", ["yt-dlp"], { encoding: "utf8" }).trim();
+    vi.spyOn(binaries, "ffmpegPath").mockReturnValue(ffmpegBin);
+    vi.spyOn(ytdlpFetch, "resolvedYtDlpPath").mockReturnValue(ytdlpBin);
+
+    const homeDir = path.join(root, "fake-home");
+    const workDir = path.join(root, "work");
+    await fs.mkdir(homeDir, { recursive: true });
+    await fs.mkdir(workDir, { recursive: true });
+
+    const srcMp3 = path.join(root, "long.mp3");
+    execFileSync(ffmpegBin, [
+      "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", "120", "-b:a", "64k", srcMp3,
+    ], { stdio: "ignore" });
+    const data = await fs.readFile(srcMp3);
+
+    const ranges: string[][] = [[], []];
+    let attempt = 0;
+    const server = http.createServer((req, res) => {
+      const range = req.headers.range;
+      ranges[attempt]!.push(range ?? "none");
+      const start = Number(range?.match(/^bytes=(\d+)-/)?.[1] ?? 0);
+      res.writeHead(range ? 206 : 200, {
+        "Content-Length": String(data.length - start),
+        "Content-Type": "audio/mpeg",
+        "Accept-Ranges": "bytes",
+        ...(range ? { "Content-Range": `bytes ${start}-${data.length - 1}/${data.length}` } : {}),
+      });
+      if (attempt === 1) { res.end(data.subarray(start)); return; }
+      let pos = start;
+      const timer = setInterval(() => {
+        res.write(data.subarray(pos, pos + 16384));
+        pos += 16384;
+        if (pos >= data.length) { clearInterval(timer); res.end(); }
+      }, 40);
+      res.on("close", () => clearInterval(timer));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const prevHome = process.env.HOME;
+    try {
+      process.env.HOME = homeDir;
+      const params = {
+        url: `http://127.0.0.1:${port}/track.mp3`,
+        sourceLabel: "Links",
+        config: {
+          ...defaultConfig,
+          libraryDir: workDir,
+          outputTemplate: "~/Tunes/%(title)s.%(ext)s",
+          audioFormat: "mp3",
+          sleepInterval: 0,
+          maxSleepInterval: 0,
+          retries: 0,
+        },
+      };
+      const ac = new AbortController();
+      const first = await downloadTrack({ ...params, signal: ac.signal }, p => {
+        if (p.status === "downloading" && (p.percent ?? 0) >= 20) ac.abort();
+      });
+      expect(first.status).toBe("canceled");
+      attempt = 1;
+      const second = await downloadTrack(params);
+      expect(second.status).toBe("downloaded");
+      if (second.status !== "downloaded" || !second.meta) return;
+      expect(ranges[1]!.some(r => /^bytes=[1-9]/.test(r))).toBe(true);
+      expect(await fs.realpath(second.meta.filepath)).toBe(path.join(await fs.realpath(homeDir), "Tunes", "track.mp3"));
+    } finally {
+      process.env.HOME = prevHome;
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }, 30_000);
 });

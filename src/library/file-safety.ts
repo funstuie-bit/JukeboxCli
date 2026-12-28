@@ -32,40 +32,142 @@ export async function entryAt(file: string): Promise<Stats | undefined> {
   }
 }
 
+const pathKey = (file: string) => path.resolve(file).normalize().toLowerCase();
+
+/**
+ * Reusable O(1) lookup index of path claims across a library snapshot.
+ * Resolves symlinks lazily and caches realpath calls so startup migration
+ * and large queue enqueues stay O(N) instead of O(N²).
+ */
+export class PathClaimIndex {
+  private readonly byKey = new Map<string, { localCount: number; ids: Set<string> }>();
+  private readonly localTracks: Track[] = [];
+  private realpathsLocalPromise?: Promise<Map<string, { localCount: number; ids: Set<string> }>>;
+  private realpathsAllPromise?: Promise<Map<string, { localCount: number; ids: Set<string> }>>;
+  private readonly realCache = new Map<string, Promise<string | undefined>>();
+
+  constructor(private readonly rows: readonly Track[]) {
+    for (const row of rows) {
+      const k = pathKey(row.filePath);
+      let entry = this.byKey.get(k);
+      if (!entry) {
+        entry = { localCount: 0, ids: new Set() };
+        this.byKey.set(k, entry);
+      }
+      if (!entry.ids.has(row.id)) {
+        entry.ids.add(row.id);
+        if (row.source === "local") {
+          entry.localCount++;
+          this.localTracks.push(row);
+        }
+      }
+    }
+  }
+
+  /** True when the library contains at least one local track. */
+  get hasLocalRows(): boolean {
+    return this.localTracks.length > 0;
+  }
+
+  /** Fast O(1) synchronous check by normalized path string. */
+  hasOtherClaimSync(track: Track): { shared: boolean; sharedWithLocal: boolean } {
+    const entry = this.byKey.get(pathKey(track.filePath));
+    if (!entry) return { shared: false, sharedWithLocal: false };
+    const selfCount = entry.ids.has(track.id) ? 1 : 0;
+    const otherCount = entry.ids.size - selfCount;
+    const otherLocal = entry.localCount - (selfCount && track.source === "local" ? 1 : 0);
+    return { shared: otherCount > 0, sharedWithLocal: otherLocal > 0 };
+  }
+
+  private cachedRealKey(file: string): Promise<string | undefined> {
+    let pending = this.realCache.get(file);
+    if (!pending) {
+      pending = fs.realpath(file).then(real => pathKey(real), () => undefined);
+      this.realCache.set(file, pending);
+    }
+    return pending;
+  }
+
+  private ensureRealpaths(mode: "local" | "all"): Promise<Map<string, { localCount: number; ids: Set<string> }>> {
+    if (this.realpathsAllPromise) return this.realpathsAllPromise;
+    if (mode === "local" && this.realpathsLocalPromise) return this.realpathsLocalPromise;
+    const list = mode === "all" ? this.rows : this.localTracks;
+    const built = (async () => {
+      const map = new Map<string, { localCount: number; ids: Set<string> }>();
+      for (const row of list) {
+        const rk = await this.cachedRealKey(row.filePath);
+        if (!rk) continue;
+        let entry = map.get(rk);
+        if (!entry) {
+          entry = { localCount: 0, ids: new Set() };
+          map.set(rk, entry);
+        }
+        if (!entry.ids.has(row.id)) {
+          entry.ids.add(row.id);
+          if (row.source === "local") entry.localCount++;
+        }
+      }
+      return map;
+    })();
+    if (mode === "all") this.realpathsAllPromise = built;
+    else this.realpathsLocalPromise = built;
+    return built;
+  }
+
+  /**
+   * Inspect live claims for one track, resolving symlinks only when needed
+   * (local tracks exist or the caller is about to move/rename the file).
+   */
+  async inspect(
+    track: Track,
+    options: { checkAllRealpaths?: boolean } = {},
+  ): Promise<{ protectedOrShared: boolean; sharedWithLocal: boolean }> {
+    if (track.source === "local") return { protectedOrShared: true, sharedWithLocal: true };
+    const sync = this.hasOtherClaimSync(track);
+    if (sync.sharedWithLocal) {
+      return { protectedOrShared: true, sharedWithLocal: true };
+    }
+    let shared = sync.shared;
+    if (this.localTracks.length > 0 || options.checkAllRealpaths) {
+      const byRealKey = await this.ensureRealpaths(options.checkAllRealpaths ? "all" : "local");
+      const targetKey = pathKey(track.filePath);
+      const targetRealKey = await this.cachedRealKey(track.filePath);
+      const keys = targetRealKey && targetRealKey !== targetKey ? [targetKey, targetRealKey] : [targetKey];
+      for (const k of keys) {
+        const direct = this.byKey.get(k);
+        if (direct) {
+          const self = direct.ids.has(track.id) ? 1 : 0;
+          if (direct.localCount > 0) {
+            return { protectedOrShared: true, sharedWithLocal: true };
+          }
+          if (direct.ids.size - self > 0) shared = true;
+        }
+        const real = byRealKey.get(k);
+        if (real) {
+          const self = real.ids.has(track.id) ? 1 : 0;
+          if (real.localCount > 0) {
+            return { protectedOrShared: true, sharedWithLocal: true };
+          }
+          if (real.ids.size - self > 0) shared = true;
+        }
+      }
+    }
+    return {
+      protectedOrShared: Boolean(track.preserveOriginal) || shared,
+      sharedWithLocal: false,
+    };
+  }
+}
+
 /**
  * Inspect live index claims for a track before automatic relocation or rename.
- * Returns whether the path is already protected/shared by another row (including
- * symlink/realpath aliases) and whether any local row claims the same file.
+ * Convenience wrapper around {@link PathClaimIndex} for single-track callers.
  */
 export async function inspectPathClaims(
   rows: readonly Track[],
   track: Track,
 ): Promise<{ protectedOrShared: boolean; sharedWithLocal: boolean }> {
-  if (track.source === "local") return { protectedOrShared: true, sharedWithLocal: true };
-  const key = (file: string) => path.resolve(file).normalize().toLowerCase();
-  const targetKey = key(track.filePath);
-  const targetReal = await fs.realpath(track.filePath).catch(() => undefined);
-  const targetRealKey = targetReal ? key(targetReal) : undefined;
-  let shared = false;
-  let sharedWithLocal = false;
-  for (const row of rows) {
-    if (row.id === track.id) continue;
-    const rowKey = key(row.filePath);
-    let matches = rowKey === targetKey || (targetRealKey !== undefined && rowKey === targetRealKey);
-    if (!matches && (row.source === "local" || row.preserveOriginal || targetRealKey !== undefined)) {
-      const rowReal = await fs.realpath(row.filePath).catch(() => undefined);
-      const rowRealKey = rowReal ? key(rowReal) : undefined;
-      matches = rowRealKey !== undefined && (rowRealKey === targetKey || (targetRealKey !== undefined && rowRealKey === targetRealKey));
-    }
-    if (matches) {
-      shared = true;
-      if (row.source === "local") sharedWithLocal = true;
-    }
-  }
-  return {
-    protectedOrShared: Boolean(track.preserveOriginal) || shared,
-    sharedWithLocal,
-  };
+  return new PathClaimIndex(rows).inspect(track, { checkAllRealpaths: true });
 }
 
 /** Publish a finished file without ever replacing an occupied destination. */

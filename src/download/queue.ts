@@ -6,7 +6,7 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { constants as fsConstants, promises as fs } from "node:fs";
 import type { Config } from "../config/config";
 import { setTimeout as sleep } from "node:timers/promises";
-import { entryAt, inspectPathClaims, publishExclusive, sameContents } from "../library/file-safety";
+import { entryAt, PathClaimIndex, publishExclusive, sameContents } from "../library/file-safety";
 import type { Library } from "../library/library";
 import { libId, localTrackId, type SourceId, type Track } from "../library/types";
 import type { SourceTrack } from "../sources/types";
@@ -18,6 +18,7 @@ import {
   type DownloadParams,
   type DownloadResult,
 } from "../ytdlp/ytdlp";
+import { discardDownloadStage } from "../ytdlp/stage";
 import { renameTrack } from "../library/rename";
 import type { DownloadProgress } from "../ytdlp/progress";
 import { resolveSpotifyDownloadUrl } from "../sources/spotify/resolve";
@@ -684,20 +685,41 @@ export class DownloadQueue extends EventEmitter {
     return resolve(dirname(existing.filePath)) === resolve(folder);
   }
 
-  /** Fast sync check: true when another row in the index claims the same path. */
-  private hasSharedPathClaim(existing: Track): boolean {
-    const target = resolve(existing.filePath).normalize().toLowerCase();
-    for (const row of this.library.all()) {
-      if (row.id !== existing.id && resolve(row.filePath).normalize().toLowerCase() === target) {
-        return true;
-      }
+  private pathClaims?: PathClaimIndex;
+  private pathClaimsVersion = -1;
+  private readonly pathLocks = new Map<string, Promise<void>>();
+
+  /** Cached per-library-version claim index for O(1) duplicate/shared path checks. */
+  private claimIndex(): PathClaimIndex {
+    const version = this.library.getVersion?.() ?? 0;
+    if (!this.pathClaims || this.pathClaimsVersion !== version) {
+      this.pathClaims = new PathClaimIndex(this.library.all());
+      this.pathClaimsVersion = version;
     }
-    return false;
+    return this.pathClaims;
+  }
+
+  /** Serialize concurrent local mutations targeting the same file path. */
+  private async withPathLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
+    const key = resolve(filePath).normalize().toLowerCase();
+    const prev = this.pathLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>(r => { release = r; });
+    const tail = prev.catch(() => {}).then(() => next);
+    this.pathLocks.set(key, tail);
+    await prev.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.pathLocks.get(key) === tail) this.pathLocks.delete(key);
+    }
   }
 
   private needsLocalWork(existing: Track, item: EnqueueInput): boolean {
-    return !this.isInRequestedFolder(existing, item) ||
-      (!existing.preserveOriginal && !this.hasSharedPathClaim(existing) && needsTitleHeal(existing.title));
+    if (!this.isInRequestedFolder(existing, item)) return true;
+    if (existing.preserveOriginal || !needsTitleHeal(existing.title)) return false;
+    return !this.claimIndex().hasOtherClaimSync(existing).shared;
   }
 
   /**
@@ -728,62 +750,64 @@ export class DownloadQueue extends EventEmitter {
 
     const source = existing.filePath;
     const target = join(folder, basename(source));
-    try {
-      await fs.mkdir(folder, { recursive: true });
-      signal.throwIfAborted();
-      if (await entryAt(target)) {
-        if (!(await sameContents(source, target, signal))) {
-          throw new Error("A different file occupies the playlist destination");
-        }
-      } else {
-        // copyFile itself is not abortable. Stage outside the audio index
-        // so a cancellation during the copy never publishes a new song.
-        const tmp = join(folder, `.${randomUUID()}.tmp`);
+    return this.withPathLock(target, async () => {
+      try {
+        await fs.mkdir(folder, { recursive: true });
         signal.throwIfAborted();
-        await fs.copyFile(source, tmp, fsConstants.COPYFILE_EXCL);
-        try {
+        if (await entryAt(target)) {
+          if (!(await sameContents(source, target, signal))) {
+            throw new Error("A different file occupies the playlist destination");
+          }
+        } else {
+          // copyFile itself is not abortable. Stage outside the audio index
+          // so a cancellation during the copy never publishes a new song.
+          const tmp = join(folder, `.${randomUUID()}.tmp`);
           signal.throwIfAborted();
-          await publishExclusive(tmp, target);
-        } finally {
-          await fs.rm(tmp, { force: true });
+          await fs.copyFile(source, tmp, fsConstants.COPYFILE_EXCL);
+          try {
+            signal.throwIfAborted();
+            await publishExclusive(tmp, target);
+          } finally {
+            await fs.rm(tmp, { force: true });
+          }
         }
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;
+        throw e;
       }
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;
-      throw e;
-    }
-    // Once the copy is published on disk, always finish indexing it so disk
-    // and library stay in sync even if cancellation landed mid-publish.
-    // Index the copy right away, under the same path-derived id reconcile's
-    // adoption would mint, so the set shows complete without waiting for a
-    // rescan (which then upserts the same entry, a no-op). It stays a "local"
-    // entry: the real (source, owner) id already names the original file, and
-    // local tracks are exempt from dedupe, so the copy never gets cleaned up.
-    const rel = relative(this.config.libraryDir, target);
-    const stat = await fs.stat(target);
-    const id = localTrackId(rel, key => {
-      const current = this.library.get(key);
-      return !!current && current.filePath !== target;
+      // Once the copy is published on disk, always finish indexing it so disk
+      // and library stay in sync even if cancellation landed mid-publish.
+      // Index the copy right away, under the same path-derived id reconcile's
+      // adoption would mint, so the set shows complete without waiting for a
+      // rescan (which then upserts the same entry, a no-op). It stays a "local"
+      // entry: the real (source, owner) id already names the original file, and
+      // local tracks are exempt from dedupe, so the copy never gets cleaned up.
+      const rel = relative(this.config.libraryDir, target);
+      const stat = await fs.stat(target);
+      const id = localTrackId(rel, key => {
+        const current = this.library.get(key);
+        return !!current && current.filePath !== target;
+      });
+      await this.library.upsert({
+        id,
+        source: "local",
+        sourceTrackId: rel,
+        // The copy is the same audio as the original entry, so it inherits that
+        // entry's real metadata; feed stubs (slug/api-v2 names) only fill gaps.
+        title: healthyTitle(existing.title, item.track.title) ?? existing.title,
+        artist: existing.artist ?? item.track.artist,
+        album: existing.album,
+        durationSec: existing.durationSec,
+        webpageUrl: existing.webpageUrl,
+        filePath: target,
+        fileSize: stat.size,
+        playlist: playlistFromPath(target, this.config.libraryDir, item.track.owner),
+        playlistPos: item.track.position,
+        owner: item.track.owner,
+        addedAt: new Date().toISOString(),
+      });
+      return true;
     });
-    await this.library.upsert({
-      id,
-      source: "local",
-      sourceTrackId: rel,
-      // The copy is the same audio as the original entry, so it inherits that
-      // entry's real metadata; feed stubs (slug/api-v2 names) only fill gaps.
-      title: healthyTitle(existing.title, item.track.title) ?? existing.title,
-      artist: existing.artist ?? item.track.artist,
-      album: existing.album,
-      durationSec: existing.durationSec,
-      webpageUrl: existing.webpageUrl,
-      filePath: target,
-      fileSize: stat.size,
-      playlist: playlistFromPath(target, this.config.libraryDir, item.track.owner),
-      playlistPos: item.track.position,
-      owner: item.track.owner,
-      addedAt: new Date().toISOString(),
-    });
-    return true;
   }
 
   /**
@@ -797,7 +821,12 @@ export class DownloadQueue extends EventEmitter {
     try {
       const id = libId(item.source, item.track.id, item.track.owner);
       const existing = this.library.get(id);
-      if (!existing || existing.preserveOriginal || this.hasSharedPathClaim(existing) || !needsTitleHeal(existing.title)) return false;
+      if (
+        !existing ||
+        existing.preserveOriginal ||
+        !needsTitleHeal(existing.title) ||
+        this.claimIndex().hasOtherClaimSync(existing).shared
+      ) return false;
       let title = item.track.title;
       let artist = item.track.artist;
       if (needsTitleHeal(title) && item.track.downloadUrl) {
@@ -808,22 +837,47 @@ export class DownloadQueue extends EventEmitter {
         artist = artist ?? e.uploader;
       }
       if (signal.aborted || needsTitleHeal(title)) return false;
-      // Recheck live claims (including symlink/realpath aliases) right before renaming on disk.
-      const live = this.library.get(id);
-      if (!live || live.preserveOriginal || !needsTitleHeal(live.title)) return false;
-      const liveClaims = await inspectPathClaims(this.library.all(), live);
-      if (liveClaims.protectedOrShared) {
-        if (liveClaims.sharedWithLocal && !live.preserveOriginal) {
-          await this.library.upsert({ ...live, preserveOriginal: true });
+
+      // Verify live claims against the current library version; retry if
+      // another worker mutated the index (e.g. materialized a local playlist
+      // copy at this path) while async realpath checks were in flight.
+      let verified: Track | undefined;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const versionBefore = this.library.getVersion?.() ?? 0;
+        const live = this.library.get(id);
+        if (!live || live.preserveOriginal || !needsTitleHeal(live.title)) return false;
+        const liveClaims = await this.claimIndex().inspect(live, { checkAllRealpaths: true });
+        if (liveClaims.protectedOrShared) {
+          if (liveClaims.sharedWithLocal && !live.preserveOriginal) {
+            const cur = this.library.get(id);
+            if (cur === live) await this.library.upsert({ ...cur, preserveOriginal: true });
+          }
+          return false;
         }
-        return false;
+        if ((this.library.getVersion?.() ?? 0) === versionBefore) {
+          verified = live;
+          break;
+        }
       }
-      const result = await renameTrack(
-        this.library,
-        { ...live, artist: live.artist ?? artist },
-        title,
-        signal,
-      );
+      if (!verified || signal.aborted) return false;
+
+      const result = await this.withPathLock(verified.filePath, async () => {
+        const live = this.library.get(id);
+        if (!live || live.preserveOriginal || !needsTitleHeal(live.title)) return "noop" as const;
+        const sync = this.claimIndex().hasOtherClaimSync(live);
+        if (sync.shared) {
+          if (sync.sharedWithLocal && !live.preserveOriginal) {
+            await this.library.upsert({ ...live, preserveOriginal: true });
+          }
+          return "noop" as const;
+        }
+        return renameTrack(
+          this.library,
+          { ...live, artist: live.artist ?? artist },
+          title,
+          signal,
+        );
+      });
       if (result !== "renamed") return false;
       // Carry the healed name onto the item so a materialize copy that
       // follows indexes it too (and the queue row reads human).
@@ -1259,20 +1313,21 @@ export class DownloadQueue extends EventEmitter {
     }
 
     try {
+      const downloadParams: DownloadParams = {
+        url,
+        config: this.config,
+        sourceLabel: item.sourceLabel,
+        fixedStem: isSpotify
+          ? `${item.track.artist ?? "Unknown Artist"} - ${item.track.title}`
+          : undefined,
+        playlistName: isSpotify
+          ? (item.track.playlistTitle ?? "Spotify")
+          : item.track.playlistTitle,
+        owner: item.track.owner,
+        signal: controller.signal,
+      };
       const res = await this.downloadWithRetry(
-        {
-          url,
-          config: this.config,
-          sourceLabel: item.sourceLabel,
-          fixedStem: isSpotify
-            ? `${item.track.artist ?? "Unknown Artist"} - ${item.track.title}`
-            : undefined,
-          playlistName: isSpotify
-            ? (item.track.playlistTitle ?? "Spotify")
-            : item.track.playlistTitle,
-          owner: item.track.owner,
-          signal: controller.signal,
-        },
+        downloadParams,
         controller.signal,
         (p) => {
           if (p.percent !== undefined) item.percent = p.percent;
@@ -1304,9 +1359,12 @@ export class DownloadQueue extends EventEmitter {
         if (res.error) this.logFailure(item, res.error);
         this.onRateLimited(RATE_LIMITED);
       } else if (res.status === "canceled") {
-        // Distinguish a pause (keep it, resumable) from a real cancel.
+        // Distinguish a pause/suspend (keep staged .part, resumable) from a real cancel.
         item.status = this.pausing.get(item.id) ?? "canceled";
-        if (item.status === "canceled") item.percent = 0;
+        if (item.status === "canceled") {
+          item.percent = 0;
+          void discardDownloadStage(downloadParams);
+        }
         item.phase = undefined;
       } else if (res.status === "downloaded" && res.meta) {
         const m = res.meta;

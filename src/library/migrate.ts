@@ -3,7 +3,7 @@ import path from "node:path";
 import type { Config } from "../config/config";
 import type { Library } from "./library";
 import { SOURCE_LABELS, libId } from "./types";
-import { entryAt, inspectPathClaims } from "./file-safety";
+import { entryAt, PathClaimIndex } from "./file-safety";
 import { fileExists } from "./drift";
 import { ownerFromHandle } from "../sources/handle";
 import { sanitizeName } from "../ytdlp/args";
@@ -31,6 +31,16 @@ export async function migrateOwnerLayout(
 ): Promise<MigrateResult> {
   let backfilled = 0;
   let moved = 0;
+  let claimsVersion = library.getVersion();
+  let claims = new PathClaimIndex(library.all());
+  const currentClaims = (): PathClaimIndex => {
+    const version = library.getVersion();
+    if (version !== claimsVersion) {
+      claims = new PathClaimIndex(library.all());
+      claimsVersion = version;
+    }
+    return claims;
+  };
 
   for (const t of library.all()) {
     // Spotify collections are pasted links, not handles: never owner-scoped.
@@ -77,19 +87,27 @@ export async function migrateOwnerLayout(
       }
     };
 
-    // Inspect live shared/local claims before touching any path: migration runs
-    // before startup reconcile, so a file shared with a local row may not yet
-    // have preserveOriginal stamped on the downloaded row.
-    const claims = await inspectPathClaims(library.all(), t);
-    if (claims.protectedOrShared) {
-      await backfillOnly(false, Boolean(t.preserveOriginal || claims.sharedWithLocal));
+    // Don't drag an already-migrated track back to the canonical layout: respect
+    // wherever the user has since moved it (reconcile re-links moves instead).
+    // When local rows exist, preserve protection on any unflagged shared file
+    // without triggering O(N²) realpath scans on already-migrated libraries.
+    if (!needsMove) {
+      let preserve = Boolean(t.preserveOriginal);
+      if (!preserve) {
+        const idx = currentClaims();
+        if (idx.hasLocalRows) {
+          const info = await idx.inspect(t);
+          if (info.sharedWithLocal) preserve = true;
+        }
+      }
+      await backfillOnly(false, preserve);
       continue;
     }
 
-    // Don't drag an already-migrated track back to the canonical layout: respect
-    // wherever the user has since moved it (reconcile re-links moves instead).
-    if (!needsMove) {
-      await backfillOnly();
+    // Inspect live shared/local claims before touching any path on disk.
+    const initialClaims = await currentClaims().inspect(t, { checkAllRealpaths: true });
+    if (initialClaims.protectedOrShared) {
+      await backfillOnly(false, Boolean(t.preserveOriginal || initialClaims.sharedWithLocal));
       continue;
     }
 
@@ -126,7 +144,7 @@ export async function migrateOwnerLayout(
       // Recheck live claims immediately before relocating on disk.
       const liveNow = library.get(t.id);
       if (liveNow !== t) continue;
-      const liveClaims = await inspectPathClaims(library.all(), liveNow);
+      const liveClaims = await currentClaims().inspect(liveNow, { checkAllRealpaths: true });
       if (liveClaims.protectedOrShared) {
         await backfillOnly(false, Boolean(liveNow.preserveOriginal || liveClaims.sharedWithLocal));
         continue;
