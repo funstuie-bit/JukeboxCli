@@ -115,6 +115,65 @@ export class PathClaimIndex {
   }
 
   /**
+   * Incrementally update this index after the caller itself updates or moves a
+   * track, avoiding O(N²) full rebuilds during multi-file migrations.
+   */
+  replaceTrack(oldTrack: Track, newTrack: Track): void {
+    const removeFrom = (map: Map<string, { localCount: number; ids: Set<string> }>, key: string, t: Track) => {
+      const entry = map.get(key);
+      if (!entry || !entry.ids.delete(t.id)) return;
+      if (t.source === "local") entry.localCount = Math.max(0, entry.localCount - 1);
+      if (entry.ids.size === 0) map.delete(key);
+    };
+    const addTo = (map: Map<string, { localCount: number; ids: Set<string> }>, key: string, t: Track) => {
+      let entry = map.get(key);
+      if (!entry) {
+        entry = { localCount: 0, ids: new Set() };
+        map.set(key, entry);
+      }
+      if (!entry.ids.has(t.id)) {
+        entry.ids.add(t.id);
+        if (t.source === "local") entry.localCount++;
+      }
+    };
+
+    const oldKey = pathKey(oldTrack.filePath);
+    const newKey = pathKey(newTrack.filePath);
+    removeFrom(this.byKey, oldKey, oldTrack);
+    addTo(this.byKey, newKey, newTrack);
+
+    const moved = oldTrack.filePath !== newTrack.filePath;
+    if (moved) {
+      const oldRealPending = this.realCache.get(oldTrack.filePath);
+      this.realCache.delete(oldTrack.filePath);
+      this.realCache.delete(newTrack.filePath);
+      const updateRealMap = (promise?: Promise<Map<string, { localCount: number; ids: Set<string> }>>) => {
+        if (!promise) return;
+        void promise.then(async map => {
+          const oldRk = oldRealPending ? await oldRealPending : oldKey;
+          if (oldRk) removeFrom(map, oldRk, oldTrack);
+          addTo(map, newKey, newTrack);
+        });
+      };
+      updateRealMap(this.realpathsAllPromise);
+      updateRealMap(this.realpathsLocalPromise);
+    } else if (oldTrack.id !== newTrack.id) {
+      const updateId = (promise?: Promise<Map<string, { localCount: number; ids: Set<string> }>>) => {
+        if (!promise) return;
+        const cached = this.realCache.get(oldTrack.filePath);
+        void promise.then(async map => {
+          const rk = cached ? await cached : oldKey;
+          if (!rk) return;
+          removeFrom(map, rk, oldTrack);
+          addTo(map, rk, newTrack);
+        });
+      };
+      updateId(this.realpathsAllPromise);
+      updateId(this.realpathsLocalPromise);
+    }
+  }
+
+  /**
    * Inspect live claims for one track, resolving symlinks only when needed
    * (local tracks exist or the caller is about to move/rename the file).
    */

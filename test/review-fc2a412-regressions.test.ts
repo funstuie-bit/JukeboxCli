@@ -24,6 +24,7 @@ import { MAX_SESSION_TRACKS } from "../src/player/session";
 import { Playback } from "../src/player/playback";
 import { ffmpegReencodeSpec } from "../src/ytdlp/args";
 import { downloadTrack } from "../src/ytdlp/ytdlp";
+import { stageLocationFor, withStageLock } from "../src/ytdlp/stage";
 import * as binaries from "../src/bin/binaries";
 import * as ytdlpFetch from "../src/bin/ytdlp-fetch";
 
@@ -675,4 +676,139 @@ describe("Recheck-7812fae regressions: claim race, O(N) migration/enqueue, resum
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
   }, 30_000);
+});
+
+describe("Recheck-2ba8c30 regressions: stage locks, retargeted symlinks, lifecycle stages, move-safe keys, linear migration", () => {
+  it("serializes concurrent writers per stage directory and honors waiting aborts", async () => {
+    const dir = path.join(root, ".jukebox-stage-locktest");
+    let active = 0;
+    let maxActive = 0;
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>(r => { releaseFirst = r; });
+
+    const first = withStageLock(dir, async () => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await gate;
+      active--;
+      return "first";
+    });
+    const aborted = new AbortController();
+    const canceled = withStageLock(dir, async () => "never", aborted.signal);
+    aborted.abort();
+    await expect(canceled).rejects.toThrow("aborted");
+
+    const second = withStageLock(dir, async () => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      active--;
+      return "second";
+    });
+    releaseFirst();
+    expect(await Promise.all([first, second])).toEqual(["first", "second"]);
+    expect(maxActive).toBe(1);
+  });
+
+  it("detects a local symlink retargeted between title-repair requests without a library mutation", async () => {
+    const libraryDir = path.join(root, "alias-music");
+    const dir = path.join(libraryDir, "YouTube", "Set");
+    await fs.mkdir(dir, { recursive: true });
+    const userFile = path.join(dir, "user.mp3");
+    const bFile = path.join(dir, "B.mp3");
+    const cFile = path.join(dir, "C.mp3");
+    const colFile = path.join(dir, "Collision.mp3");
+    const alias = path.join(dir, "local.mp3");
+    await Promise.all([
+      fs.writeFile(userFile, "xyz"),
+      fs.writeFile(bFile, "abc"),
+      fs.writeFile(cFile, "xyz"),
+      fs.writeFile(colFile, "xyz"),
+    ]);
+    await fs.symlink(cFile, alias);
+
+    const lib = Library.empty();
+    const base = { source: "youtube" as const, addedAt: "2026-01-01", fileSize: 3 };
+    await lib.upsert({ ...base, id: "youtube:123", sourceTrackId: "123", title: "123", filePath: userFile });
+    await lib.upsert({ ...base, id: "youtube:456", sourceTrackId: "456", title: "456", filePath: bFile });
+    await lib.upsert({ id: "local:mine", source: "local", sourceTrackId: "mine", title: "Mine", filePath: alias, addedAt: "2026-01-01", fileSize: 3 });
+
+    const q = new DownloadQueue({ ...defaultConfig, libraryDir }, lib, 2, async () => { throw new Error("no network"); });
+    const runOne = async (id: string, title: string) => {
+      q.enqueue([{ source: "youtube", sourceLabel: "YouTube", track: { id, title, downloadUrl: "fixture" } }]);
+      await vi.waitFor(() => expect(q.activeCount).toBe(0), { timeout: 5000 });
+    };
+    try {
+      await runOne("123", "Collision");
+      const versionAfterCollision = lib.getVersion();
+      await fs.unlink(alias);
+      await fs.symlink(bFile, alias);
+      expect(lib.getVersion()).toBe(versionAfterCollision);
+
+      await runOne("456", "New title");
+    } finally {
+      q.suspend();
+    }
+
+    await reconcileLibrary(lib, new Map(), libraryDir);
+    await wipeDownloads(lib, lib.all(), libraryDir);
+    expect(await fs.readFile(alias, "utf8")).toBe("abc");
+  });
+
+  it("keeps the same stage folder name when libraryDir moves and removes paused stages on discard", async () => {
+    const oldRoot = path.join(root, "old-lib");
+    const newRoot = path.join(root, "new-lib");
+    const baseParams = {
+      url: "https://example.invalid/track.mp3",
+      sourceLabel: "Links",
+    };
+    const oldStage = stageLocationFor({ ...baseParams, config: { ...defaultConfig, libraryDir: oldRoot, audioFormat: "mp3" } }).stageDir;
+    const newStage = stageLocationFor({ ...baseParams, config: { ...defaultConfig, libraryDir: newRoot, audioFormat: "mp3" } }).stageDir;
+    expect(path.basename(oldStage)).toBe(path.basename(newStage));
+
+    // Paused item discarded via cancel / cancelAll / clearAll cleans up its staged partial.
+    for (const action of ["cancel", "cancelAll", "clearAll"] as const) {
+      const libDir = path.join(root, `discard-${action}`);
+      const cfg = { ...defaultConfig, libraryDir: libDir, audioFormat: "mp3" };
+      const stageDir = stageLocationFor({ ...baseParams, config: cfg }).stageDir;
+      await fs.mkdir(stageDir, { recursive: true });
+      await fs.writeFile(path.join(stageDir, "partial.mp3.part"), "part");
+
+      const q = new DownloadQueue(cfg, Library.empty(), 1, () => new Promise(() => {}));
+      q.enqueue([{ source: "link", sourceLabel: "Links", track: { id: "1", title: "T", downloadUrl: baseParams.url } }]);
+      const id = q.getItems()[0]!.id;
+      q.pause(id);
+      if (action === "cancel") q.cancel(id);
+      else if (action === "cancelAll") q.cancelAll();
+      else q.clearAll();
+      await vi.waitFor(async () => {
+        await expect(fs.stat(stageDir)).rejects.toMatchObject({ code: "ENOENT" });
+      }, { timeout: 3000 });
+      q.suspend();
+    }
+  });
+
+  it("scales linearly (1 realpath per file) during first-time owner migration", async () => {
+    const libraryDir = path.join(root, "linear-migrate");
+    const source = path.join(libraryDir, "YouTube", "Singles");
+    await fs.mkdir(source, { recursive: true });
+    const lib = Library.empty();
+    const n = 100;
+    const tracks: Track[] = Array.from({ length: n }, (_, i) => ({
+      id: `youtube:${i}`, source: "youtube", sourceTrackId: String(i),
+      title: `Song ${i}`, addedAt: "2026-01-01", fileSize: 3,
+      filePath: path.join(source, `Song ${i}.mp3`),
+    }));
+    await Promise.all(tracks.map(t => fs.writeFile(t.filePath, "abc")));
+    await lib.upsertMany(tracks);
+
+    const realpathSpy = vi.spyOn(fs, "realpath");
+    const first = await migrateOwnerLayout(lib, { ...defaultConfig, libraryDir, youtubeHandle: "alice" }, new Map());
+    expect(first).toEqual({ backfilled: n, moved: n });
+    expect(realpathSpy.mock.calls.length).toBeLessThanOrEqual(n + 5);
+
+    realpathSpy.mockClear();
+    const second = await migrateOwnerLayout(lib, { ...defaultConfig, libraryDir, youtubeHandle: "alice" }, new Map());
+    expect(second).toEqual({ backfilled: 0, moved: 0 });
+    expect(realpathSpy).not.toHaveBeenCalled();
+  });
 });

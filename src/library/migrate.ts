@@ -73,17 +73,24 @@ export async function migrateOwnerLayout(
         Boolean(t.pendingOwnerMove) !== pendingOwnerMove ||
         Boolean(t.preserveOriginal) !== Boolean(preserveOriginal)
       ) {
-        await library.upsert({
+        const updated = {
           ...t,
           id: newId,
           owner,
           preserveOriginal: preserveOriginal || undefined,
           pendingOwnerMove: pendingOwnerMove || undefined,
-        });
-      }
-      if (idChanged) {
-        await library.remove(t.id);
-        backfilled++;
+        };
+        await library.upsert(updated);
+        if (idChanged) {
+          await library.remove(t.id);
+          backfilled++;
+        }
+        // Keep the claim index in sync with our own mutation so later tracks
+        // do not trigger O(N²) full rebuilds.
+        if (claimsVersion === library.getVersion() - (idChanged ? 2 : 1)) {
+          claims.replaceTrack(t, updated);
+          claimsVersion = library.getVersion();
+        }
       }
     };
 
@@ -152,10 +159,15 @@ export async function migrateOwnerLayout(
       await fs.rename(t.filePath, canonical);
       existsCache?.set(t.filePath, false);
       existsCache?.set(canonical, true);
-      await library.upsert({ ...t, id: newId, owner, pendingOwnerMove: undefined, filePath: canonical });
+      const updated = { ...t, id: newId, owner, pendingOwnerMove: undefined, filePath: canonical };
+      await library.upsert(updated);
       if (idChanged) {
         await library.remove(t.id);
         backfilled++;
+      }
+      if (claimsVersion === library.getVersion() - (idChanged ? 2 : 1)) {
+        claims.replaceTrack(t, updated);
+        claimsVersion = library.getVersion();
       }
       moved++;
       // Best-effort tidy-up: a non-recursive rmdir only removes the old set

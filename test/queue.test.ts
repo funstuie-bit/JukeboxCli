@@ -187,7 +187,7 @@ describe("download queue dedupe", () => {
       }
       const batch = Array.from({ length: 5 }, () =>
         input(pick(2) ? "youtube" : "soundcloud", "id" + pick(20), "Title " + pick(20)));
-      const active = q.getItems().filter(i => ["pending", "downloading", "done", "skipped"].includes(i.status));
+      const active = q.getItems().filter(i => ["pending", "downloading", "paused", "done", "skipped"].includes(i.status));
       const ids = new Set(active.map(i => libId(i.source, i.track.id, i.track.owner)));
       const signatures = new Set(active.map(i => drift.trackSignature({ ...i.track, source: i.source })));
       const expected = [];
@@ -212,11 +212,10 @@ describe("download queue dedupe", () => {
     q.enqueue([input("youtube", "a"), song]);
     const id = q.getItems()[1]!.id;
     q.pause(id);
-    expect(q.enqueue([same]).added).toBe(1);
+    // Paused items stay queued so re-adding the same song cannot run two workers on one partial.
+    expect(q.enqueue([same]).added).toBe(0);
     q.resume(id);
     expect(q.enqueue([input("youtube", "b", "Changed")]).added).toBe(0);
-    q.cancel(q.getItems()[2]!.id);
-    expect(q.enqueue([same]).added).toBe(0);
     q.cancel(id);
     expect(q.enqueue([same]).added).toBe(1);
     q.cancelAll();
@@ -545,12 +544,15 @@ describe("download queue pause/resume", () => {
     expect(q.stats()).toMatchObject({ downloading: 1, pending: 9999 });
   });
 
-  it("rebuilds duplicate keys after both bulk transitions", () => {
+  it("keeps duplicate keys across pause/resume transitions and releases them on cancel", () => {
     const q = new DownloadQueue(defaultConfig, fakeLib, 1, () => new Promise(() => {}));
     const batch = ["a", "b", "c"].map(id => input("youtube", id));
     q.enqueue(batch);
     q.pauseAll();
-    expect(q.enqueue([batch[0]!, batch[1]!])).toMatchObject({ added: 1, skipped: 1 });
+    expect(q.enqueue([batch[0]!, batch[1]!])).toMatchObject({ added: 0, skipped: 2 });
+    const pausedB = q.getItems().find(i => i.track.id === "b")!;
+    q.cancel(pausedB.id);
+    expect(q.enqueue([batch[1]!])).toMatchObject({ added: 1, skipped: 0 });
     q.resumeAll();
     expect(q.enqueue([batch[2]!]).added).toBe(0);
   });
@@ -622,11 +624,14 @@ describe("download queue pause/resume", () => {
     const ready = Promise.withResolvers<void>();
     const q = new DownloadQueue(defaultConfig, fakeLib, 1);
     const pending = input("youtube", "b");
+    const extra = input("youtube", "c");
+    let dupAdded = -1;
     let added = 0;
     vi.mocked(downloadTrack).mockImplementationOnce(({ signal }) =>
       new Promise((_, reject) => {
         signal!.addEventListener("abort", () => {
-          added = q.enqueue([pending]).added;
+          dupAdded = q.enqueue([pending]).added;
+          added = q.enqueue([extra]).added;
           reject(new Error("connection reset by peer"));
         }, { once: true });
         ready.resolve();
@@ -635,9 +640,10 @@ describe("download queue pause/resume", () => {
     q.enqueue([input("youtube", "a"), pending]);
     await ready.promise;
     q.pauseAll();
+    expect(dupAdded).toBe(0);
     expect(added).toBe(1);
     await vi.waitFor(() => expect(q.stats()).toMatchObject({ paused: 2, downloading: 1, failed: 0 }));
-    expect(q.enqueue([pending]).added).toBe(0);
+    expect(q.enqueue([extra]).added).toBe(0);
   });
 
   it("honours a fast resume only after the previous worker releases its slot", async () => {
@@ -696,12 +702,14 @@ describe("download queue rate limiting", () => {
     expect(q.enqueue([input("youtube", "reset", "Retitled")]).added).toBe(0);
   });
 
-  it("releases active and pending keys on a platform throttle", async () => {
+  it("keeps paused keys deduplicated on a platform throttle until canceled", async () => {
     vi.mocked(downloadTrack).mockResolvedValueOnce({ status: "ratelimited" });
     const q = new DownloadQueue(defaultConfig, fakeLib, 1);
     const batch = [input("youtube", "a"), input("youtube", "b")];
     q.enqueue(batch);
     await vi.waitFor(() => expect(q.stats().paused).toBe(2));
+    expect(q.enqueue(batch).added).toBe(0);
+    q.cancelAll();
     expect(q.enqueue(batch).added).toBe(2);
   });
 

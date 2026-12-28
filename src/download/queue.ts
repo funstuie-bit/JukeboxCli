@@ -18,7 +18,7 @@ import {
   type DownloadParams,
   type DownloadResult,
 } from "../ytdlp/ytdlp";
-import { discardDownloadStage } from "../ytdlp/stage";
+import { discardDownloadStage, discardStageDir, stageLocationFor, type StageTarget } from "../ytdlp/stage";
 import { renameTrack } from "../library/rename";
 import type { DownloadProgress } from "../ytdlp/progress";
 import { resolveSpotifyDownloadUrl } from "../sources/spotify/resolve";
@@ -529,10 +529,12 @@ export class DownloadQueue extends EventEmitter {
   /** Empty the entire queue: abort in-flight downloads and drop every item. */
   clearAll(): void {
     this.gatherController?.abort();
+    const discarded = this.items;
     for (const c of this.controllers.values()) c.abort();
     this.controllers.clear();
     this.pausing.clear();
     this.items = [];
+    this.discardStagesFor(discarded);
     this.queuedKeys = undefined;
     this.clearedDone = 0;
     this.clearedSkipped = 0;
@@ -688,6 +690,66 @@ export class DownloadQueue extends EventEmitter {
   private pathClaims?: PathClaimIndex;
   private pathClaimsVersion = -1;
   private readonly pathLocks = new Map<string, Promise<void>>();
+  private readonly itemStageDirs = new Map<string, Set<string>>();
+
+  /** Build default stage parameters for an item using the current config. */
+  private stageTargetFor(item: QueueItem, url = item.track.downloadUrl): Omit<DownloadParams, "signal"> {
+    const isSpotify = item.source === "spotify";
+    return {
+      url,
+      config: this.config,
+      sourceLabel: item.sourceLabel,
+      fixedStem: isSpotify
+        ? `${item.track.artist ?? "Unknown Artist"} - ${item.track.title}`
+        : undefined,
+      playlistName: isSpotify
+        ? (item.track.playlistTitle ?? "Spotify")
+        : item.track.playlistTitle,
+      owner: item.track.owner,
+    };
+  }
+
+  /** Record a staging directory touched by an item so later discard cleans it up. */
+  private rememberStage(item: QueueItem, params: StageTarget): void {
+    const dir = stageLocationFor(params).stageDir;
+    let dirs = this.itemStageDirs.get(item.id);
+    if (!dirs) {
+      dirs = new Set();
+      this.itemStageDirs.set(item.id, dirs);
+    }
+    dirs.add(dir);
+  }
+
+  /** Collect all stage directories currently referenced by retained active/paused items. */
+  private activeStageDirs(): Set<string> {
+    const keep = new Set<string>();
+    for (const item of this.items) {
+      if (item.status !== "pending" && item.status !== "downloading" && item.status !== "paused") continue;
+      keep.add(stageLocationFor(this.stageTargetFor(item)).stageDir);
+      const recorded = this.itemStageDirs.get(item.id);
+      if (recorded) for (const dir of recorded) keep.add(dir);
+    }
+    return keep;
+  }
+
+  /** Remove partial staging folders for explicitly discarded items unless another item shares them. */
+  private discardStagesFor(discarded: readonly QueueItem[]): void {
+    if (!discarded.length) return;
+    const keep = this.activeStageDirs();
+    const toRemove = new Set<string>();
+    for (const item of discarded) {
+      const currentDir = stageLocationFor(this.stageTargetFor(item)).stageDir;
+      if (!keep.has(currentDir)) toRemove.add(currentDir);
+      const recorded = this.itemStageDirs.get(item.id);
+      if (recorded) {
+        for (const dir of recorded) {
+          if (!keep.has(dir)) toRemove.add(dir);
+        }
+      }
+      this.itemStageDirs.delete(item.id);
+    }
+    for (const dir of toRemove) void discardStageDir(dir);
+  }
 
   /** Cached per-library-version claim index for O(1) duplicate/shared path checks. */
   private claimIndex(): PathClaimIndex {
@@ -838,15 +900,15 @@ export class DownloadQueue extends EventEmitter {
       }
       if (signal.aborted || needsTitleHeal(title)) return false;
 
-      // Verify live claims against the current library version; retry if
-      // another worker mutated the index (e.g. materialized a local playlist
-      // copy at this path) while async realpath checks were in flight.
+      // Verify live claims with fresh realpath resolution (catches symlinks
+      // retargeted on disk between requests even when library.getVersion() is
+      // unchanged) and retry if another worker mutates the index mid-check.
       let verified: Track | undefined;
       for (let attempt = 0; attempt < 5; attempt++) {
         const versionBefore = this.library.getVersion?.() ?? 0;
         const live = this.library.get(id);
         if (!live || live.preserveOriginal || !needsTitleHeal(live.title)) return false;
-        const liveClaims = await this.claimIndex().inspect(live, { checkAllRealpaths: true });
+        const liveClaims = await new PathClaimIndex(this.library.all()).inspect(live, { checkAllRealpaths: true });
         if (liveClaims.protectedOrShared) {
           if (liveClaims.sharedWithLocal && !live.preserveOriginal) {
             const cur = this.library.get(id);
@@ -933,12 +995,15 @@ export class DownloadQueue extends EventEmitter {
     this.stopped = true;
     // Stop the UI's in-flight playlist enumeration from re-feeding the queue.
     this.gatherController?.abort();
+    const discarded: QueueItem[] = [];
     for (const item of this.items) {
       if (item.status === "pending" || item.status === "paused") {
         item.status = "canceled";
         item.percent = 0;
+        discarded.push(item);
       }
     }
+    this.discardStagesFor(discarded);
     // A gather abort listener can synchronously enqueue a batch. Invalidate
     // after marking rows canceled so that listener cannot leave stale keys.
     this.queuedKeys = undefined;
@@ -958,6 +1023,7 @@ export class DownloadQueue extends EventEmitter {
     if (!item) return;
     if (item.status === "pending" || item.status === "paused") {
       item.status = "canceled";
+      this.discardStagesFor([item]);
       this.queuedKeys = undefined;
       this.emit("update");
       this.scheduleSave();
@@ -1016,6 +1082,7 @@ export class DownloadQueue extends EventEmitter {
       if (
         i.status === "pending" ||
         i.status === "downloading" ||
+        i.status === "paused" ||
         i.status === "done" ||
         i.status === "skipped"
       ) {
@@ -1314,18 +1381,10 @@ export class DownloadQueue extends EventEmitter {
 
     try {
       const downloadParams: DownloadParams = {
-        url,
-        config: this.config,
-        sourceLabel: item.sourceLabel,
-        fixedStem: isSpotify
-          ? `${item.track.artist ?? "Unknown Artist"} - ${item.track.title}`
-          : undefined,
-        playlistName: isSpotify
-          ? (item.track.playlistTitle ?? "Spotify")
-          : item.track.playlistTitle,
-        owner: item.track.owner,
+        ...this.stageTargetFor(item, url),
         signal: controller.signal,
       };
+      this.rememberStage(item, downloadParams);
       const res = await this.downloadWithRetry(
         downloadParams,
         controller.signal,
@@ -1360,13 +1419,17 @@ export class DownloadQueue extends EventEmitter {
         this.onRateLimited(RATE_LIMITED);
       } else if (res.status === "canceled") {
         // Distinguish a pause/suspend (keep staged .part, resumable) from a real cancel.
-        item.status = this.pausing.get(item.id) ?? "canceled";
+        item.status = this.suspended ? "paused" : (this.pausing.get(item.id) ?? "canceled");
         if (item.status === "canceled") {
           item.percent = 0;
-          void discardDownloadStage(downloadParams);
+          const keep = this.activeStageDirs();
+          const dir = stageLocationFor(downloadParams).stageDir;
+          if (!keep.has(dir)) void discardDownloadStage(downloadParams);
+          this.discardStagesFor([item]);
         }
         item.phase = undefined;
       } else if (res.status === "downloaded" && res.meta) {
+        this.itemStageDirs.delete(item.id);
         const m = res.meta;
         // Never index a song the player can't open: if the reported file isn't
         // actually on disk, surface it as a failure instead of a dead row. The

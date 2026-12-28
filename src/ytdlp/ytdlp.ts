@@ -21,7 +21,7 @@ import {
 } from "./args";
 import { publishExclusive, sameContents } from "../library/file-safety";
 import { parseProgress, type DownloadProgress } from "./progress";
-import { stageLocationFor } from "./stage";
+import { stageLocationFor, withStageLock } from "./stage";
 export { discardDownloadStage } from "./stage";
 
 const META_FIELDS = [
@@ -244,14 +244,42 @@ export async function downloadTrack(
   const { url, config, sourceLabel, fixedStem, playlistName, owner } = params;
 
   // Stage every download and post-process inside a deterministic job-owned
-  // directory so yt-dlp and forced re-encoding can never reuse, retag, or
-  // overwrite an unrelated destination file while paused/retried jobs still
-  // resume from their .part file.
+  // directory protected by a per-stage lock so concurrent jobs can never append
+  // to the same .part file while paused/retried jobs still resume cleanly.
   const { destBase, stageDir, custom } = stageLocationFor(params);
-  await fs.mkdir(stageDir, { recursive: true });
-  let cleanupStage = false;
-
+  let outcome: DownloadResult;
   try {
+    outcome = await withStageLock(stageDir, async () => {
+      if (params.signal?.aborted) return { status: "canceled" } as DownloadResult;
+      await fs.mkdir(stageDir, { recursive: true });
+      let cleanupStage = false;
+      try {
+        return await runStagedDownload(params, destBase, stageDir, custom, onProgress, () => {
+          cleanupStage = true;
+        });
+      } finally {
+        if (cleanupStage) {
+          await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+    }, params.signal);
+  } catch (error) {
+    if (params.signal?.aborted) return { status: "canceled" };
+    throw error;
+  }
+  return outcome;
+}
+
+async function runStagedDownload(
+  params: DownloadParams,
+  destBase: string,
+  stageDir: string,
+  custom: { destBase: string; relTpl: string } | undefined,
+  onProgress: ((p: DownloadProgress) => void) | undefined,
+  markCleanup: () => void,
+): Promise<DownloadResult> {
+  const { url, config, sourceLabel, fixedStem, playlistName, owner } = params;
+  {
     const outTpl = custom
       ? path.join(stageDir, custom.relTpl)
       : fixedStem
@@ -360,7 +388,7 @@ export async function downloadTrack(
     }
     // yt-dlp uses 101 for a break-match-filter rejection, even in quiet mode.
     if (result.exitCode === 101 || rejectedLive) {
-      cleanupStage = true;
+      markCleanup();
       throw new Error(LIVE_DOWNLOAD_ERROR);
     }
     if (result.exitCode !== 0) {
@@ -408,7 +436,7 @@ export async function downloadTrack(
         const finalPath = path.join(destBase, rel);
         try {
           const pub = await publishStagedDownload(stagedReal, finalPath, meta.id, params.signal);
-          cleanupStage = true;
+          markCleanup();
           if (pub.status === "already") {
             onProgress?.({ status: "done", percent: 100 });
             return { status: "already" };
@@ -419,17 +447,13 @@ export async function downloadTrack(
           throw error;
         }
       } else {
-        cleanupStage = true;
+        markCleanup();
       }
       onProgress?.({ status: "done", percent: 100 });
       return { status: "downloaded", meta };
     }
     if (metadataReceived) throw new Error("Invalid yt-dlp download metadata");
-    cleanupStage = true;
+    markCleanup();
     return { status: "already" };
-  } finally {
-    if (cleanupStage) {
-      await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
-    }
   }
 }

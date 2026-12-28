@@ -40,7 +40,8 @@ export function splitOutputTemplate(template: string): { destBase: string; relTp
   return { destBase: process.cwd(), relTpl: expanded };
 }
 
-/** Deterministic per-job staging location so paused/retried downloads resume from .part. */
+/** Deterministic per-job staging location so paused/retried downloads resume from .part
+ *  even after the music folder is moved to a new root. */
 export function stageLocationFor(params: StageTarget): {
   destBase: string;
   stageDir: string;
@@ -49,10 +50,10 @@ export function stageLocationFor(params: StageTarget): {
   const { url, config, sourceLabel, fixedStem, playlistName, owner } = params;
   const custom = config.outputTemplate ? splitOutputTemplate(config.outputTemplate) : undefined;
   const destBase = custom ? custom.destBase : path.resolve(config.libraryDir);
+  // Intentionally omit destBase so moving libraryDir keeps the same stage folder name.
   const key = createHash("sha256")
     .update(JSON.stringify([
       url,
-      destBase,
       sourceLabel,
       fixedStem ?? "",
       playlistName ?? "",
@@ -71,8 +72,56 @@ export function stageLocationFor(params: StageTarget): {
   };
 }
 
+const stageLocks = new Map<string, Promise<void>>();
+
+/**
+ * Enforce at most one writer per staging directory across download, re-encode,
+ * exclusive publication, and explicit discard cleanup.
+ */
+export async function withStageLock<T>(
+  stageDir: string,
+  fn: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const key = path.resolve(stageDir).normalize().toLowerCase();
+  const prev = stageLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>(r => { release = r; });
+  const tail = prev.catch(() => {}).then(() => next);
+  stageLocks.set(key, tail);
+  try {
+    if (signal) {
+      if (signal.aborted) throw new Error("aborted");
+      let onAbort!: () => void;
+      const aborted = new Promise<never>((_, reject) => {
+        onAbort = () => reject(new Error("aborted"));
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+      try {
+        await Promise.race([prev.catch(() => {}), aborted]);
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+      }
+      if (signal.aborted) throw new Error("aborted");
+    } else {
+      await prev.catch(() => {});
+    }
+    return await fn();
+  } finally {
+    release();
+    if (stageLocks.get(key) === tail) stageLocks.delete(key);
+  }
+}
+
 /** Remove any retained partial staging directory for an explicitly discarded download. */
 export async function discardDownloadStage(params: StageTarget): Promise<void> {
   const { stageDir } = stageLocationFor(params);
-  await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+  await discardStageDir(stageDir);
+}
+
+/** Remove a specific staging directory once no writer holds it. */
+export async function discardStageDir(stageDir: string): Promise<void> {
+  await withStageLock(stageDir, async () => {
+    await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+  });
 }
