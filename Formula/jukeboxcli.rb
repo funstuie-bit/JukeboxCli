@@ -3,7 +3,7 @@ class Jukeboxcli < Formula
   homepage "https://github.com/funstuie-bit/JukeboxCli"
   url "https://github.com/funstuie-bit/JukeboxCli.git",
       tag: "v2.0.3",
-      revision: "96f2f2bdf2ef36fda6af0c31401be12261b536d4"
+      revision: "8926b80180398650888d45417f539b38ced73082"
   version "2.0.3"
   license "MIT"
 
