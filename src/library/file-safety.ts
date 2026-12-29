@@ -34,6 +34,21 @@ export async function entryAt(file: string): Promise<Stats | undefined> {
 
 const pathKey = (file: string) => path.resolve(file).normalize().toLowerCase();
 
+type RealKeyOutcome =
+  | { status: "ok"; key: string }
+  | { status: "missing" }
+  | { status: "error" };
+
+async function resolveRealKey(file: string): Promise<RealKeyOutcome> {
+  try {
+    return { status: "ok", key: pathKey(await fs.realpath(file)) };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return { status: "missing" };
+    return { status: "error" };
+  }
+}
+
 /**
  * Reusable O(1) lookup index of path claims across a library snapshot.
  * Resolves symlinks lazily and caches realpath calls so startup migration
@@ -42,11 +57,18 @@ const pathKey = (file: string) => path.resolve(file).normalize().toLowerCase();
 export class PathClaimIndex {
   private readonly byKey = new Map<string, { localCount: number; ids: Set<string> }>();
   private readonly localTracks: Track[] = [];
-  private readonly unresolvedTracks = new Map<string, Track>();
+  /** Tracks verified as symlinks via lstat — the only paths whose realpath can
+   *  change when an owner folder is created or a link is retargeted. */
+  private readonly symlinkTracks = new Map<string, Track>();
+  /** Tracks whose lstat or realpath hit a non-ENOENT I/O error. */
+  private readonly erroredTracks = new Map<string, Track>();
+  /** Parent directories of regular local tracks, so an external unlink+symlink
+   *  replacement of a regular local file is still detected in O(dirs) stat calls. */
+  private readonly localParentDirs = new Map<string, { mtimeMs: number; ctimeMs: number; tracks: Track[] }>();
   private readonly trackRealKey = new Map<string, string>();
   private realpathsLocalPromise?: Promise<Map<string, { localCount: number; ids: Set<string> }>>;
   private realpathsAllPromise?: Promise<Map<string, { localCount: number; ids: Set<string> }>>;
-  private readonly realCache = new Map<string, Promise<string | undefined>>();
+  private readonly realCache = new Map<string, Promise<RealKeyOutcome>>();
 
   constructor(private readonly rows: readonly Track[]) {
     for (const row of rows) {
@@ -81,10 +103,10 @@ export class PathClaimIndex {
     return { shared: otherCount > 0, sharedWithLocal: otherLocal > 0 };
   }
 
-  private cachedRealKey(file: string): Promise<string | undefined> {
+  private cachedRealKey(file: string): Promise<RealKeyOutcome> {
     let pending = this.realCache.get(file);
     if (!pending) {
-      pending = fs.realpath(file).then(real => pathKey(real), () => undefined);
+      pending = resolveRealKey(file);
       this.realCache.set(file, pending);
     }
     return pending;
@@ -117,6 +139,21 @@ export class PathClaimIndex {
     }
   }
 
+  private async recordLocalParentDir(row: Track): Promise<void> {
+    const parent = path.dirname(row.filePath);
+    let entry = this.localParentDirs.get(parent);
+    if (!entry) {
+      const stat = await fs.stat(parent).catch(() => undefined);
+      entry = {
+        mtimeMs: stat?.mtimeMs ?? -1,
+        ctimeMs: stat?.ctimeMs ?? -1,
+        tracks: [],
+      };
+      this.localParentDirs.set(parent, entry);
+    }
+    entry.tracks.push(row);
+  }
+
   private ensureRealpaths(mode: "local" | "all"): Promise<Map<string, { localCount: number; ids: Set<string> }>> {
     if (this.realpathsAllPromise) return this.realpathsAllPromise;
     if (mode === "local" && this.realpathsLocalPromise) return this.realpathsLocalPromise;
@@ -124,15 +161,29 @@ export class PathClaimIndex {
     const built = (async () => {
       const map = new Map<string, { localCount: number; ids: Set<string> }>();
       for (const row of list) {
-        const rk = await this.cachedRealKey(row.filePath);
-        if (!rk) {
-          this.unresolvedTracks.set(row.id, row);
-          this.trackRealKey.delete(row.id);
-          continue;
+        let isSymlink = false;
+        try {
+          const st = await fs.lstat(row.filePath);
+          isSymlink = st.isSymbolicLink();
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code !== "ENOENT" && code !== "ENOTDIR") {
+            this.erroredTracks.set(row.id, row);
+          }
         }
-        this.unresolvedTracks.delete(row.id);
-        this.trackRealKey.set(row.id, rk);
-        PathClaimIndex.addTo(map, rk, row);
+        if (isSymlink) {
+          this.symlinkTracks.set(row.id, row);
+        } else if (row.source === "local") {
+          await this.recordLocalParentDir(row);
+        }
+        const outcome = await this.cachedRealKey(row.filePath);
+        if (outcome.status === "ok") {
+          this.erroredTracks.delete(row.id);
+          this.trackRealKey.set(row.id, outcome.key);
+          PathClaimIndex.addTo(map, outcome.key, row);
+        } else if (outcome.status === "error") {
+          this.erroredTracks.set(row.id, row);
+        }
       }
       return map;
     })();
@@ -142,34 +193,66 @@ export class PathClaimIndex {
   }
 
   /**
-   * Re-resolve local tracks and any previously unresolved paths so symlinks
-   * retargeted externally or newly activated by creating an owner directory
-   * are detected before relocating a file. Libraries with no local rows and no
-   * failed resolutions take the zero-lookup fast path.
+   * Re-resolve only paths that could plausibly have changed: symlinks,
+   * previously errored paths, and regular local tracks whose parent directory
+   * changed since the snapshot. Keeps the last known protection intact on
+   * transient I/O errors (EIO/EACCES) and flags uncertainty so destructive
+   * moves defer safely.
    */
   private async refreshDynamicRealpaths(
     byRealKey: Map<string, { localCount: number; ids: Set<string> }>,
-  ): Promise<void> {
-    if (this.localTracks.length === 0 && this.unresolvedTracks.size === 0) return;
+  ): Promise<boolean> {
     const candidates = new Map<string, Track>();
-    for (const t of this.localTracks) candidates.set(t.id, t);
-    for (const [id, t] of this.unresolvedTracks) candidates.set(id, t);
-    for (const row of candidates.values()) {
-      const freshRk = await fs.realpath(row.filePath).then(real => pathKey(real), () => undefined);
-      this.realCache.set(row.filePath, Promise.resolve(freshRk));
-      const oldRk = this.trackRealKey.get(row.id);
-      if (oldRk && oldRk !== freshRk) {
-        PathClaimIndex.removeFrom(byRealKey, oldRk, row);
-        this.trackRealKey.delete(row.id);
-      }
-      if (freshRk) {
-        this.unresolvedTracks.delete(row.id);
-        this.trackRealKey.set(row.id, freshRk);
-        PathClaimIndex.addTo(byRealKey, freshRk, row);
-      } else {
-        this.unresolvedTracks.set(row.id, row);
+    for (const [id, t] of this.symlinkTracks) candidates.set(id, t);
+    for (const [id, t] of this.erroredTracks) candidates.set(id, t);
+
+    // Check parent dir timestamps of regular local rows (typically 1 stat call
+    // for all local rows in a folder; 0 realpath calls when unchanged).
+    for (const [dir, info] of this.localParentDirs) {
+      try {
+        const st = await fs.stat(dir);
+        if (st.mtimeMs !== info.mtimeMs || st.ctimeMs !== info.ctimeMs) {
+          info.mtimeMs = st.mtimeMs;
+          info.ctimeMs = st.ctimeMs;
+          for (const t of info.tracks) candidates.set(t.id, t);
+        }
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") {
+          return true;
+        }
       }
     }
+
+    if (candidates.size === 0) return false;
+    let uncertain = false;
+    for (const row of candidates.values()) {
+      const outcome = await resolveRealKey(row.filePath);
+      if (outcome.status === "error") {
+        // Temporary I/O failure: NEVER drop an existing claim; mark uncertain
+        // so destructive moves defer until ownership can be verified.
+        this.erroredTracks.set(row.id, row);
+        uncertain = true;
+        continue;
+      }
+      this.erroredTracks.delete(row.id);
+      this.realCache.set(row.filePath, Promise.resolve(outcome));
+      const oldRk = this.trackRealKey.get(row.id);
+      if (outcome.status === "ok") {
+        if (oldRk && oldRk !== outcome.key) {
+          PathClaimIndex.removeFrom(byRealKey, oldRk, row);
+        }
+        this.trackRealKey.set(row.id, outcome.key);
+        PathClaimIndex.addTo(byRealKey, outcome.key, row);
+      } else {
+        // Confirmed ENOENT / ENOTDIR (dangling link or deleted path).
+        if (oldRk) {
+          PathClaimIndex.removeFrom(byRealKey, oldRk, row);
+          this.trackRealKey.delete(row.id);
+        }
+      }
+    }
+    return uncertain;
   }
 
   /**
@@ -181,7 +264,8 @@ export class PathClaimIndex {
     const newKey = pathKey(newTrack.filePath);
     PathClaimIndex.removeFrom(this.byKey, oldKey, oldTrack);
     PathClaimIndex.addTo(this.byKey, newKey, newTrack);
-    this.unresolvedTracks.delete(oldTrack.id);
+    this.erroredTracks.delete(oldTrack.id);
+    this.symlinkTracks.delete(oldTrack.id);
 
     const moved = oldTrack.filePath !== newTrack.filePath;
     if (moved) {
@@ -191,7 +275,8 @@ export class PathClaimIndex {
       const chainMove = (promise?: Promise<Map<string, { localCount: number; ids: Set<string> }>>) => {
         if (!promise) return undefined;
         return promise.then(async map => {
-          const oldRk = this.trackRealKey.get(oldTrack.id) ?? (oldRealPending ? await oldRealPending : oldKey);
+          const prevResolved = oldRealPending ? await oldRealPending : undefined;
+          const oldRk = this.trackRealKey.get(oldTrack.id) ?? (prevResolved?.status === "ok" ? prevResolved.key : oldKey);
           if (oldRk) PathClaimIndex.removeFrom(map, oldRk, oldTrack);
           this.trackRealKey.delete(oldTrack.id);
           PathClaimIndex.addTo(map, newKey, newTrack);
@@ -206,7 +291,8 @@ export class PathClaimIndex {
       const chainId = (promise?: Promise<Map<string, { localCount: number; ids: Set<string> }>>) => {
         if (!promise) return undefined;
         return promise.then(async map => {
-          const rk = this.trackRealKey.get(oldTrack.id) ?? (cached ? await cached : oldKey);
+          const prevResolved = cached ? await cached : undefined;
+          const rk = this.trackRealKey.get(oldTrack.id) ?? (prevResolved?.status === "ok" ? prevResolved.key : oldKey);
           if (!rk) return map;
           PathClaimIndex.removeFrom(map, rk, oldTrack);
           this.trackRealKey.delete(oldTrack.id);
@@ -227,20 +313,24 @@ export class PathClaimIndex {
   async inspect(
     track: Track,
     options: { checkAllRealpaths?: boolean; refreshAliases?: boolean } = {},
-  ): Promise<{ protectedOrShared: boolean; sharedWithLocal: boolean }> {
+  ): Promise<{ protectedOrShared: boolean; sharedWithLocal: boolean; uncertain?: boolean }> {
     if (track.source === "local") return { protectedOrShared: true, sharedWithLocal: true };
     const sync = this.hasOtherClaimSync(track);
     if (sync.sharedWithLocal) {
       return { protectedOrShared: true, sharedWithLocal: true };
     }
     let shared = sync.shared;
+    let uncertain = false;
     if (this.localTracks.length > 0 || options.checkAllRealpaths) {
       const byRealKey = await this.ensureRealpaths(options.checkAllRealpaths ? "all" : "local");
+      if (this.erroredTracks.size > 0) uncertain = true;
       if (options.refreshAliases) {
-        await this.refreshDynamicRealpaths(byRealKey);
+        if (await this.refreshDynamicRealpaths(byRealKey)) uncertain = true;
       }
       const targetKey = pathKey(track.filePath);
-      const targetRealKey = await this.cachedRealKey(track.filePath);
+      const targetOutcome = await this.cachedRealKey(track.filePath);
+      if (targetOutcome.status === "error") uncertain = true;
+      const targetRealKey = targetOutcome.status === "ok" ? targetOutcome.key : undefined;
       const keys = targetRealKey && targetRealKey !== targetKey ? [targetKey, targetRealKey] : [targetKey];
       for (const k of keys) {
         const direct = this.byKey.get(k);
@@ -262,8 +352,9 @@ export class PathClaimIndex {
       }
     }
     return {
-      protectedOrShared: Boolean(track.preserveOriginal) || shared,
+      protectedOrShared: Boolean(track.preserveOriginal) || shared || uncertain,
       sharedWithLocal: false,
+      ...(uncertain ? { uncertain: true } : {}),
     };
   }
 }

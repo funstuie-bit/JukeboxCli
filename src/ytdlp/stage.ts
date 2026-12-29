@@ -84,10 +84,52 @@ export function stageLocationFor(params: StageTarget): {
 
 const stageLocks = new Map<string, Promise<void>>();
 const heldLockTokens = new Set<string>();
+let stageMoveSeq = 0;
+const movedStageDirs = new Map<string, { to: string; seq: number }>();
+const MAX_MOVED_STAGE_RECORDS = 1024;
 const LOCK_POLL_MS = 40;
 const LOCK_HEARTBEAT_MS = 10_000;
-const LOCK_STALE_MS = 60_000;
 const LOCK_CREATE_GRACE_MS = 5_000;
+
+function stagePathKey(p: string): string {
+  return path.resolve(p).normalize().toLowerCase();
+}
+
+/** Monotonic sequence counter for stage move ordering so earlier moves never
+ *  redirect a stage directory created or restored after that move. */
+export function currentStageMoveSeq(): number {
+  return stageMoveSeq;
+}
+
+/** Record a confirmed move of a staging directory by moveLibraryDir so
+ *  cancellation cleans up the moved partial without touching skipped conflicts. */
+export function recordStageMove(fromStageDir: string, toStageDir: string): void {
+  const fromKey = stagePathKey(fromStageDir);
+  const toResolved = path.resolve(toStageDir);
+  if (fromKey === stagePathKey(toResolved)) return;
+  if (movedStageDirs.size >= MAX_MOVED_STAGE_RECORDS) {
+    const oldest = movedStageDirs.keys().next().value;
+    if (oldest !== undefined) movedStageDirs.delete(oldest);
+  }
+  movedStageDirs.set(fromKey, { to: toResolved, seq: ++stageMoveSeq });
+}
+
+/** Follow any confirmed moveLibraryDir relocations recorded after `sinceSeq`. */
+export function resolveMovedStageDir(stageDir: string, sinceSeq = 0): string {
+  let current = path.resolve(stageDir);
+  let cursorSeq = sinceSeq;
+  const seen = new Set<string>();
+  for (let hops = 0; hops < 16; hops++) {
+    const key = stagePathKey(current);
+    if (seen.has(key)) break;
+    seen.add(key);
+    const next = movedStageDirs.get(key);
+    if (!next || next.seq <= cursorSeq) break;
+    current = next.to;
+    cursorSeq = next.seq;
+  }
+  return current;
+}
 
 function isProcessAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -127,7 +169,7 @@ async function abortableWait(ms: number, signal?: AbortSignal): Promise<void> {
 async function tryBreakStaleLock(lockPath: string): Promise<boolean> {
   let stat;
   try {
-    stat = await fs.stat(lockPath);
+    stat = await fs.lstat(lockPath);
   } catch {
     return true;
   }
@@ -146,20 +188,38 @@ async function tryBreakStaleLock(lockPath: string): Promise<boolean> {
   }
   const pid = typeof parsed?.pid === "number" ? parsed.pid : -1;
   const token = typeof parsed?.token === "string" ? parsed.token : "";
+  // Never break a lock held by a verified live process, even if its heartbeat
+  // was delayed (e.g. system sleep or event-loop stall).
   const stale =
     (pid > 0 && pid === process.pid && (!token || !heldLockTokens.has(token)) && age >= 100) ||
     (pid > 0 && pid !== process.pid && !isProcessAlive(pid)) ||
-    (pid <= 0 && age >= LOCK_CREATE_GRACE_MS) ||
-    age >= LOCK_STALE_MS;
+    (pid <= 0 && age >= LOCK_CREATE_GRACE_MS);
   if (!stale) return false;
   // Re-verify the lock inode wasn't already rotated before unlinking.
   try {
-    const again = await fs.stat(lockPath);
-    if (again.ino !== stat.ino || again.mtimeMs !== stat.mtimeMs) return false;
+    const again = await fs.lstat(lockPath);
+    if (again.dev !== stat.dev || again.ino !== stat.ino || again.mtimeMs !== stat.mtimeMs) return false;
     await fs.unlink(lockPath);
     return true;
   } catch {
     return true;
+  }
+}
+
+async function isSameOwnedLock(
+  lockPath: string,
+  ownerDev: number,
+  ownerIno: number,
+  token: string,
+): Promise<boolean> {
+  try {
+    const stat = await fs.lstat(lockPath);
+    if (stat.dev !== ownerDev || stat.ino !== ownerIno) return false;
+    const raw = await fs.readFile(lockPath, "utf8");
+    const parsed = JSON.parse(raw) as { pid?: unknown; token?: unknown };
+    return parsed.pid === process.pid && parsed.token === token;
+  } catch {
+    return false;
   }
 }
 
@@ -171,20 +231,37 @@ async function acquireFileLock(lockPath: string, signal?: AbortSignal): Promise<
     try {
       const handle = await fs.open(lockPath, "wx");
       heldLockTokens.add(token);
+      let ownerDev = -1;
+      let ownerIno = -1;
       try {
         await handle.writeFile(JSON.stringify({ pid: process.pid, token, createdAt: Date.now() }), "utf8");
+        const stat = await handle.stat();
+        ownerDev = stat.dev;
+        ownerIno = stat.ino;
       } finally {
         await handle.close().catch(() => {});
       }
+      let released = false;
       const heartbeat = setInterval(() => {
-        const now = new Date();
-        void fs.utimes(lockPath, now, now).catch(() => {});
+        if (released) return;
+        void (async () => {
+          if (released) return;
+          if (!(await isSameOwnedLock(lockPath, ownerDev, ownerIno, token))) {
+            clearInterval(heartbeat);
+            return;
+          }
+          const now = new Date();
+          await fs.utimes(lockPath, now, now).catch(() => {});
+        })();
       }, LOCK_HEARTBEAT_MS);
       heartbeat.unref?.();
       return async () => {
+        released = true;
         clearInterval(heartbeat);
         heldLockTokens.delete(token);
-        await fs.unlink(lockPath).catch(() => {});
+        if (await isSameOwnedLock(lockPath, ownerDev, ownerIno, token)) {
+          await fs.unlink(lockPath).catch(() => {});
+        }
       };
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;

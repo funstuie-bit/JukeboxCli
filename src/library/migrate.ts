@@ -64,21 +64,33 @@ export async function migrateOwnerLayout(
     // dropping the track from the index with its file orphaned on disk.
     const newId = libId(t.source, t.sourceTrackId, owner);
     const idChanged = newId !== t.id;
+    const sameIndexedFile = async (a: string, b: string): Promise<boolean> => {
+      if (path.resolve(a).normalize().toLowerCase() === path.resolve(b).normalize().toLowerCase()) return true;
+      const [ra, rb] = await Promise.all([
+        fs.realpath(a).catch(() => undefined),
+        fs.realpath(b).catch(() => undefined),
+      ]);
+      return Boolean(ra && rb && ra.normalize().toLowerCase() === rb.normalize().toLowerCase());
+    };
     const backfillOnly = async (pendingOwnerMove = false, preserveOriginal = t.preserveOriginal): Promise<void> => {
       const live = library.get(t.id);
       if (live !== t) return;
+      const displaced = idChanged ? library.get(newId) : undefined;
+      const inheritedPreserve = Boolean(
+        preserveOriginal ||
+          (displaced?.preserveOriginal && (await sameIndexedFile(displaced.filePath, t.filePath))),
+      );
       if (
         idChanged ||
         !t.owner ||
         Boolean(t.pendingOwnerMove) !== pendingOwnerMove ||
-        Boolean(t.preserveOriginal) !== Boolean(preserveOriginal)
+        Boolean(t.preserveOriginal) !== inheritedPreserve
       ) {
-        const displaced = idChanged ? library.get(newId) : undefined;
         const updated = {
           ...t,
           id: newId,
           owner,
-          preserveOriginal: preserveOriginal || undefined,
+          preserveOriginal: inheritedPreserve || undefined,
           pendingOwnerMove: pendingOwnerMove || undefined,
         };
         await library.upsert(updated);
@@ -100,25 +112,17 @@ export async function migrateOwnerLayout(
 
     // Don't drag an already-migrated track back to the canonical layout: respect
     // wherever the user has since moved it (reconcile re-links moves instead).
-    // When local rows exist, preserve protection on any unflagged shared file
-    // without triggering O(N²) realpath scans on already-migrated libraries.
+    // Reuse the shared claim snapshot for unchanged rows so mixed libraries stay O(N).
     if (!needsMove) {
       let preserve = Boolean(t.preserveOriginal);
       if (!preserve) {
         const idx = currentClaims();
         if (idx.hasLocalRows) {
-          const info = await idx.inspect(t, { refreshAliases: true });
+          const info = await idx.inspect(t);
           if (info.sharedWithLocal) preserve = true;
         }
       }
       await backfillOnly(false, preserve);
-      continue;
-    }
-
-    // Inspect live shared/local claims before touching any path on disk.
-    const initialClaims = await currentClaims().inspect(t, { checkAllRealpaths: true, refreshAliases: true });
-    if (initialClaims.protectedOrShared) {
-      await backfillOnly(false, Boolean(t.preserveOriginal || initialClaims.sharedWithLocal));
       continue;
     }
 
@@ -138,12 +142,31 @@ export async function migrateOwnerLayout(
     );
 
     if (!inside || canonical === t.filePath) {
-      await backfillOnly();
+      let preserve = Boolean(t.preserveOriginal);
+      if (!preserve) {
+        const idx = currentClaims();
+        if (idx.hasLocalRows) {
+          const info = await idx.inspect(t);
+          if (info.sharedWithLocal) preserve = true;
+        }
+      }
+      await backfillOnly(false, preserve);
       continue;
     }
     if (!(await fileExists(t.filePath, existsCache))) {
-      // Dead entry; reconcile prunes it right after this runs.
+      // Dead or unmounted entry; skip realpath scans and let reconcile handle it.
       await backfillOnly();
+      continue;
+    }
+
+    // Inspect live shared/local claims before creating destination folders.
+    const initialClaims = await currentClaims().inspect(t, { checkAllRealpaths: true });
+    if (initialClaims.uncertain) {
+      await backfillOnly(true, t.preserveOriginal);
+      continue;
+    }
+    if (initialClaims.protectedOrShared) {
+      await backfillOnly(false, Boolean(t.preserveOriginal || initialClaims.sharedWithLocal));
       continue;
     }
     try {
@@ -153,11 +176,15 @@ export async function migrateOwnerLayout(
         continue;
       }
       // Recheck live claims immediately before relocating on disk, refreshing
-      // local aliases and previously unresolved links (e.g. a link through the
-      // newly created owner directory or retargeted between moves).
+      // symlink aliases and any changed local directories (catches links newly
+      // activated by creating the owner folder or retargeted between moves).
       const liveNow = library.get(t.id);
       if (liveNow !== t) continue;
       const liveClaims = await currentClaims().inspect(liveNow, { checkAllRealpaths: true, refreshAliases: true });
+      if (liveClaims.uncertain) {
+        await backfillOnly(true, liveNow.preserveOriginal);
+        continue;
+      }
       if (liveClaims.protectedOrShared) {
         await backfillOnly(false, Boolean(liveNow.preserveOriginal || liveClaims.sharedWithLocal));
         continue;
@@ -166,7 +193,18 @@ export async function migrateOwnerLayout(
       existsCache?.set(t.filePath, false);
       existsCache?.set(canonical, true);
       const displaced = idChanged ? library.get(newId) : undefined;
-      const updated = { ...t, id: newId, owner, pendingOwnerMove: undefined, filePath: canonical };
+      const inheritedPreserve = Boolean(
+        t.preserveOriginal ||
+          (displaced?.preserveOriginal && (await sameIndexedFile(displaced.filePath, canonical))),
+      );
+      const updated = {
+        ...t,
+        id: newId,
+        owner,
+        preserveOriginal: inheritedPreserve || undefined,
+        pendingOwnerMove: undefined,
+        filePath: canonical,
+      };
       await library.upsert(updated);
       if (idChanged) {
         await library.remove(t.id);

@@ -3,6 +3,7 @@ import { entryAt } from "./file-safety";
 import { constants, promises as fs, realpathSync } from "node:fs";
 import path from "node:path";
 import type { Track } from "./types";
+import { isValidStageName, recordStageMove } from "../ytdlp/stage";
 
 export interface MoveProgress {
   movedFiles: number;
@@ -247,14 +248,20 @@ export async function moveLibraryDir(
   for (const e of entries) {
     const src = path.join(oldRoot, e.name);
     const dst = path.join(newRoot, e.name);
+    const isStageDir = e.isDirectory() && isValidStageName(e.name);
+    const movedBefore = result.movedFiles;
     try {
       // Only rename a new directory wholesale. Individual files use
       // exclusive creation, even if another process races the move.
       if (!e.isDirectory() || await entryAt(dst)) {
         await moveTree(src, dst);
+        if (isStageDir && result.movedFiles > movedBefore && !(await entryAt(src))) {
+          recordStageMove(src, dst);
+        }
         continue;
       }
       await rename(src, dst);
+      if (isStageDir) recordStageMove(src, dst);
       const tree = trees.get(e.name)!;
       for (const file of tree.files) {
         movedPaths.set(path.resolve(file), path.join(dst, path.relative(src, file)));
@@ -263,6 +270,9 @@ export async function moveLibraryDir(
       tick();
     } catch {
       await moveTree(src, dst);
+      if (isStageDir && result.movedFiles > movedBefore && !(await entryAt(src))) {
+        recordStageMove(src, dst);
+      }
     }
   }
 

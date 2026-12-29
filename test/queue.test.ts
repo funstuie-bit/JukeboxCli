@@ -1479,4 +1479,55 @@ describe("download queue live phase", () => {
       q.suspend();
     }
   });
+
+  it("removes obsolete stages when a paused job resumes and finishes in a new format", async () => {
+    const { promises: fs } = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const { stageLocationFor } = await import("../src/ytdlp/stage");
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "jb-fmt-cleanup-"));
+    try {
+      const cfgMp3 = { ...defaultConfig, libraryDir: dir, audioFormat: "mp3" as const };
+      const cfgFlac = { ...defaultConfig, libraryDir: dir, audioFormat: "flac" as const };
+      const url = "https://example.invalid/fmt-switch.mp3";
+      const oldStage = stageLocationFor({ url, sourceLabel: "Links", config: cfgMp3 }).stageDir;
+      await fs.mkdir(oldStage, { recursive: true });
+      await fs.writeFile(path.join(oldStage, "old.part"), "mp3-partial");
+
+      const outFile = path.join(dir, "Links", "Singles", "Song.flac");
+      await fs.mkdir(path.dirname(outFile), { recursive: true });
+      await fs.writeFile(outFile, "flac-data");
+      findDownloadedFileMock.mockResolvedValue(outFile);
+
+      let attempt = 0;
+      vi.mocked(downloadTrack).mockImplementation(async ({ signal }) => {
+        attempt++;
+        if (attempt === 1) {
+          return new Promise(resolve => {
+            signal!.addEventListener("abort", () => resolve({ status: "canceled" }), { once: true });
+          });
+        }
+        return {
+          status: "downloaded",
+          meta: { id: "1", title: "Song", filepath: outFile },
+        };
+      });
+
+      const lib = { ...fakeLib, upsert: vi.fn(async () => {}) } as unknown as Library;
+      const q = new DownloadQueue(cfgMp3, lib, 1);
+      q.enqueue([{ source: "link", sourceLabel: "Links", track: { id: "1", title: "Song", downloadUrl: url } }]);
+      await vi.waitFor(() => expect(attempt).toBe(1), { timeout: 3000 });
+      q.pauseAll();
+      await vi.waitFor(() => expect(q.stats().paused).toBe(1), { timeout: 3000 });
+
+      q.updateConfig(cfgFlac);
+      q.resumeAll();
+      await vi.waitFor(() => expect(q.activeCount).toBe(0), { timeout: 3000 });
+      expect(q.stats().done).toBe(1);
+      await expect(fs.stat(oldStage)).rejects.toMatchObject({ code: "ENOENT" });
+      q.suspend();
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });
