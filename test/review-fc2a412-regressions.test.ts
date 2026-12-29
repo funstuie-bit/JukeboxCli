@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process";
 import { defaultConfig, loadConfig, saveConfig, consumeConfigNotice } from "../src/config/config";
 import { configFile } from "../src/config/paths";
 import { DownloadQueue } from "../src/download/queue";
+import { restorableItems, snapshotItems } from "../src/download/persist";
 import { Library } from "../src/library/library";
 import { migrateOwnerLayout } from "../src/library/migrate";
 import { reconcileLibrary } from "../src/library/reconcile";
@@ -24,7 +25,7 @@ import { MAX_SESSION_TRACKS } from "../src/player/session";
 import { Playback } from "../src/player/playback";
 import { ffmpegReencodeSpec } from "../src/ytdlp/args";
 import { downloadTrack } from "../src/ytdlp/ytdlp";
-import { stageLocationFor, withStageLock } from "../src/ytdlp/stage";
+import { discardStageDir, isValidStageName, stageLocationFor, withStageLock } from "../src/ytdlp/stage";
 import * as binaries from "../src/bin/binaries";
 import * as ytdlpFetch from "../src/bin/ytdlp-fetch";
 
@@ -679,34 +680,57 @@ describe("Recheck-7812fae regressions: claim race, O(N) migration/enqueue, resum
 });
 
 describe("Recheck-2ba8c30 regressions: stage locks, retargeted symlinks, lifecycle stages, move-safe keys, linear migration", () => {
-  it("serializes concurrent writers per stage directory and honors waiting aborts", async () => {
+  it("serializes concurrent writers per stage directory even after a waiter aborts", async () => {
     const dir = path.join(root, ".jukebox-stage-locktest");
+    await fs.mkdir(dir, { recursive: true });
+    const heldFile = path.join(dir, "held.part");
     let active = 0;
     let maxActive = 0;
+    let secondStarted = false;
     let releaseFirst!: () => void;
+    let firstHeld!: () => void;
     const gate = new Promise<void>(r => { releaseFirst = r; });
+    const held = new Promise<void>(r => { firstHeld = r; });
 
     const first = withStageLock(dir, async () => {
       active++;
       maxActive = Math.max(maxActive, active);
+      await fs.writeFile(heldFile, "in-use");
+      firstHeld();
       await gate;
       active--;
       return "first";
     });
+    await held;
+
     const aborted = new AbortController();
     const canceled = withStageLock(dir, async () => "never", aborted.signal);
     aborted.abort();
     await expect(canceled).rejects.toThrow("aborted");
 
     const second = withStageLock(dir, async () => {
+      secondStarted = true;
       active++;
       maxActive = Math.max(maxActive, active);
       active--;
       return "second";
     });
+    const cleanup = discardStageDir(dir);
+
+    // Explicitly yield while first writer remains blocked: neither the next
+    // writer nor discard cleanup may enter or delete the live partial.
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setTimeout(r, 40));
+    expect(secondStarted).toBe(false);
+    expect(active).toBe(1);
+    expect(maxActive).toBe(1);
+    expect(await fs.readFile(heldFile, "utf8")).toBe("in-use");
+
     releaseFirst();
     expect(await Promise.all([first, second])).toEqual(["first", "second"]);
+    await cleanup;
     expect(maxActive).toBe(1);
+    await expect(fs.readFile(heldFile)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("detects a local symlink retargeted between title-repair requests without a library mutation", async () => {
@@ -810,5 +834,128 @@ describe("Recheck-2ba8c30 regressions: stage locks, retargeted symlinks, lifecyc
     const second = await migrateOwnerLayout(lib, { ...defaultConfig, libraryDir, youtubeHandle: "alice" }, new Map());
     expect(second).toEqual({ backfilled: 0, moved: 0 });
     expect(realpathSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("Recheck-68ce0ac regressions: cross-process lock, migration alias refresh, stage persistence, stage record release, rekey collision", () => {
+  it("recovers stale dead-PID cross-process stage lock files and respects live ones", async () => {
+    const dir = path.join(root, ".jukebox-stage-0123456789abcdef");
+    const lockPath = `${dir}.lock`;
+    // Write a lock file owned by a dead PID: withStageLock should recover it.
+    await fs.writeFile(lockPath, JSON.stringify({ pid: 999_999_999, token: "dead", createdAt: 0 }));
+    const res = await withStageLock(dir, async () => "acquired");
+    expect(res).toBe("acquired");
+    await expect(fs.stat(lockPath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("protects local symlinks that become valid after creating an owner directory or get retargeted between moves", async () => {
+    for (const mode of ["static", "retarget"] as const) {
+      const libraryDir = path.join(root, `mig-alias-${mode}`);
+      const source = path.join(libraryDir, "YouTube", "Singles");
+      await fs.mkdir(source, { recursive: true });
+      const A = path.join(source, "A.mp3");
+      const B = path.join(source, "B.mp3");
+      const C = path.join(source, "C.mp3");
+      const alias = path.join(libraryDir, "mine.mp3");
+      await Promise.all([fs.writeFile(A, "aaa"), fs.writeFile(B, "bbb"), fs.writeFile(C, "ccc")]);
+      await fs.symlink(mode === "retarget" ? C : "YouTube/alice/../Singles/B.mp3", alias);
+
+      const lib = Library.empty();
+      const rows: Track[] = [A, B].map((filePath, i) => ({
+        id: `youtube:${i}`, source: "youtube", sourceTrackId: String(i),
+        title: `Song ${i}`, addedAt: String(2026 - i), fileSize: 3, filePath,
+      }));
+      await lib.upsertMany([...rows, { ...rows[1]!, id: "local:mine", source: "local", sourceTrackId: "mine", filePath: alias }]);
+
+      if (mode === "retarget") {
+        // Use synchronous retarget inside onChange to mirror the exact race window.
+        const { unlinkSync, symlinkSync } = await import("node:fs");
+        let syncSwitched = false;
+        lib.onChange(() => {
+          if (syncSwitched) return;
+          syncSwitched = true;
+          unlinkSync(alias);
+          symlinkSync(B, alias);
+        });
+      }
+
+      const res = await migrateOwnerLayout(lib, { ...defaultConfig, libraryDir, youtubeHandle: "alice" }, new Map());
+      expect(res.moved).toBe(1);
+      expect(await fs.readFile(alias, "utf8")).toBe("bbb");
+      await reconcileLibrary(lib, new Map(), libraryDir);
+      const wiped = await wipeDownloads(lib, lib.all(), libraryDir);
+      expect(wiped.removed).toBe(1);
+      expect(await fs.readFile(alias, "utf8")).toBe("bbb");
+    }
+  });
+
+  it("retains validated relative stage names across library moves, format changes, and restarts", async () => {
+    const oldLib = path.join(root, "move-old");
+    const newLib = path.join(root, "move-new");
+    const url = "https://example.invalid/stage-persist.mp3";
+    const cfgMp3 = { ...defaultConfig, libraryDir: oldLib, audioFormat: "mp3" as const };
+    const { stageName } = stageLocationFor({ url, sourceLabel: "Links", config: cfgMp3 });
+    expect(isValidStageName(stageName)).toBe(true);
+    expect(isValidStageName("../escape")).toBe(false);
+
+    // 1. Move library + change format in live queue, then cancelAll.
+    const movedStage = path.join(newLib, stageName);
+    await fs.mkdir(movedStage, { recursive: true });
+    await fs.writeFile(path.join(movedStage, "file.part"), "partial");
+
+    const q = new DownloadQueue(cfgMp3, Library.empty(), 1, () => new Promise(() => {}));
+    q.enqueue([{ source: "link", sourceLabel: "Links", track: { id: "1", title: "T", downloadUrl: url } }]);
+    const item = q.getItems()[0]!;
+    // Simulate stage recorded before pause, then move + format switch + cancelAll.
+    Reflect.get(q, "rememberStage").call(q, item, { url, sourceLabel: "Links", config: cfgMp3 });
+    q.pauseAll();
+    const persisted = snapshotItems([...q.getItems()]);
+    expect(persisted[0]?.stageNames).toEqual([stageName]);
+
+    q.updateConfig({ ...cfgMp3, libraryDir: newLib, audioFormat: "flac" });
+    q.cancelAll();
+    await vi.waitFor(async () => {
+      await expect(fs.stat(movedStage)).rejects.toMatchObject({ code: "ENOENT" });
+    }, { timeout: 3000 });
+    q.suspend();
+
+    // 2. Restart with different format and cancelAll from persisted queue.
+    const restartStage = path.join(oldLib, stageName);
+    await fs.mkdir(restartStage, { recursive: true });
+    await fs.writeFile(path.join(restartStage, "file.part"), "partial");
+    const valid = restorableItems([
+      ...persisted,
+      { ...persisted[0]!, track: { ...persisted[0]!.track, id: "bad" }, stageNames: ["../evil"] },
+    ], Library.empty());
+    expect(valid.map(p => p.track.id)).toEqual(["1"]);
+
+    const restored = new DownloadQueue({ ...cfgMp3, audioFormat: "flac" }, Library.empty(), 1, () => new Promise(() => {}));
+    restored.restore(valid);
+    restored.cancelAll();
+    await vi.waitFor(async () => {
+      await expect(fs.stat(restartStage)).rejects.toMatchObject({ code: "ENOENT" });
+    }, { timeout: 3000 });
+    restored.suspend();
+  });
+
+  it("clears displaced canonical path claims when legacy IDs rekey onto existing canonical IDs", async () => {
+    const libraryDir = path.join(root, "rekey-lib");
+    const source = path.join(libraryDir, "YouTube", "Singles");
+    await fs.mkdir(source, { recursive: true });
+    const A = path.join(source, "A.mp3");
+    const B = path.join(source, "B.mp3");
+    await Promise.all([fs.writeFile(A, "aaa"), fs.writeFile(B, "bbb")]);
+
+    const lib = Library.empty();
+    const rows: Track[] = [A, B].map((filePath, i) => ({
+      id: `youtube:${i}`, source: "youtube", sourceTrackId: String(i),
+      title: `Song ${i}`, addedAt: String(2026 - i), fileSize: 3, filePath,
+    }));
+    await lib.upsertMany([...rows, { ...rows[0]!, id: "youtube:alice:0", owner: "alice", filePath: B, addedAt: "2024" }]);
+
+    const res = await migrateOwnerLayout(lib, { ...defaultConfig, libraryDir, youtubeHandle: "alice" }, new Map());
+    expect(res.moved).toBe(2);
+    expect(lib.get("youtube:alice:0")?.filePath).toBe(path.join(libraryDir, "YouTube", "alice", "Singles", "A.mp3"));
+    expect(lib.get("youtube:alice:1")?.filePath).toBe(path.join(libraryDir, "YouTube", "alice", "Singles", "B.mp3"));
   });
 });

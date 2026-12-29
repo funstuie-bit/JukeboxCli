@@ -42,6 +42,8 @@ const pathKey = (file: string) => path.resolve(file).normalize().toLowerCase();
 export class PathClaimIndex {
   private readonly byKey = new Map<string, { localCount: number; ids: Set<string> }>();
   private readonly localTracks: Track[] = [];
+  private readonly unresolvedTracks = new Map<string, Track>();
+  private readonly trackRealKey = new Map<string, string>();
   private realpathsLocalPromise?: Promise<Map<string, { localCount: number; ids: Set<string> }>>;
   private realpathsAllPromise?: Promise<Map<string, { localCount: number; ids: Set<string> }>>;
   private readonly realCache = new Map<string, Promise<string | undefined>>();
@@ -88,6 +90,33 @@ export class PathClaimIndex {
     return pending;
   }
 
+  private static removeFrom(
+    map: Map<string, { localCount: number; ids: Set<string> }>,
+    key: string,
+    t: Track,
+  ): void {
+    const entry = map.get(key);
+    if (!entry || !entry.ids.delete(t.id)) return;
+    if (t.source === "local") entry.localCount = Math.max(0, entry.localCount - 1);
+    if (entry.ids.size === 0) map.delete(key);
+  }
+
+  private static addTo(
+    map: Map<string, { localCount: number; ids: Set<string> }>,
+    key: string,
+    t: Track,
+  ): void {
+    let entry = map.get(key);
+    if (!entry) {
+      entry = { localCount: 0, ids: new Set() };
+      map.set(key, entry);
+    }
+    if (!entry.ids.has(t.id)) {
+      entry.ids.add(t.id);
+      if (t.source === "local") entry.localCount++;
+    }
+  }
+
   private ensureRealpaths(mode: "local" | "all"): Promise<Map<string, { localCount: number; ids: Set<string> }>> {
     if (this.realpathsAllPromise) return this.realpathsAllPromise;
     if (mode === "local" && this.realpathsLocalPromise) return this.realpathsLocalPromise;
@@ -96,16 +125,14 @@ export class PathClaimIndex {
       const map = new Map<string, { localCount: number; ids: Set<string> }>();
       for (const row of list) {
         const rk = await this.cachedRealKey(row.filePath);
-        if (!rk) continue;
-        let entry = map.get(rk);
-        if (!entry) {
-          entry = { localCount: 0, ids: new Set() };
-          map.set(rk, entry);
+        if (!rk) {
+          this.unresolvedTracks.set(row.id, row);
+          this.trackRealKey.delete(row.id);
+          continue;
         }
-        if (!entry.ids.has(row.id)) {
-          entry.ids.add(row.id);
-          if (row.source === "local") entry.localCount++;
-        }
+        this.unresolvedTracks.delete(row.id);
+        this.trackRealKey.set(row.id, rk);
+        PathClaimIndex.addTo(map, rk, row);
       }
       return map;
     })();
@@ -115,61 +142,81 @@ export class PathClaimIndex {
   }
 
   /**
+   * Re-resolve local tracks and any previously unresolved paths so symlinks
+   * retargeted externally or newly activated by creating an owner directory
+   * are detected before relocating a file. Libraries with no local rows and no
+   * failed resolutions take the zero-lookup fast path.
+   */
+  private async refreshDynamicRealpaths(
+    byRealKey: Map<string, { localCount: number; ids: Set<string> }>,
+  ): Promise<void> {
+    if (this.localTracks.length === 0 && this.unresolvedTracks.size === 0) return;
+    const candidates = new Map<string, Track>();
+    for (const t of this.localTracks) candidates.set(t.id, t);
+    for (const [id, t] of this.unresolvedTracks) candidates.set(id, t);
+    for (const row of candidates.values()) {
+      const freshRk = await fs.realpath(row.filePath).then(real => pathKey(real), () => undefined);
+      this.realCache.set(row.filePath, Promise.resolve(freshRk));
+      const oldRk = this.trackRealKey.get(row.id);
+      if (oldRk && oldRk !== freshRk) {
+        PathClaimIndex.removeFrom(byRealKey, oldRk, row);
+        this.trackRealKey.delete(row.id);
+      }
+      if (freshRk) {
+        this.unresolvedTracks.delete(row.id);
+        this.trackRealKey.set(row.id, freshRk);
+        PathClaimIndex.addTo(byRealKey, freshRk, row);
+      } else {
+        this.unresolvedTracks.set(row.id, row);
+      }
+    }
+  }
+
+  /**
    * Incrementally update this index after the caller itself updates or moves a
    * track, avoiding O(N²) full rebuilds during multi-file migrations.
    */
   replaceTrack(oldTrack: Track, newTrack: Track): void {
-    const removeFrom = (map: Map<string, { localCount: number; ids: Set<string> }>, key: string, t: Track) => {
-      const entry = map.get(key);
-      if (!entry || !entry.ids.delete(t.id)) return;
-      if (t.source === "local") entry.localCount = Math.max(0, entry.localCount - 1);
-      if (entry.ids.size === 0) map.delete(key);
-    };
-    const addTo = (map: Map<string, { localCount: number; ids: Set<string> }>, key: string, t: Track) => {
-      let entry = map.get(key);
-      if (!entry) {
-        entry = { localCount: 0, ids: new Set() };
-        map.set(key, entry);
-      }
-      if (!entry.ids.has(t.id)) {
-        entry.ids.add(t.id);
-        if (t.source === "local") entry.localCount++;
-      }
-    };
-
     const oldKey = pathKey(oldTrack.filePath);
     const newKey = pathKey(newTrack.filePath);
-    removeFrom(this.byKey, oldKey, oldTrack);
-    addTo(this.byKey, newKey, newTrack);
+    PathClaimIndex.removeFrom(this.byKey, oldKey, oldTrack);
+    PathClaimIndex.addTo(this.byKey, newKey, newTrack);
+    this.unresolvedTracks.delete(oldTrack.id);
 
     const moved = oldTrack.filePath !== newTrack.filePath;
     if (moved) {
       const oldRealPending = this.realCache.get(oldTrack.filePath);
       this.realCache.delete(oldTrack.filePath);
       this.realCache.delete(newTrack.filePath);
-      const updateRealMap = (promise?: Promise<Map<string, { localCount: number; ids: Set<string> }>>) => {
-        if (!promise) return;
-        void promise.then(async map => {
-          const oldRk = oldRealPending ? await oldRealPending : oldKey;
-          if (oldRk) removeFrom(map, oldRk, oldTrack);
-          addTo(map, newKey, newTrack);
+      const chainMove = (promise?: Promise<Map<string, { localCount: number; ids: Set<string> }>>) => {
+        if (!promise) return undefined;
+        return promise.then(async map => {
+          const oldRk = this.trackRealKey.get(oldTrack.id) ?? (oldRealPending ? await oldRealPending : oldKey);
+          if (oldRk) PathClaimIndex.removeFrom(map, oldRk, oldTrack);
+          this.trackRealKey.delete(oldTrack.id);
+          PathClaimIndex.addTo(map, newKey, newTrack);
+          this.trackRealKey.set(newTrack.id, newKey);
+          return map;
         });
       };
-      updateRealMap(this.realpathsAllPromise);
-      updateRealMap(this.realpathsLocalPromise);
+      this.realpathsAllPromise = chainMove(this.realpathsAllPromise);
+      this.realpathsLocalPromise = chainMove(this.realpathsLocalPromise);
     } else if (oldTrack.id !== newTrack.id) {
-      const updateId = (promise?: Promise<Map<string, { localCount: number; ids: Set<string> }>>) => {
-        if (!promise) return;
-        const cached = this.realCache.get(oldTrack.filePath);
-        void promise.then(async map => {
-          const rk = cached ? await cached : oldKey;
-          if (!rk) return;
-          removeFrom(map, rk, oldTrack);
-          addTo(map, rk, newTrack);
+      const cached = this.realCache.get(oldTrack.filePath);
+      const chainId = (promise?: Promise<Map<string, { localCount: number; ids: Set<string> }>>) => {
+        if (!promise) return undefined;
+        return promise.then(async map => {
+          const rk = this.trackRealKey.get(oldTrack.id) ?? (cached ? await cached : oldKey);
+          if (!rk) return map;
+          PathClaimIndex.removeFrom(map, rk, oldTrack);
+          this.trackRealKey.delete(oldTrack.id);
+          PathClaimIndex.addTo(map, rk, newTrack);
+          this.trackRealKey.set(newTrack.id, rk);
+          return map;
         });
       };
-      updateId(this.realpathsAllPromise);
-      updateId(this.realpathsLocalPromise);
+      this.realpathsAllPromise = chainId(this.realpathsAllPromise);
+      this.realpathsLocalPromise = chainId(this.realpathsLocalPromise);
     }
   }
 
@@ -179,7 +226,7 @@ export class PathClaimIndex {
    */
   async inspect(
     track: Track,
-    options: { checkAllRealpaths?: boolean } = {},
+    options: { checkAllRealpaths?: boolean; refreshAliases?: boolean } = {},
   ): Promise<{ protectedOrShared: boolean; sharedWithLocal: boolean }> {
     if (track.source === "local") return { protectedOrShared: true, sharedWithLocal: true };
     const sync = this.hasOtherClaimSync(track);
@@ -189,6 +236,9 @@ export class PathClaimIndex {
     let shared = sync.shared;
     if (this.localTracks.length > 0 || options.checkAllRealpaths) {
       const byRealKey = await this.ensureRealpaths(options.checkAllRealpaths ? "all" : "local");
+      if (options.refreshAliases) {
+        await this.refreshDynamicRealpaths(byRealKey);
+      }
       const targetKey = pathKey(track.filePath);
       const targetRealKey = await this.cachedRealKey(track.filePath);
       const keys = targetRealKey && targetRealKey !== targetKey ? [targetKey, targetRealKey] : [targetKey];

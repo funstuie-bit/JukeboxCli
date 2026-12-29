@@ -18,7 +18,14 @@ import {
   type DownloadParams,
   type DownloadResult,
 } from "../ytdlp/ytdlp";
-import { discardDownloadStage, discardStageDir, stageLocationFor, type StageTarget } from "../ytdlp/stage";
+import {
+  discardDownloadStage,
+  discardStageDir,
+  isValidStageName,
+  splitOutputTemplate,
+  stageLocationFor,
+  type StageTarget,
+} from "../ytdlp/stage";
 import { renameTrack } from "../library/rename";
 import type { DownloadProgress } from "../ytdlp/progress";
 import { resolveSpotifyDownloadUrl } from "../sources/spotify/resolve";
@@ -62,6 +69,8 @@ export interface QueueItem {
    * Shown as "saved, unverified" in the queue UI and exempt from auto-clear.
    */
   unverifiedMatch?: boolean;
+  /** Validated relative `.jukebox-stage-<hex>` names touched by this item. */
+  stageNames?: string[];
 }
 
 export interface EnqueueInput {
@@ -311,6 +320,7 @@ export class DownloadQueue extends EventEmitter {
     private ensureTools: () => Promise<void> = async () => {},
   ) {
     super();
+    this.trackStageRoot(this.config);
   }
 
   /** Persist the unfinished queue to disk, debounced (resume across restart). */
@@ -324,6 +334,7 @@ export class DownloadQueue extends EventEmitter {
 
   updateConfig(config: Config): void {
     this.config = config;
+    this.trackStageRoot(config);
   }
 
   /** Read-only live rows. Change membership and status through queue methods. */
@@ -446,6 +457,7 @@ export class DownloadQueue extends EventEmitter {
             const i = this.items.indexOf(item);
             if (i !== -1) {
               this.items.splice(i, 1);
+              this.forgetStage(item);
               this.queuedKeys = undefined;
               if (item.status === "done") this.clearedDone++;
               else this.clearedSkipped++;
@@ -458,6 +470,7 @@ export class DownloadQueue extends EventEmitter {
           return;
         }
         this.items.splice(idx, 1);
+        this.forgetStage(item);
         if (item.status === "done") this.clearedDone++;
         else this.clearedSkipped++;
       }
@@ -486,16 +499,19 @@ export class DownloadQueue extends EventEmitter {
     if (canceled === 0 && dropErrors === 0 && dropUnverified === 0) return;
     this.items = this.items.filter((i) => {
       if (i.status === "canceled") {
+        this.forgetStage(i);
         this.clearedCanceled++;
         return false;
       }
       if (i.status === "error" && dropErrors > 0) {
         dropErrors--;
+        this.forgetStage(i);
         this.clearedFailed++;
         return false;
       }
       if (i.status === "done" && i.unverifiedMatch && dropUnverified > 0) {
         dropUnverified--;
+        this.forgetStage(i);
         this.clearedDone++;
         return false;
       }
@@ -505,12 +521,15 @@ export class DownloadQueue extends EventEmitter {
 
   clearFinished(): void {
     this.queuedKeys = undefined;
-    this.items = this.items.filter(
-      (i) =>
-        i.status === "pending" ||
-        i.status === "downloading" ||
-        i.status === "paused",
-    );
+    const kept: QueueItem[] = [];
+    for (const i of this.items) {
+      if (i.status === "pending" || i.status === "downloading" || i.status === "paused") {
+        kept.push(i);
+      } else {
+        this.forgetStage(i);
+      }
+    }
+    this.items = kept;
     this.clearedDone = 0;
     this.clearedSkipped = 0;
     this.clearedFailed = 0;
@@ -535,6 +554,7 @@ export class DownloadQueue extends EventEmitter {
     this.pausing.clear();
     this.items = [];
     this.discardStagesFor(discarded);
+    this.itemStageDirs.clear();
     this.queuedKeys = undefined;
     this.clearedDone = 0;
     this.clearedSkipped = 0;
@@ -690,7 +710,23 @@ export class DownloadQueue extends EventEmitter {
   private pathClaims?: PathClaimIndex;
   private pathClaimsVersion = -1;
   private readonly pathLocks = new Map<string, Promise<void>>();
+  /** Validated relative `.jukebox-stage-<hex>` names remembered per live item. */
   private readonly itemStageDirs = new Map<string, Set<string>>();
+  /** Base directories where staging folders may reside (current + prior libraryDir/template roots). */
+  private readonly stageRoots = new Set<string>();
+
+  private trackStageRoot(config: Config): void {
+    if (config.libraryDir) this.stageRoots.add(resolve(config.libraryDir));
+    if (config.outputTemplate) {
+      this.stageRoots.add(splitOutputTemplate(config.outputTemplate).destBase);
+    }
+  }
+
+  /** Release remembered stage records once a row finishes or leaves the queue. */
+  private forgetStage(item: QueueItem): void {
+    this.itemStageDirs.delete(item.id);
+    item.stageNames = undefined;
+  }
 
   /** Build default stage parameters for an item using the current config. */
   private stageTargetFor(item: QueueItem, url = item.track.downloadUrl): Omit<DownloadParams, "signal"> {
@@ -709,15 +745,36 @@ export class DownloadQueue extends EventEmitter {
     };
   }
 
-  /** Record a staging directory touched by an item so later discard cleans it up. */
+  /** Record a staging folder name touched by an item so later discard cleans it up
+   *  even after moving the library, changing audioFormat, or restarting the app. */
   private rememberStage(item: QueueItem, params: StageTarget): void {
-    const dir = stageLocationFor(params).stageDir;
-    let dirs = this.itemStageDirs.get(item.id);
-    if (!dirs) {
-      dirs = new Set();
-      this.itemStageDirs.set(item.id, dirs);
+    const { destBase, stageName } = stageLocationFor(params);
+    this.stageRoots.add(destBase);
+    let names = this.itemStageDirs.get(item.id);
+    if (!names) {
+      names = new Set();
+      this.itemStageDirs.set(item.id, names);
     }
-    dirs.add(dir);
+    if (!names.has(stageName)) {
+      names.add(stageName);
+      item.stageNames = [...names];
+    }
+  }
+
+  /** Expand an item's current + remembered stage names across all known stage roots. */
+  private stageDirsForItem(item: QueueItem): string[] {
+    const { destBase, stageName } = stageLocationFor(this.stageTargetFor(item));
+    const names = new Set<string>([stageName]);
+    const recorded = this.itemStageDirs.get(item.id);
+    if (recorded) for (const name of recorded) if (isValidStageName(name)) names.add(name);
+    if (item.stageNames) for (const name of item.stageNames) if (isValidStageName(name)) names.add(name);
+    const roots = new Set<string>(this.stageRoots);
+    roots.add(destBase);
+    const dirs: string[] = [];
+    for (const root of roots) {
+      for (const name of names) dirs.push(join(root, name));
+    }
+    return dirs;
   }
 
   /** Collect all stage directories currently referenced by retained active/paused items. */
@@ -725,9 +782,7 @@ export class DownloadQueue extends EventEmitter {
     const keep = new Set<string>();
     for (const item of this.items) {
       if (item.status !== "pending" && item.status !== "downloading" && item.status !== "paused") continue;
-      keep.add(stageLocationFor(this.stageTargetFor(item)).stageDir);
-      const recorded = this.itemStageDirs.get(item.id);
-      if (recorded) for (const dir of recorded) keep.add(dir);
+      for (const dir of this.stageDirsForItem(item)) keep.add(dir);
     }
     return keep;
   }
@@ -738,15 +793,10 @@ export class DownloadQueue extends EventEmitter {
     const keep = this.activeStageDirs();
     const toRemove = new Set<string>();
     for (const item of discarded) {
-      const currentDir = stageLocationFor(this.stageTargetFor(item)).stageDir;
-      if (!keep.has(currentDir)) toRemove.add(currentDir);
-      const recorded = this.itemStageDirs.get(item.id);
-      if (recorded) {
-        for (const dir of recorded) {
-          if (!keep.has(dir)) toRemove.add(dir);
-        }
+      for (const dir of this.stageDirsForItem(item)) {
+        if (!keep.has(dir)) toRemove.add(dir);
       }
-      this.itemStageDirs.delete(item.id);
+      this.forgetStage(item);
     }
     for (const dir of toRemove) void discardStageDir(dir);
   }
@@ -769,12 +819,14 @@ export class DownloadQueue extends EventEmitter {
     const next = new Promise<void>(r => { release = r; });
     const tail = prev.catch(() => {}).then(() => next);
     this.pathLocks.set(key, tail);
+    void tail.finally(() => {
+      if (this.pathLocks.get(key) === tail) this.pathLocks.delete(key);
+    });
     await prev.catch(() => {});
     try {
       return await fn();
     } finally {
       release();
-      if (this.pathLocks.get(key) === tail) this.pathLocks.delete(key);
     }
   }
 
@@ -959,7 +1011,8 @@ export class DownloadQueue extends EventEmitter {
       const existing = this.library.get(libId(item.source, item.track.id, item.track.owner));
       return !!existing && this.needsLocalWork(existing, item);
     })) {
-      this.items.push({
+      const stageNames = p.stageNames?.filter(isValidStageName);
+      const restored: QueueItem = {
         id: `q${++counter}`,
         source: p.source,
         sourceLabel: p.sourceLabel,
@@ -967,7 +1020,12 @@ export class DownloadQueue extends EventEmitter {
         status: p.status,
         percent: 0,
         unverifiedMatch: p.unverifiedMatch,
-      });
+        ...(stageNames?.length ? { stageNames } : {}),
+      };
+      if (stageNames?.length) {
+        this.itemStageDirs.set(restored.id, new Set(stageNames));
+      }
+      this.items.push(restored);
     }
     this.emit("update");
     this.pump();
@@ -1429,7 +1487,7 @@ export class DownloadQueue extends EventEmitter {
         }
         item.phase = undefined;
       } else if (res.status === "downloaded" && res.meta) {
-        this.itemStageDirs.delete(item.id);
+        this.forgetStage(item);
         const m = res.meta;
         // Never index a song the player can't open: if the reported file isn't
         // actually on disk, surface it as a failure instead of a dead row. The
@@ -1478,6 +1536,7 @@ export class DownloadQueue extends EventEmitter {
           this.noteSourceSuccess(item.sourceLabel);
         }
       } else {
+        this.forgetStage(item);
         item.percent = 100;
         item.status = "skipped";
         this.consecutiveErrors = 0;

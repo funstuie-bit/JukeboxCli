@@ -1,8 +1,15 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Config } from "../config/config";
+
+export const STAGE_DIR_NAME_RE = /^\.jukebox-stage-[0-9a-f]{16}$/;
+
+/** True when a value is a validated relative staging folder name (never a path). */
+export function isValidStageName(value: unknown): value is string {
+  return typeof value === "string" && STAGE_DIR_NAME_RE.test(value);
+}
 
 export interface StageTarget {
   url: string;
@@ -45,6 +52,7 @@ export function splitOutputTemplate(template: string): { destBase: string; relTp
 export function stageLocationFor(params: StageTarget): {
   destBase: string;
   stageDir: string;
+  stageName: string;
   custom?: { destBase: string; relTpl: string };
 } {
   const { url, config, sourceLabel, fixedStem, playlistName, owner } = params;
@@ -65,30 +73,151 @@ export function stageLocationFor(params: StageTarget): {
     ]))
     .digest("hex")
     .slice(0, 16);
+  const stageName = `.jukebox-stage-${key}`;
   return {
     destBase,
-    stageDir: path.join(destBase, `.jukebox-stage-${key}`),
+    stageDir: path.join(destBase, stageName),
+    stageName,
     custom,
   };
 }
 
 const stageLocks = new Map<string, Promise<void>>();
+const heldLockTokens = new Set<string>();
+const LOCK_POLL_MS = 40;
+const LOCK_HEARTBEAT_MS = 10_000;
+const LOCK_STALE_MS = 60_000;
+const LOCK_CREATE_GRACE_MS = 5_000;
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+async function pathExists(p: string): Promise<boolean> {
+  try {
+    await fs.lstat(p);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    return true;
+  }
+}
+
+async function abortableWait(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) throw new Error("aborted");
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error("aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function tryBreakStaleLock(lockPath: string): Promise<boolean> {
+  let stat;
+  try {
+    stat = await fs.stat(lockPath);
+  } catch {
+    return true;
+  }
+  const age = Date.now() - stat.mtimeMs;
+  let raw: string;
+  try {
+    raw = await fs.readFile(lockPath, "utf8");
+  } catch {
+    return true;
+  }
+  let parsed: { pid?: unknown; token?: unknown } | undefined;
+  try {
+    parsed = JSON.parse(raw) as { pid?: unknown; token?: unknown };
+  } catch {
+    if (age < LOCK_CREATE_GRACE_MS) return false;
+  }
+  const pid = typeof parsed?.pid === "number" ? parsed.pid : -1;
+  const token = typeof parsed?.token === "string" ? parsed.token : "";
+  const stale =
+    (pid > 0 && pid === process.pid && (!token || !heldLockTokens.has(token)) && age >= 100) ||
+    (pid > 0 && pid !== process.pid && !isProcessAlive(pid)) ||
+    (pid <= 0 && age >= LOCK_CREATE_GRACE_MS) ||
+    age >= LOCK_STALE_MS;
+  if (!stale) return false;
+  // Re-verify the lock inode wasn't already rotated before unlinking.
+  try {
+    const again = await fs.stat(lockPath);
+    if (again.ino !== stat.ino || again.mtimeMs !== stat.mtimeMs) return false;
+    await fs.unlink(lockPath);
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+async function acquireFileLock(lockPath: string, signal?: AbortSignal): Promise<() => Promise<void>> {
+  const token = randomUUID();
+  await fs.mkdir(path.dirname(lockPath), { recursive: true });
+  while (true) {
+    if (signal?.aborted) throw new Error("aborted");
+    try {
+      const handle = await fs.open(lockPath, "wx");
+      heldLockTokens.add(token);
+      try {
+        await handle.writeFile(JSON.stringify({ pid: process.pid, token, createdAt: Date.now() }), "utf8");
+      } finally {
+        await handle.close().catch(() => {});
+      }
+      const heartbeat = setInterval(() => {
+        const now = new Date();
+        void fs.utimes(lockPath, now, now).catch(() => {});
+      }, LOCK_HEARTBEAT_MS);
+      heartbeat.unref?.();
+      return async () => {
+        clearInterval(heartbeat);
+        heldLockTokens.delete(token);
+        await fs.unlink(lockPath).catch(() => {});
+      };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      if (await tryBreakStaleLock(lockPath)) continue;
+      await abortableWait(LOCK_POLL_MS, signal);
+    }
+  }
+}
 
 /**
  * Enforce at most one writer per staging directory across download, re-encode,
- * exclusive publication, and explicit discard cleanup.
+ * exclusive publication, and explicit discard cleanup — both within this
+ * process and across separate processes sharing a library directory.
  */
 export async function withStageLock<T>(
   stageDir: string,
   fn: () => Promise<T>,
   signal?: AbortSignal,
+  options: { onlyIfExists?: boolean } = {},
 ): Promise<T> {
-  const key = path.resolve(stageDir).normalize().toLowerCase();
+  const resolved = path.resolve(stageDir);
+  const key = resolved.normalize().toLowerCase();
   const prev = stageLocks.get(key) ?? Promise.resolve();
   let release!: () => void;
   const next = new Promise<void>(r => { release = r; });
   const tail = prev.catch(() => {}).then(() => next);
   stageLocks.set(key, tail);
+  // Keep the lock registered until the entire promise chain settles so an
+  // aborting waiter can never evict a still-active earlier writer.
+  void tail.finally(() => {
+    if (stageLocks.get(key) === tail) stageLocks.delete(key);
+  });
+  let releaseFile: (() => Promise<void>) | undefined;
   try {
     if (signal) {
       if (signal.aborted) throw new Error("aborted");
@@ -106,10 +235,17 @@ export async function withStageLock<T>(
     } else {
       await prev.catch(() => {});
     }
+    const lockPath = `${resolved}.lock`;
+    if (options.onlyIfExists) {
+      if (!(await pathExists(resolved)) && !(await pathExists(lockPath))) {
+        return await fn();
+      }
+    }
+    releaseFile = await acquireFileLock(lockPath, signal);
     return await fn();
   } finally {
+    if (releaseFile) await releaseFile();
     release();
-    if (stageLocks.get(key) === tail) stageLocks.delete(key);
   }
 }
 
@@ -123,5 +259,5 @@ export async function discardDownloadStage(params: StageTarget): Promise<void> {
 export async function discardStageDir(stageDir: string): Promise<void> {
   await withStageLock(stageDir, async () => {
     await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
-  });
+  }, undefined, { onlyIfExists: true });
 }

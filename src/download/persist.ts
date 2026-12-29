@@ -8,6 +8,7 @@ import {
   SOUNDCLOUD_LIKED_TITLE,
 } from "../sources/soundcloud";
 import type { SourceTrack } from "../sources/types";
+import { isValidStageName } from "../ytdlp/stage";
 import type { QueueItem } from "./queue";
 
 /** The unfinished part of a download we save to disk so it survives a restart. */
@@ -18,6 +19,9 @@ export interface PersistedItem {
   status: "pending" | "paused";
   /** Spotify-only: carried so an unverified-match flag survives a restart. */
   unverifiedMatch?: boolean;
+  /** Validated relative `.jukebox-stage-<hex>` names so explicit discard cleans
+   *  up partials even after a restart or audio format / libraryDir change. */
+  stageNames?: string[];
 }
 
 interface QueueSnapshot {
@@ -33,12 +37,14 @@ export function snapshotItems(items: QueueItem[]): PersistedItem[] {
   const out: PersistedItem[] = [];
   for (const i of items) {
     if (i.status === "pending" || i.status === "downloading" || i.status === "paused") {
+      const stageNames = i.stageNames?.filter(isValidStageName);
       out.push({
         source: i.source,
         sourceLabel: i.sourceLabel,
         track: i.track,
         status: i.status === "paused" ? "paused" : "pending",
         unverifiedMatch: i.unverifiedMatch,
+        ...(stageNames?.length ? { stageNames } : {}),
       });
     }
   }
@@ -100,7 +106,9 @@ function validItem(item: PersistedItem): boolean {
       value => value === undefined || typeof value === "string",
     ) &&
     [track.duration, track.position].every(value => value === undefined || Number.isFinite(value)) &&
-    (item.unverifiedMatch === undefined || typeof item.unverifiedMatch === "boolean");
+    (item.unverifiedMatch === undefined || typeof item.unverifiedMatch === "boolean") &&
+    (item.stageNames === undefined ||
+      (Array.isArray(item.stageNames) && item.stageNames.every(isValidStageName)));
 }
 
 export async function loadQueue(): Promise<PersistedItem[]> {

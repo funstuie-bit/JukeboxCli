@@ -1452,4 +1452,31 @@ describe("download queue live phase", () => {
     expect(it.phase).toBe("tag");
     expect(it.percent).toBe(90);
   });
+
+  it("releases remembered stage records for skipped, evicted error, and cleared rows", async () => {
+    vi.mocked(downloadTrack).mockResolvedValue({ status: "already" });
+    const q = new DownloadQueue({ ...defaultConfig, libraryDir: "/tmp/jb-stage-mem" }, fakeLib, 4);
+    for (let batch = 0; batch < 2; batch++) {
+      q.enqueue(Array.from({ length: 100 }, (_, i) => input("youtube", `skip-${batch}-${i}`)));
+      await vi.waitFor(() => expect(q.activeCount).toBe(0), { timeout: 5000 });
+      q.clearFinished();
+      expect((Reflect.get(q, "itemStageDirs") as Map<string, Set<string>>).size).toBe(0);
+    }
+
+    // Error rows evicted past RETAINED_ROWS_CAP also drop their stage records.
+    const prevStreak = process.env.SOUNDCLI_FAILURE_STREAK;
+    process.env.SOUNDCLI_FAILURE_STREAK = "1000";
+    try {
+      vi.mocked(downloadTrack).mockRejectedValue(new Error("404 unavailable"));
+      q.enqueue(Array.from({ length: 220 }, (_, i) => input("youtube", `err-${i}`)));
+      await vi.waitFor(() => expect(q.activeCount).toBe(0), { timeout: 5000 });
+      expect((Reflect.get(q, "itemStageDirs") as Map<string, Set<string>>).size).toBeLessThanOrEqual(200);
+      q.clearAll();
+      expect((Reflect.get(q, "itemStageDirs") as Map<string, Set<string>>).size).toBe(0);
+    } finally {
+      if (prevStreak === undefined) delete process.env.SOUNDCLI_FAILURE_STREAK;
+      else process.env.SOUNDCLI_FAILURE_STREAK = prevStreak;
+      q.suspend();
+    }
+  });
 });

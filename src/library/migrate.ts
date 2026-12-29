@@ -73,6 +73,7 @@ export async function migrateOwnerLayout(
         Boolean(t.pendingOwnerMove) !== pendingOwnerMove ||
         Boolean(t.preserveOriginal) !== Boolean(preserveOriginal)
       ) {
+        const displaced = idChanged ? library.get(newId) : undefined;
         const updated = {
           ...t,
           id: newId,
@@ -86,8 +87,11 @@ export async function migrateOwnerLayout(
           backfilled++;
         }
         // Keep the claim index in sync with our own mutation so later tracks
-        // do not trigger O(N²) full rebuilds.
-        if (claimsVersion === library.getVersion() - (idChanged ? 2 : 1)) {
+        // do not trigger O(N²) full rebuilds. Rebuild on a canonical ID
+        // collision so the displaced row's path claim is never left behind.
+        if (displaced) {
+          claimsVersion = -1;
+        } else if (claimsVersion === library.getVersion() - (idChanged ? 2 : 1)) {
           claims.replaceTrack(t, updated);
           claimsVersion = library.getVersion();
         }
@@ -103,7 +107,7 @@ export async function migrateOwnerLayout(
       if (!preserve) {
         const idx = currentClaims();
         if (idx.hasLocalRows) {
-          const info = await idx.inspect(t);
+          const info = await idx.inspect(t, { refreshAliases: true });
           if (info.sharedWithLocal) preserve = true;
         }
       }
@@ -112,7 +116,7 @@ export async function migrateOwnerLayout(
     }
 
     // Inspect live shared/local claims before touching any path on disk.
-    const initialClaims = await currentClaims().inspect(t, { checkAllRealpaths: true });
+    const initialClaims = await currentClaims().inspect(t, { checkAllRealpaths: true, refreshAliases: true });
     if (initialClaims.protectedOrShared) {
       await backfillOnly(false, Boolean(t.preserveOriginal || initialClaims.sharedWithLocal));
       continue;
@@ -148,10 +152,12 @@ export async function migrateOwnerLayout(
         await backfillOnly(true);
         continue;
       }
-      // Recheck live claims immediately before relocating on disk.
+      // Recheck live claims immediately before relocating on disk, refreshing
+      // local aliases and previously unresolved links (e.g. a link through the
+      // newly created owner directory or retargeted between moves).
       const liveNow = library.get(t.id);
       if (liveNow !== t) continue;
-      const liveClaims = await currentClaims().inspect(liveNow, { checkAllRealpaths: true });
+      const liveClaims = await currentClaims().inspect(liveNow, { checkAllRealpaths: true, refreshAliases: true });
       if (liveClaims.protectedOrShared) {
         await backfillOnly(false, Boolean(liveNow.preserveOriginal || liveClaims.sharedWithLocal));
         continue;
@@ -159,13 +165,16 @@ export async function migrateOwnerLayout(
       await fs.rename(t.filePath, canonical);
       existsCache?.set(t.filePath, false);
       existsCache?.set(canonical, true);
+      const displaced = idChanged ? library.get(newId) : undefined;
       const updated = { ...t, id: newId, owner, pendingOwnerMove: undefined, filePath: canonical };
       await library.upsert(updated);
       if (idChanged) {
         await library.remove(t.id);
         backfilled++;
       }
-      if (claimsVersion === library.getVersion() - (idChanged ? 2 : 1)) {
+      if (displaced) {
+        claimsVersion = -1;
+      } else if (claimsVersion === library.getVersion() - (idChanged ? 2 : 1)) {
         claims.replaceTrack(t, updated);
         claimsVersion = library.getVersion();
       }
