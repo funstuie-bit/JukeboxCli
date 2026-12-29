@@ -32,8 +32,9 @@ JUKEBOXCLI_HOME="$HOME/JukeboxCli-contributor-test" npm run dev
 Use generated fixtures or a new, disposable profile containing only test data.
 Tests isolate their storage; real-player smoke scripts document their fixture
 requirements. Do not commit cookies, credentials, direct URLs with private query
-tokens, music, profiles, logs or generated personal data. Inspect screenshots,
-recordings and error output before sharing them.
+tokens, music, profiles, logs, local agent instructions (`CLAUDE.md`, `AGENTS.md`),
+private handovers, machine-specific notes or generated personal data. Inspect
+screenshots, recordings and error output before sharing them.
 
 `npm run previews` uses an isolated temporary profile and fictional stations.
 Wide fixtures set the renderer's terminal columns too; a wider component inside

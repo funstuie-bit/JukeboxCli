@@ -1,3 +1,17 @@
 node_modules/
 dist/
 .DS_Store
+
+# Local agent instructions, private handovers and machine-specific notes
+/CLAUDE.md
+/AGENTS.md
+**/CLAUDE.local.md
+**/AGENTS.local.md
+.claude/
+.codex/
+.agents/
+handover*.md
+**/handover - *.md
+*.local.md
+.env
+.env.*
