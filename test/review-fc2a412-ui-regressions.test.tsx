@@ -111,13 +111,21 @@ afterEach(() => {
 async function bootApp() {
   const view = await renderReady(<ThemeProvider theme={uiTheme}><App /></ThemeProvider>);
   setColumns(view, 100, 30);
-  await vi.waitFor(() => expect(view.lastFrame()).not.toContain("Getting your music ready"));
+  await vi.waitFor(() => {
+    const frame = view.lastFrame() ?? "";
+    expect(frame).not.toContain("Getting your music ready");
+    expect(frame).toContain("START LISTENING");
+  });
   return view;
 }
 
 async function openSettingsItem(view: Awaited<ReturnType<typeof renderReady>>, label: string) {
-  await press(view, "9");
-  await vi.waitFor(() => expect(view.lastFrame()).toContain("Settings"));
+  await vi.waitFor(async () => {
+    if (!view.lastFrame()?.includes("Audio format")) {
+      await press(view, "9");
+    }
+    expect(view.lastFrame()).toContain("Audio format");
+  });
   for (let i = 0; i < 20 && !view.lastFrame()?.includes("❯ " + label); i++) {
     await press(view, "\x1b[B");
   }
