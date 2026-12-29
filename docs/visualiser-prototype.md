@@ -113,7 +113,7 @@ The demo responds to current terminal size; unit tests cover small dimensions.
 - Short repeated baseline/filtered CPU comparisons use generated stereo pink
   noise and muted real mpv output. They measure **mpv CPU only**, excluding Node,
   terminal rendering and startup. Numbers are diagnostic, not a battery/runtime
-  or release-performance guarantee. On Apple M1 Max / macOS 26.4.1, a repeated
+  or release-performance guarantee. On Apple Silicon macOS, a repeated
   run measured 4.0%/4.0% baseline versus 6.6%/6.6% filtered (about 2.6 percentage
   points additional mpv CPU). RSS varied 147–179 MiB baseline / 148–150 MiB
   filtered, so no memory-overhead conclusion is drawn from this short run.

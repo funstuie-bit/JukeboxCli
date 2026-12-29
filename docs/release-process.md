@@ -1,9 +1,8 @@
 # Release process
 
 macOS and Linux share one main branch and one version. GitHub is the canonical
-public history; the private mirror receives the exact same commits, not a
-separately replayed copy. Fetch before publishing and stop if another contributor
-has advanced either target. Never overwrite concurrent work to complete a release.
+public history. Fetch before publishing and stop if another contributor
+has advanced main. Never overwrite concurrent work to complete a release.
 
 1. Branch from current main. Keep machine paths, credentials, local agent notes
    and private infrastructure addresses out of tracked files.
@@ -18,7 +17,7 @@ has advanced either target. Never overwrite concurrent work to complete a releas
    final main commit, including source-install and Homebrew checks. Keep release
    publication in draft until the checks pass.
 6. Publish stable releases without the prerelease flag and mark the current stable
-   release as Latest. Verify the active mirror branches and new release tag match.
+   release as Latest. Verify `main` and the new release tag match.
 
 Historical beta release notes stay historical. Production status does not imply
 that every terminal, processor architecture or external music service was tested.

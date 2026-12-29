@@ -8,8 +8,7 @@ Linux and macOS use one source history and release process.
 - Current source (`main`): `2.0.3` (shared macOS/Linux stable release).
 - Production release/Homebrew: `v2.0.3` (stable Latest; `Formula/jukeboxcli.rb` pinned to `v2.0.3`).
 - Public source: `https://github.com/funstuie-bit/JukeboxCli.git`
-- Private mirror connection details belong in private maintainer notes, not here
-- Branch: `main`; both remotes must contain the same commits
+- Default branch: `main`
 
 ### 2026-12-01 Linux sync & fixes (post-2.0.0-beta.3)
 
@@ -85,14 +84,12 @@ and isolated terminal checks passed Home artwork, setup clicks, Linux projectM/
 preset routes, cookie settings navigation, Videos, compact resize and clean exit.
 The pre-existing listening session was left running; reopening loads the update.
 
-The private repository's pre-1.0 history was replaced during reconciliation.
 Always make a fresh clone after a machine rebuild. Never merge, rebase or copy
 history from an old Linux checkout into `main`.
 
 ## Fresh clone after an Arch Linux rebuild
 
-Clone the public source. Maintainers can add their private mirror separately
-using their own connection details and credential manager.
+Clone the public source:
 
 ```sh
 sudo pacman -S --needed git # bootstrap cloning only
@@ -214,9 +211,9 @@ git -c user.name="funstuie-bit" \
     commit -m "<summary>"
 ```
 
-Push the identical commit to both remotes. Keep README, changelog, roadmap and
-release notes current with user-visible changes. Machine coordination belongs in
-private local notes, not this public repository.
+Keep README, changelog, roadmap and release notes current with user-visible
+changes. Keep local machine notes, private remotes and credentials outside this
+public repository.
 
 Still open: wider Linux terminal/keyring coverage, actual Intel Mac and iTerm2
 artwork/media-key acceptance, cover-derived colours, optional mouse/Vim input,
@@ -258,9 +255,9 @@ no new release tag is implied by the source preview.
 ### 15 October 2026 — player context menu
 
 Preview dev.5 adds a Now Playing right-click / c menu alongside existing result
-menus. Saved mouse mode was absent (default wheel); it was explicitly set
-to click for this machine. Restart the app to load the preference and new build.
-Check right-click on both Videos results and Now Playing over VNC; keyboard c
+menus. Mouse mode defaults to wheel; set mouse mode to click in Settings and
+restart the app to load the preference and new build. Check right-click on both
+Videos results and Now Playing (including over remote desktop/VNC); keyboard c
 remains available if the terminal intercepts right-click.
 
 ### 15 October 2026 — search focus fix
@@ -350,9 +347,10 @@ for TERM=dumb or JUKEBOXCLI_ICONS=ascii. Numbering is unchanged from dev.12.
 Preview dev.14 uses a bright red play symbol for the YouTube Videos sidebar entry.
 Its fixed icon column and Y shortcut remain; ASCII mode uses a red > fallback.
 
-Preview dev.15 restores the dev.13 coloured clapperboard for YouTube Videos at
-user feedback. The red text triangle appeared misaligned in his terminal despite
-passing emulator column checks; physical rendering feedback takes precedence.
+Preview dev.15 restores the dev.13 coloured clapperboard for YouTube Videos
+after user feedback. The red text triangle appeared misaligned in real terminals
+despite passing emulator column checks; physical rendering feedback takes
+precedence.
 
 ### Search history and video preview — dev.16 (2026-10-15)
 
@@ -380,9 +378,9 @@ CPU/UI exercise, not a multi-hour online/projectM/GPU soak or proof of no leaks.
 
 ### Compact landscape video preview — dev.17 (2026-10-15)
 
-After screenshot verification confirmed working thumbnails and saved history, review approved
-a shorter preview card. The border now fits the image and details instead of
-filling the terminal height. Two title lines improve readability. Block/Sixel
+After screenshot verification confirmed working thumbnails and saved history,
+the preview card height was shortened. The border now fits the image and details
+instead of filling the terminal height. Two title lines improve readability. Block/Sixel
 video thumbnails use full-image contain framing; album cover framing remains
 unchanged and cache keys distinguish the two modes. Native PNGs already preserve
 source proportions. i toggle, resizing and context-menu artwork suppression remain.
