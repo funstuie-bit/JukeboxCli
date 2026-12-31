@@ -21,7 +21,7 @@ import {
 } from "./args";
 import { publishExclusive, sameContents } from "../library/file-safety";
 import { parseProgress, type DownloadProgress } from "./progress";
-import { stageLocationFor, withStageLock } from "./stage";
+import { allocateExclusiveStageDir, stageLocationFor, withStageLock, type StageRecord } from "./stage";
 export { discardDownloadStage } from "./stage";
 
 const META_FIELDS = [
@@ -174,6 +174,10 @@ export interface DownloadParams {
   owner?: string;
   /** Abort the download (stops its owned yt-dlp/ffmpeg process group). */
   signal?: AbortSignal;
+  /** Verified staging directories already owned by this job (from DownloadQueue). */
+  ownedStages?: readonly StageRecord[];
+  /** Invoked as soon as this attempt claims or creates its exclusive stage dir. */
+  onStageClaimed?: (record: StageRecord) => void;
 }
 
 export interface DownloadResult {
@@ -235,22 +239,92 @@ async function publishStagedDownload(
   throw new Error("A different file already exists at the download destination");
 }
 
+async function resolveDownloadStageDir(
+  params: DownloadParams,
+  destBase: string,
+  defaultStageDir: string,
+  defaultStageName: string,
+): Promise<string> {
+  const ownedStages = params.ownedStages;
+  if (!ownedStages) {
+    await fs.mkdir(defaultStageDir, { recursive: true });
+    const st = await fs.lstat(defaultStageDir).catch(() => undefined);
+    if (st?.isDirectory()) {
+      params.onStageClaimed?.({ dir: defaultStageDir, name: defaultStageName, dev: st.dev, ino: st.ino });
+    }
+    return defaultStageDir;
+  }
+
+  const resolvedBase = path.resolve(destBase);
+  const resolvedDefault = path.resolve(defaultStageDir);
+
+  // 1. Reuse an exclusively owned stage directory already living in destBase
+  //    (including a fallback exclusive dir allocated after a prior move conflict).
+  for (const rec of ownedStages) {
+    if (rec.mergedFiles?.length || rec.dev === undefined || rec.ino === undefined) continue;
+    if (path.resolve(path.dirname(rec.dir)) !== resolvedBase) continue;
+    const st = await fs.lstat(rec.dir).catch(() => undefined);
+    if (st?.isDirectory() && st.dev === rec.dev && st.ino === rec.ino) {
+      params.onStageClaimed?.({ dir: rec.dir, name: rec.name, dev: st.dev, ino: st.ino });
+      return rec.dir;
+    }
+  }
+
+  // 2. Try to create the deterministic stage directory exclusively.
+  await fs.mkdir(resolvedBase, { recursive: true });
+  try {
+    await fs.mkdir(resolvedDefault);
+    const st = await fs.lstat(resolvedDefault);
+    params.onStageClaimed?.({ dir: resolvedDefault, name: defaultStageName, dev: st.dev, ino: st.ino });
+    return resolvedDefault;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+  }
+
+  // 3. Deterministic stage already exists: reuse ONLY if proven exclusively
+  //    owned by this job (matching verified dev/ino, or legacy record at same dir).
+  const existing = await fs.lstat(resolvedDefault).catch(() => undefined);
+  if (existing?.isDirectory()) {
+    const proven = ownedStages.some(rec => {
+      if (rec.mergedFiles?.length) return false;
+      if (rec.dev !== undefined && rec.ino !== undefined) {
+        return existing.dev === rec.dev && existing.ino === rec.ino;
+      }
+      return path.resolve(rec.dir) === resolvedDefault;
+    });
+    if (proven) {
+      params.onStageClaimed?.({ dir: resolvedDefault, name: defaultStageName, dev: existing.dev, ino: existing.ino });
+      return resolvedDefault;
+    }
+  }
+
+  // 4. Occupied by an unowned or merged stage directory (e.g. another profile's
+  //    partial after a skipped move conflict): allocate a fresh exclusive stage
+  //    directory so this job downloads cleanly from byte 0 without touching it.
+  const fresh = await allocateExclusiveStageDir(resolvedBase);
+  params.onStageClaimed?.(fresh);
+  return fresh.dir;
+}
+
 /** Download a single track with yt-dlp, streaming progress as it runs. */
 export async function downloadTrack(
   params: DownloadParams,
   onProgress?: (p: DownloadProgress) => void,
 ): Promise<DownloadResult> {
   if (params.signal?.aborted) return { status: "canceled" };
-  const { url, config, sourceLabel, fixedStem, playlistName, owner } = params;
 
-  // Stage every download and post-process inside a deterministic job-owned
-  // directory protected by a per-stage lock so concurrent jobs can never append
-  // to the same .part file while paused/retried jobs still resume cleanly.
-  const { destBase, stageDir, custom } = stageLocationFor(params);
+  // Stage every download and post-process inside an exclusively job-owned
+  // directory protected by a per-stage lock so concurrent jobs or skipped move
+  // conflicts can never append to an unrelated .part file.
+  const { destBase, stageDir: defaultStageDir, stageName: defaultStageName, custom } = stageLocationFor(params);
   let outcome: DownloadResult;
   try {
+    const stageDir = await resolveDownloadStageDir(params, destBase, defaultStageDir, defaultStageName);
     outcome = await withStageLock(stageDir, async () => {
-      if (params.signal?.aborted) return { status: "canceled" } as DownloadResult;
+      if (params.signal?.aborted) {
+        await fs.rmdir(stageDir).catch(() => {});
+        return { status: "canceled" } as DownloadResult;
+      }
       await fs.mkdir(stageDir, { recursive: true });
       let cleanupStage = false;
       try {

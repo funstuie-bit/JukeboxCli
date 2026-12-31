@@ -1530,4 +1530,25 @@ describe("download queue live phase", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("does not scan remaining pending jobs on ordinary queue completions", async () => {
+    const stageMod = await import("../src/ytdlp/stage");
+    const spy = vi.spyOn(stageMod, "stageLocationFor");
+    vi.mocked(downloadTrack).mockResolvedValue({ status: "already" });
+    const q = new DownloadQueue(defaultConfig, fakeLib, 1);
+    const n = 200;
+    q.enqueue(
+      Array.from({ length: n }, (_, i) => ({
+        source: "link" as const,
+        sourceLabel: "Links",
+        track: { id: String(i), title: `Song ${i}`, downloadUrl: `https://example.invalid/${i}` },
+      })),
+    );
+    await vi.waitFor(() => expect(q.activeCount).toBe(0), { timeout: 5000 });
+    expect(q.stats().skipped).toBe(n);
+    // Must stay O(N) (or 0 when no obsolete stages exist), never O(N^2) (~20,000 calls).
+    expect(spy.mock.calls.length).toBeLessThanOrEqual(n);
+    spy.mockRestore();
+    q.suspend();
+  });
 });

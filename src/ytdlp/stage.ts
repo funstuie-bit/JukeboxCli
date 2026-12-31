@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +9,38 @@ export const STAGE_DIR_NAME_RE = /^\.jukebox-stage-[0-9a-f]{16}$/;
 /** True when a value is a validated relative staging folder name (never a path). */
 export function isValidStageName(value: unknown): value is string {
   return typeof value === "string" && STAGE_DIR_NAME_RE.test(value);
+}
+
+/** Verified ownership record for one job's staging directory (or specific files
+ *  merged into a pre-existing destination stage directory during moveLibraryDir). */
+export interface StageRecord {
+  dir: string;
+  name: string;
+  dev?: number;
+  ino?: number;
+  mergedFiles?: string[];
+}
+
+function isStrictlyInside(parent: string, child: string): boolean {
+  const rel = path.relative(path.resolve(parent), path.resolve(child));
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+/** Validate a persisted StageRecord before trusting any path on disk. */
+export function isValidStageRecord(value: unknown): value is StageRecord {
+  if (!value || typeof value !== "object") return false;
+  const r = value as Record<string, unknown>;
+  if (typeof r.dir !== "string" || !path.isAbsolute(r.dir)) return false;
+  if (!isValidStageName(r.name) || path.basename(r.dir) !== r.name) return false;
+  if (r.dev !== undefined && (typeof r.dev !== "number" || !Number.isFinite(r.dev))) return false;
+  if (r.ino !== undefined && (typeof r.ino !== "number" || !Number.isFinite(r.ino))) return false;
+  if (r.mergedFiles !== undefined) {
+    if (!Array.isArray(r.mergedFiles)) return false;
+    for (const f of r.mergedFiles) {
+      if (typeof f !== "string" || !path.isAbsolute(f) || !isStrictlyInside(r.dir, f)) return false;
+    }
+  }
+  return true;
 }
 
 export interface StageTarget {
@@ -82,10 +114,27 @@ export function stageLocationFor(params: StageTarget): {
   };
 }
 
+type StageMoveEntry =
+  | {
+      kind: "move";
+      to: string;
+      seq: number;
+      oldDev?: number;
+      oldIno?: number;
+      newDev?: number;
+      newIno?: number;
+    }
+  | {
+      kind: "merge";
+      to: string;
+      seq: number;
+      mergedFiles: string[];
+    };
+
 const stageLocks = new Map<string, Promise<void>>();
 const heldLockTokens = new Set<string>();
 let stageMoveSeq = 0;
-const movedStageDirs = new Map<string, { to: string; seq: number }>();
+const movedStageDirs = new Map<string, StageMoveEntry>();
 const MAX_MOVED_STAGE_RECORDS = 1024;
 const LOCK_POLL_MS = 40;
 const LOCK_HEARTBEAT_MS = 10_000;
@@ -101,9 +150,13 @@ export function currentStageMoveSeq(): number {
   return stageMoveSeq;
 }
 
-/** Record a confirmed move of a staging directory by moveLibraryDir so
- *  cancellation cleans up the moved partial without touching skipped conflicts. */
-export function recordStageMove(fromStageDir: string, toStageDir: string): void {
+/** Record a confirmed whole-directory move of a staging directory by moveLibraryDir
+ *  into a brand-new destination (never a pre-existing directory). */
+export function recordStageMove(
+  fromStageDir: string,
+  toStageDir: string,
+  meta?: { oldDev?: number; oldIno?: number; newDev?: number; newIno?: number },
+): void {
   const fromKey = stagePathKey(fromStageDir);
   const toResolved = path.resolve(toStageDir);
   if (fromKey === stagePathKey(toResolved)) return;
@@ -111,24 +164,113 @@ export function recordStageMove(fromStageDir: string, toStageDir: string): void 
     const oldest = movedStageDirs.keys().next().value;
     if (oldest !== undefined) movedStageDirs.delete(oldest);
   }
-  movedStageDirs.set(fromKey, { to: toResolved, seq: ++stageMoveSeq });
+  movedStageDirs.set(fromKey, {
+    kind: "move",
+    to: toResolved,
+    seq: ++stageMoveSeq,
+    ...meta,
+  });
 }
 
-/** Follow any confirmed moveLibraryDir relocations recorded after `sinceSeq`. */
+/** Record a partial/file-only merge into a pre-existing destination stage directory.
+ *  Ownership is restricted to ONLY the exact moved files so unrelated partials
+ *  already in the destination directory are never reused or deleted. */
+export function recordStageFileMerge(
+  fromStageDir: string,
+  toStageDir: string,
+  mergedFiles: readonly string[],
+): void {
+  if (mergedFiles.length === 0) return;
+  const fromKey = stagePathKey(fromStageDir);
+  const toResolved = path.resolve(toStageDir);
+  const safeFiles = mergedFiles
+    .map(f => path.resolve(f))
+    .filter(f => isStrictlyInside(toResolved, f));
+  if (safeFiles.length === 0) return;
+  if (movedStageDirs.size >= MAX_MOVED_STAGE_RECORDS) {
+    const oldest = movedStageDirs.keys().next().value;
+    if (oldest !== undefined) movedStageDirs.delete(oldest);
+  }
+  movedStageDirs.set(fromKey, {
+    kind: "merge",
+    to: toResolved,
+    seq: ++stageMoveSeq,
+    mergedFiles: safeFiles,
+  });
+}
+
+/** Follow any confirmed moveLibraryDir whole-directory relocations recorded after `sinceSeq`. */
 export function resolveMovedStageDir(stageDir: string, sinceSeq = 0): string {
-  let current = path.resolve(stageDir);
+  const resolved = resolveMovedStage(
+    { dir: path.resolve(stageDir), name: path.basename(stageDir) },
+    sinceSeq,
+  );
+  return resolved.mergedFiles?.length ? path.resolve(stageDir) : resolved.dir;
+}
+
+/** Follow confirmed whole-directory moves or file-only merges recorded after `sinceSeq`. */
+export function resolveMovedStage(record: StageRecord, sinceSeq = 0): StageRecord {
+  if (record.mergedFiles?.length) return record;
+  let currentDir = path.resolve(record.dir);
+  let currentName = record.name;
+  let currentDev = record.dev;
+  let currentIno = record.ino;
   let cursorSeq = sinceSeq;
   const seen = new Set<string>();
   for (let hops = 0; hops < 16; hops++) {
-    const key = stagePathKey(current);
+    const key = stagePathKey(currentDir);
     if (seen.has(key)) break;
     seen.add(key);
     const next = movedStageDirs.get(key);
     if (!next || next.seq <= cursorSeq) break;
-    current = next.to;
+    if (next.kind === "merge") {
+      return {
+        dir: next.to,
+        name: path.basename(next.to),
+        mergedFiles: [...next.mergedFiles],
+      };
+    }
+    if (
+      currentDev !== undefined &&
+      currentIno !== undefined &&
+      next.oldDev !== undefined &&
+      next.oldIno !== undefined &&
+      (next.oldDev !== currentDev || next.oldIno !== currentIno)
+    ) {
+      break;
+    }
+    currentDir = next.to;
+    currentName = path.basename(next.to);
+    if (next.newDev !== undefined && next.newIno !== undefined) {
+      currentDev = next.newDev;
+      currentIno = next.newIno;
+    }
     cursorSeq = next.seq;
   }
-  return current;
+  return {
+    dir: currentDir,
+    name: currentName,
+    ...(currentDev !== undefined && currentIno !== undefined ? { dev: currentDev, ino: currentIno } : {}),
+  };
+}
+
+/** Atomically create a brand-new exclusive staging directory under `destBase`. */
+export async function allocateExclusiveStageDir(destBase: string): Promise<StageRecord> {
+  const base = path.resolve(destBase);
+  await fs.mkdir(base, { recursive: true });
+  for (let attempt = 0; attempt < 32; attempt++) {
+    const name = `.jukebox-stage-${randomBytes(8).toString("hex")}`;
+    const dir = path.join(base, name);
+    try {
+      await fs.mkdir(dir);
+      const stat = await fs.lstat(dir);
+      return { dir, name, dev: stat.dev, ino: stat.ino };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") continue;
+      throw err;
+    }
+  }
+  throw new Error("Could not allocate an exclusive download staging directory");
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -337,4 +479,57 @@ export async function discardStageDir(stageDir: string): Promise<void> {
   await withStageLock(stageDir, async () => {
     await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
   }, undefined, { onlyIfExists: true });
+}
+
+/** Remove only files or staging directories proven to belong to this job.
+ *  Never deletes an unowned conflict folder or unrelated files merged beside ours. */
+export async function discardStageRecord(
+  record: StageRecord,
+  fallbackBase?: string,
+): Promise<void> {
+  const resolvedDir = path.resolve(record.dir);
+  if (record.mergedFiles?.length) {
+    await withStageLock(resolvedDir, async () => {
+      for (const file of record.mergedFiles!) {
+        const resolvedFile = path.resolve(file);
+        if (!isStrictlyInside(resolvedDir, resolvedFile)) continue;
+        await fs.rm(resolvedFile, { force: true }).catch(() => {});
+        let parent = path.dirname(resolvedFile);
+        while (isStrictlyInside(resolvedDir, parent)) {
+          try {
+            await fs.rmdir(parent);
+          } catch {
+            break;
+          }
+          parent = path.dirname(parent);
+        }
+      }
+      await fs.rmdir(resolvedDir).catch(() => {});
+    }, undefined, { onlyIfExists: true });
+    return;
+  }
+
+  if (record.dev !== undefined && record.ino !== undefined) {
+    let removed = false;
+    await withStageLock(resolvedDir, async () => {
+      const stat = await fs.lstat(resolvedDir).catch(() => undefined);
+      if (stat && stat.isDirectory() && stat.dev === record.dev && stat.ino === record.ino) {
+        await fs.rm(resolvedDir, { recursive: true, force: true }).catch(() => {});
+        removed = true;
+      }
+    }, undefined, { onlyIfExists: true });
+    if (removed || !fallbackBase) return;
+    const candidate = path.join(path.resolve(fallbackBase), record.name);
+    if (stagePathKey(candidate) === stagePathKey(resolvedDir)) return;
+    // Only follow an external same-filesystem move when the exact (dev, ino) matches.
+    await withStageLock(candidate, async () => {
+      const stat = await fs.lstat(candidate).catch(() => undefined);
+      if (stat && stat.isDirectory() && stat.dev === record.dev && stat.ino === record.ino) {
+        await fs.rm(candidate, { recursive: true, force: true }).catch(() => {});
+      }
+    }, undefined, { onlyIfExists: true });
+    return;
+  }
+
+  await discardStageDir(resolvedDir);
 }

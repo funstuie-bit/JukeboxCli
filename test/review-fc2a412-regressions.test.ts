@@ -1109,3 +1109,261 @@ describe("Recheck-c2c8122 regressions: EIO protection, rekey preserveOriginal, l
     q.suspend();
   });
 });
+
+describe("Recheck-cfd2ee4 regressions: exclusive migration, stage ownership, uncertain aliases, linear scaling", () => {
+  it("never overwrites a destination created concurrently during owner migration", async () => {
+    const libraryDir = path.join(root, "mig-race");
+    const source = path.join(libraryDir, "YouTube", "Singles");
+    await fs.mkdir(source, { recursive: true });
+    const filePath = path.join(source, "A.mp3");
+    await fs.writeFile(filePath, "source-track");
+    const dest = path.join(libraryDir, "YouTube", "alice", "Singles", "A.mp3");
+
+    const lib = Library.empty();
+    await lib.upsert({
+      id: "youtube:0",
+      source: "youtube",
+      sourceTrackId: "0",
+      title: "Song 0",
+      addedAt: "2025",
+      fileSize: 12,
+      filePath,
+    });
+
+    // Inject a concurrent writer creating `dest` right after entryAt(dest) sees ENOENT.
+    const origLstat = fs.lstat;
+    let injected = false;
+    const spy = vi.spyOn(fs, "lstat").mockImplementation(async (p, ...rest) => {
+      const res = origLstat(p, ...rest);
+      if (!injected && String(p) === dest) {
+        return res.catch(async err => {
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+            injected = true;
+            await fs.writeFile(dest, "personal-soundtrack", { flag: "wx" });
+          }
+          throw err;
+        });
+      }
+      return res;
+    });
+    try {
+      const result = await migrateOwnerLayout(
+        lib,
+        { ...defaultConfig, libraryDir, youtubeHandle: "alice" },
+        new Map(),
+      );
+      expect(result.moved).toBe(0);
+      expect(await fs.readFile(dest, "utf8")).toBe("personal-soundtrack");
+      expect(await fs.readFile(filePath, "utf8")).toBe("source-track");
+      expect(lib.get("youtube:alice:0")?.pendingOwnerMove).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("preserves unrelated destination partials across move-merge and restart-after-conflict cancelAll", async () => {
+    // 1. Directory merge: moveLibraryDir moves our partial into a pre-existing stage dir
+    //    beside an unrelated sibling partial; cancelAll deletes ONLY our moved file.
+    const mergeOld = path.join(root, "merge-old");
+    const mergeNew = path.join(root, "merge-new");
+    const url = "https://example.invalid/merge-track.mp3";
+    const cfg = { ...defaultConfig, libraryDir: mergeOld, audioFormat: "mp3" as const };
+    const { stageName, stageDir: oldStageDir } = stageLocationFor({ url, sourceLabel: "Links", config: cfg });
+    const oldPart = path.join(oldStageDir, "Links", "Singles", "file.mp3.part");
+    const siblingPart = path.join(mergeNew, stageName, "Links", "Singles", "earlier-title.mp3.part");
+    const movedPart = path.join(mergeNew, stageName, "Links", "Singles", "file.mp3.part");
+    await fs.mkdir(path.dirname(oldPart), { recursive: true });
+    await fs.mkdir(path.dirname(siblingPart), { recursive: true });
+    await fs.writeFile(oldPart, "my-partial");
+    await fs.writeFile(siblingPart, "unrelated-sibling");
+
+    const q = new DownloadQueue(cfg, Library.empty(), 1, () => new Promise(() => {}));
+    q.enqueue([{ source: "link", sourceLabel: "Links", track: { id: "1", title: "T", downloadUrl: url } }]);
+    const st = await fs.lstat(oldStageDir);
+    Reflect.get(q, "recordStageRecord").call(q, q.getItems()[0]!, {
+      dir: oldStageDir,
+      name: stageName,
+      dev: st.dev,
+      ino: st.ino,
+    });
+    q.pauseAll();
+
+    const mergeRes = await moveLibraryDir(mergeOld, mergeNew, { indexedTracks: [], overwrite: false });
+    expect(mergeRes.movedFiles).toBe(1);
+    q.updateConfig({ ...cfg, libraryDir: mergeNew });
+    q.cancelAll();
+    await vi.waitFor(async () => {
+      await expect(fs.stat(movedPart)).rejects.toMatchObject({ code: "ENOENT" });
+    }, { timeout: 3000 });
+    expect(await fs.readFile(siblingPart, "utf8")).toBe("unrelated-sibling");
+    q.suspend();
+
+    // 2. Restart after skipped move conflict: restore + cancelAll deletes old owned stage
+    //    and leaves the skipped destination conflict untouched.
+    const restOld = path.join(root, "restart-old");
+    const restNew = path.join(root, "restart-new");
+    const cfg2 = { ...defaultConfig, libraryDir: restOld, audioFormat: "mp3" as const };
+    const { stageName: name2, stageDir: oldDir2 } = stageLocationFor({ url, sourceLabel: "Links", config: cfg2 });
+    const oldPart2 = path.join(oldDir2, "file.mp3.part");
+    const conflictPart2 = path.join(restNew, name2, "file.mp3.part");
+    await fs.mkdir(path.dirname(oldPart2), { recursive: true });
+    await fs.mkdir(path.dirname(conflictPart2), { recursive: true });
+    await fs.writeFile(oldPart2, "owned-old");
+    await fs.writeFile(conflictPart2, "other-profile");
+
+    const q2 = new DownloadQueue(cfg2, Library.empty(), 1, () => new Promise(() => {}));
+    q2.enqueue([{ source: "link", sourceLabel: "Links", track: { id: "1", title: "T", downloadUrl: url } }]);
+    const st2 = await fs.lstat(oldDir2);
+    Reflect.get(q2, "recordStageRecord").call(q2, q2.getItems()[0]!, {
+      dir: oldDir2,
+      name: name2,
+      dev: st2.dev,
+      ino: st2.ino,
+    });
+    q2.pauseAll();
+    const skipRes = await moveLibraryDir(restOld, restNew, { indexedTracks: [], overwrite: false });
+    expect(skipRes.movedFiles).toBe(0);
+    q2.updateConfig({ ...cfg2, libraryDir: restNew });
+    const saved = snapshotItems([...q2.getItems()]);
+    q2.suspend();
+
+    const restored = new DownloadQueue({ ...cfg2, libraryDir: restNew }, Library.empty(), 1, () => new Promise(() => {}));
+    restored.restore(saved);
+    restored.cancelAll();
+    await vi.waitFor(async () => {
+      await expect(fs.stat(oldPart2)).rejects.toMatchObject({ code: "ENOENT" });
+    }, { timeout: 3000 });
+    expect(await fs.readFile(conflictPart2, "utf8")).toBe("other-profile");
+    restored.suspend();
+  });
+
+  it("defers duplicate-ID merge when a protected alias realpath fails with EIO", async () => {
+    const libraryDir = path.join(root, "rekey-io");
+    const source = path.join(libraryDir, "YouTube", "Singles");
+    await fs.mkdir(source, { recursive: true });
+    const filePath = path.join(source, "A.mp3");
+    await fs.writeFile(filePath, "abc");
+    const alias = path.join(libraryDir, "mine.mp3");
+    await fs.symlink(filePath, alias);
+
+    const row: Track = {
+      id: "youtube:0",
+      source: "youtube",
+      sourceTrackId: "0",
+      title: "Song 0",
+      addedAt: "2025",
+      fileSize: 3,
+      filePath,
+    };
+    const lib = Library.empty();
+    await lib.upsertMany([
+      row,
+      { ...row, id: "youtube:alice:0", owner: "alice", addedAt: "2026", filePath: alias, preserveOriginal: true },
+    ]);
+
+    const origRealpath = fs.realpath;
+    let calls = 0;
+    const spy = vi.spyOn(fs, "realpath").mockImplementation(async (p, ...rest) => {
+      if (String(p) === alias && ++calls === 2) {
+        throw Object.assign(new Error("temporary read error"), { code: "EIO" });
+      }
+      return origRealpath(p, ...rest);
+    });
+    try {
+      await migrateOwnerLayout(lib, { ...defaultConfig, libraryDir, youtubeHandle: "alice" }, new Map());
+    } finally {
+      spy.mockRestore();
+    }
+
+    // Protected canonical row must still exist with preserveOriginal intact.
+    expect(lib.get("youtube:alice:0")?.preserveOriginal).toBe(true);
+    await reconcileLibrary(lib, new Map(), libraryDir);
+    const wiped = await wipeDownloads(lib, lib.all(), libraryDir);
+    expect(wiped.removed).toBe(0);
+    expect(await fs.readFile(alias, "utf8")).toBe("abc");
+  });
+
+  it("defers wipe deletion when a protected local symlink lookup fails with EACCES/EIO", async () => {
+    const libraryDir = path.join(root, "wipe-alias-io");
+    const source = path.join(libraryDir, "YouTube", "Singles");
+    await fs.mkdir(source, { recursive: true });
+    const filePath = path.join(source, "A.mp3");
+    await fs.writeFile(filePath, "abc");
+    const alias = path.join(libraryDir, "mine.mp3");
+    await fs.symlink(filePath, alias);
+
+    const dl: Track = {
+      id: "youtube:alice:0",
+      source: "youtube",
+      sourceTrackId: "0",
+      owner: "alice",
+      title: "Song 0",
+      addedAt: "2025",
+      fileSize: 3,
+      filePath,
+    };
+    const local: Track = {
+      id: "local:mine",
+      source: "local",
+      sourceTrackId: "mine",
+      title: "Mine",
+      addedAt: "2025",
+      fileSize: 3,
+      filePath: alias,
+    };
+    const lib = Library.empty();
+    await lib.upsertMany([dl, local]);
+
+    const origRealpath = fs.realpath;
+    const spy = vi.spyOn(fs, "realpath").mockImplementation(async (p, ...rest) => {
+      if (String(p) === alias) {
+        throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+      }
+      return origRealpath(p, ...rest);
+    });
+    try {
+      const wiped = await wipeDownloads(lib, lib.all(), libraryDir);
+      expect(wiped.removed).toBe(0);
+      expect(wiped.skipped).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await fs.readFile(alias, "utf8")).toBe("abc");
+  });
+
+  it("scales linearly in stat calls across many local album folders during first migration", async () => {
+    const libraryDir = path.join(root, "album-folders");
+    const source = path.join(libraryDir, "YouTube", "Singles");
+    await fs.mkdir(source, { recursive: true });
+    const n = 60;
+    const tracks: Track[] = [
+      ...Array.from({ length: n }, (_, i) => ({
+        id: `youtube:${i}`, source: "youtube" as const, sourceTrackId: String(i),
+        title: `Song ${i}`, addedAt: "2026", fileSize: 3, filePath: path.join(source, `Song ${i}.mp3`),
+      })),
+      ...Array.from({ length: n }, (_, i) => ({
+        id: `local:${i}`, source: "local" as const, sourceTrackId: String(i),
+        title: `Local ${i}`, addedAt: "2025", fileSize: 3,
+        filePath: path.join(libraryDir, `Album ${i}`, `Local ${i}.mp3`),
+      })),
+    ];
+    for (const t of tracks) {
+      await fs.mkdir(path.dirname(t.filePath), { recursive: true });
+      await fs.writeFile(t.filePath, "abc");
+    }
+    const lib = Library.empty();
+    await lib.upsertMany(tracks);
+
+    const statSpy = vi.spyOn(fs, "stat");
+    const first = await migrateOwnerLayout(lib, { ...defaultConfig, libraryDir, youtubeHandle: "alice" }, new Map());
+    expect(first.moved).toBe(n);
+    // Linear (at most ~2 sweeps = 2*n) instead of quadratic n*n (3,600).
+    expect(statSpy.mock.calls.length).toBeLessThanOrEqual(2 * n + 10);
+
+    statSpy.mockClear();
+    const second = await migrateOwnerLayout(lib, { ...defaultConfig, libraryDir, youtubeHandle: "alice" }, new Map());
+    expect(second.moved).toBe(0);
+    expect(statSpy.mock.calls.length).toBe(0);
+    statSpy.mockRestore();
+  });
+});

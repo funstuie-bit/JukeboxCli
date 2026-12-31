@@ -3,7 +3,7 @@ import path from "node:path";
 import type { Config } from "../config/config";
 import type { Library } from "./library";
 import { SOURCE_LABELS, libId } from "./types";
-import { entryAt, PathClaimIndex } from "./file-safety";
+import { entryAt, PathClaimIndex, publishExclusive } from "./file-safety";
 import { fileExists } from "./drift";
 import { ownerFromHandle } from "../sources/handle";
 import { sanitizeName } from "../ytdlp/args";
@@ -64,22 +64,46 @@ export async function migrateOwnerLayout(
     // dropping the track from the index with its file orphaned on disk.
     const newId = libId(t.source, t.sourceTrackId, owner);
     const idChanged = newId !== t.id;
-    const sameIndexedFile = async (a: string, b: string): Promise<boolean> => {
-      if (path.resolve(a).normalize().toLowerCase() === path.resolve(b).normalize().toLowerCase()) return true;
-      const [ra, rb] = await Promise.all([
-        fs.realpath(a).catch(() => undefined),
-        fs.realpath(b).catch(() => undefined),
-      ]);
-      return Boolean(ra && rb && ra.normalize().toLowerCase() === rb.normalize().toLowerCase());
+    const resolveRealOutcome = async (
+      file: string,
+    ): Promise<{ status: "ok"; real: string } | { status: "missing" } | { status: "error" }> => {
+      try {
+        return { status: "ok", real: (await fs.realpath(file)).normalize().toLowerCase() };
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "ENOTDIR") return { status: "missing" };
+        return { status: "error" };
+      }
+    };
+    const sameIndexedFile = async (a: string, b: string): Promise<"same" | "different" | "uncertain"> => {
+      if (path.resolve(a).normalize().toLowerCase() === path.resolve(b).normalize().toLowerCase()) return "same";
+      const [ra, rb] = await Promise.all([resolveRealOutcome(a), resolveRealOutcome(b)]);
+      if (ra.status === "error" || rb.status === "error") return "uncertain";
+      if (ra.status === "ok" && rb.status === "ok" && ra.real === rb.real) return "same";
+      return "different";
     };
     const backfillOnly = async (pendingOwnerMove = false, preserveOriginal = t.preserveOriginal): Promise<void> => {
       const live = library.get(t.id);
       if (live !== t) return;
       const displaced = idChanged ? library.get(newId) : undefined;
-      const inheritedPreserve = Boolean(
-        preserveOriginal ||
-          (displaced?.preserveOriginal && (await sameIndexedFile(displaced.filePath, t.filePath))),
-      );
+      let inheritedPreserve = Boolean(preserveOriginal);
+      if (!inheritedPreserve && displaced?.preserveOriginal) {
+        const identity = await sameIndexedFile(displaced.filePath, t.filePath);
+        if (identity === "uncertain") {
+          // Cannot verify whether the protected canonical row aliases this file:
+          // defer the ID merge so protection is never dropped on EACCES/EIO.
+          if (Boolean(t.pendingOwnerMove) !== pendingOwnerMove) {
+            const deferred = { ...t, pendingOwnerMove: pendingOwnerMove || undefined };
+            await library.upsert(deferred);
+            if (claimsVersion === library.getVersion() - 1) {
+              claims.replaceTrack(t, deferred);
+              claimsVersion = library.getVersion();
+            }
+          }
+          return;
+        }
+        if (identity === "same") inheritedPreserve = true;
+      }
       if (
         idChanged ||
         !t.owner ||
@@ -189,14 +213,37 @@ export async function migrateOwnerLayout(
         await backfillOnly(false, Boolean(liveNow.preserveOriginal || liveClaims.sharedWithLocal));
         continue;
       }
-      await fs.rename(t.filePath, canonical);
+      // Publish exclusively without ever replacing a destination created by
+      // another writer after the existence check, then unlink the source.
+      const preDisplaced = idChanged ? library.get(newId) : undefined;
+      if (preDisplaced?.preserveOriginal && !liveNow.preserveOriginal) {
+        const identity = await sameIndexedFile(preDisplaced.filePath, liveNow.filePath);
+        if (identity === "uncertain") {
+          await backfillOnly(true, liveNow.preserveOriginal);
+          continue;
+        }
+        if (identity === "same") {
+          await backfillOnly(false, true);
+          continue;
+        }
+      }
+      await publishExclusive(t.filePath, canonical);
+      try {
+        await fs.unlink(t.filePath);
+      } catch (unlinkErr) {
+        if ((unlinkErr as NodeJS.ErrnoException).code !== "ENOENT") {
+          await fs.unlink(canonical).catch(() => {});
+          throw unlinkErr;
+        }
+      }
       existsCache?.set(t.filePath, false);
       existsCache?.set(canonical, true);
       const displaced = idChanged ? library.get(newId) : undefined;
-      const inheritedPreserve = Boolean(
-        t.preserveOriginal ||
-          (displaced?.preserveOriginal && (await sameIndexedFile(displaced.filePath, canonical))),
-      );
+      let inheritedPreserve = Boolean(t.preserveOriginal);
+      if (!inheritedPreserve && displaced?.preserveOriginal) {
+        const identity = await sameIndexedFile(displaced.filePath, canonical);
+        if (identity !== "different") inheritedPreserve = true;
+      }
       const updated = {
         ...t,
         id: newId,

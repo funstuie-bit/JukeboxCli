@@ -3,7 +3,7 @@ import { entryAt } from "./file-safety";
 import { constants, promises as fs, realpathSync } from "node:fs";
 import path from "node:path";
 import type { Track } from "./types";
-import { isValidStageName, recordStageMove } from "../ytdlp/stage";
+import { isValidStageName, recordStageFileMerge, recordStageMove } from "../ytdlp/stage";
 
 export interface MoveProgress {
   movedFiles: number;
@@ -250,18 +250,47 @@ export async function moveLibraryDir(
     const dst = path.join(newRoot, e.name);
     const isStageDir = e.isDirectory() && isValidStageName(e.name);
     const movedBefore = result.movedFiles;
+    const srcStat = isStageDir ? await fs.lstat(src).catch(() => undefined) : undefined;
+    const dstExisted = Boolean(await entryAt(dst));
+    const recordStageOutcome = async (): Promise<void> => {
+      if (!isStageDir || result.movedFiles <= movedBefore) return;
+      if (!dstExisted && !(await entryAt(src))) {
+        const dstStat = await fs.lstat(dst).catch(() => undefined);
+        recordStageMove(src, dst, {
+          ...(srcStat ? { oldDev: srcStat.dev, oldIno: srcStat.ino } : {}),
+          ...(dstStat ? { newDev: dstStat.dev, newIno: dstStat.ino } : {}),
+        });
+        return;
+      }
+      // Destination stage directory already existed (or conflicts remained in src):
+      // record ONLY the exact files moved by this operation so unrelated partials
+      // in dst are never claimed, resumed, or deleted.
+      const mergedDstFiles: string[] = [];
+      for (const [movedSrc, movedDst] of movedPaths) {
+        if (isWithin(src, movedSrc) && isWithin(dst, movedDst)) {
+          mergedDstFiles.push(movedDst);
+        }
+      }
+      if (mergedDstFiles.length > 0) {
+        recordStageFileMerge(src, dst, mergedDstFiles);
+      }
+    };
     try {
       // Only rename a new directory wholesale. Individual files use
       // exclusive creation, even if another process races the move.
-      if (!e.isDirectory() || await entryAt(dst)) {
+      if (!e.isDirectory() || dstExisted) {
         await moveTree(src, dst);
-        if (isStageDir && result.movedFiles > movedBefore && !(await entryAt(src))) {
-          recordStageMove(src, dst);
-        }
+        await recordStageOutcome();
         continue;
       }
       await rename(src, dst);
-      if (isStageDir) recordStageMove(src, dst);
+      if (isStageDir) {
+        const dstStat = await fs.lstat(dst).catch(() => undefined);
+        recordStageMove(src, dst, {
+          ...(srcStat ? { oldDev: srcStat.dev, oldIno: srcStat.ino } : {}),
+          ...(dstStat ? { newDev: dstStat.dev, newIno: dstStat.ino } : {}),
+        });
+      }
       const tree = trees.get(e.name)!;
       for (const file of tree.files) {
         movedPaths.set(path.resolve(file), path.join(dst, path.relative(src, file)));
@@ -270,9 +299,7 @@ export async function moveLibraryDir(
       tick();
     } catch {
       await moveTree(src, dst);
-      if (isStageDir && result.movedFiles > movedBefore && !(await entryAt(src))) {
-        recordStageMove(src, dst);
-      }
+      await recordStageOutcome();
     }
   }
 

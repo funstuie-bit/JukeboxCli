@@ -7,16 +7,24 @@ import type { Track } from "./types";
 export async function exclusiveDownloads(rows: readonly Track[]) {
   const key = (file: string) => path.resolve(file).normalize().toLowerCase();
   const owners = new Map<string, Track | null>();
+  let uncertainProtectedAlias = false;
   for (const row of rows) {
     const file = key(row.filePath);
     const protectedFile = row.source === "local" || row.preserveOriginal || !row.fileSize;
     owners.set(file, protectedFile || owners.has(file) ? null : row);
     if (protectedFile) {
-      const real = await fs.realpath(row.filePath).catch(() => undefined);
-      if (real) owners.set(key(real), null);
+      const outcome = await resolveRealKey(row.filePath);
+      if (outcome.status === "ok") {
+        owners.set(outcome.key, null);
+      } else if (outcome.status === "error") {
+        // An unreadable protected entry (e.g. EACCES/EIO on a local symlink)
+        // could alias any download. Defer deletion until ownership is verifiable.
+        uncertainProtectedAlias = true;
+      }
     }
   }
   return (track: Track, canonical: string) => {
+    if (uncertainProtectedAlias) return false;
     const owner = owners.get(key(canonical));
     return owners.get(key(track.filePath)) === track && (owner === undefined || owner === track);
   };
@@ -62,9 +70,11 @@ export class PathClaimIndex {
   private readonly symlinkTracks = new Map<string, Track>();
   /** Tracks whose lstat or realpath hit a non-ENOENT I/O error. */
   private readonly erroredTracks = new Map<string, Track>();
-  /** Parent directories of regular local tracks, so an external unlink+symlink
-   *  replacement of a regular local file is still detected in O(dirs) stat calls. */
-  private readonly localParentDirs = new Map<string, { mtimeMs: number; ctimeMs: number; tracks: Track[] }>();
+  /** Parent directories of regular local tracks, lazily stat'd on refresh so
+   *  unchanged startups do zero dir stats and many-folder migrations stay O(N). */
+  private readonly localParentDirs = new Map<string, { mtimeMs?: number; ctimeMs?: number; tracks: Track[] }>();
+  private localParentDirsInitialized = false;
+  private lastLocalDirSweepAt = 0;
   private readonly trackRealKey = new Map<string, string>();
   private realpathsLocalPromise?: Promise<Map<string, { localCount: number; ids: Set<string> }>>;
   private realpathsAllPromise?: Promise<Map<string, { localCount: number; ids: Set<string> }>>;
@@ -139,16 +149,11 @@ export class PathClaimIndex {
     }
   }
 
-  private async recordLocalParentDir(row: Track): Promise<void> {
+  private recordLocalParentDir(row: Track): void {
     const parent = path.dirname(row.filePath);
     let entry = this.localParentDirs.get(parent);
     if (!entry) {
-      const stat = await fs.stat(parent).catch(() => undefined);
-      entry = {
-        mtimeMs: stat?.mtimeMs ?? -1,
-        ctimeMs: stat?.ctimeMs ?? -1,
-        tracks: [],
-      };
+      entry = { tracks: [] };
       this.localParentDirs.set(parent, entry);
     }
     entry.tracks.push(row);
@@ -174,7 +179,7 @@ export class PathClaimIndex {
         if (isSymlink) {
           this.symlinkTracks.set(row.id, row);
         } else if (row.source === "local") {
-          await this.recordLocalParentDir(row);
+          this.recordLocalParentDir(row);
         }
         const outcome = await this.cachedRealKey(row.filePath);
         if (outcome.status === "ok") {
@@ -193,34 +198,57 @@ export class PathClaimIndex {
   }
 
   /**
-   * Re-resolve only paths that could plausibly have changed: symlinks,
-   * previously errored paths, and regular local tracks whose parent directory
-   * changed since the snapshot. Keeps the last known protection intact on
-   * transient I/O errors (EIO/EACCES) and flags uncertainty so destructive
-   * moves defer safely.
+   * Re-resolve paths that could plausibly have changed: always checks known
+   * symlinks and previously errored paths, plus parent directories of regular
+   * local tracks (checked on every move for small layouts, or periodically for
+   * many-folder album libraries so first migration stays linear). Keeps prior
+   * protection intact on transient I/O errors and flags uncertainty.
    */
   private async refreshDynamicRealpaths(
     byRealKey: Map<string, { localCount: number; ids: Set<string> }>,
+    focusDirs?: readonly string[],
   ): Promise<boolean> {
     const candidates = new Map<string, Track>();
     for (const [id, t] of this.symlinkTracks) candidates.set(id, t);
     for (const [id, t] of this.erroredTracks) candidates.set(id, t);
 
-    // Check parent dir timestamps of regular local rows (typically 1 stat call
-    // for all local rows in a folder; 0 realpath calls when unchanged).
-    for (const [dir, info] of this.localParentDirs) {
+    const LOCAL_DIR_ALWAYS_SWEEP_MAX = 8;
+    const LOCAL_DIR_SWEEP_INTERVAL_MS = 250;
+    const now = performance.now();
+    const shouldSweepAll =
+      this.localParentDirs.size > 0 &&
+      (!this.localParentDirsInitialized ||
+        this.localParentDirs.size <= LOCAL_DIR_ALWAYS_SWEEP_MAX ||
+        now - this.lastLocalDirSweepAt >= LOCAL_DIR_SWEEP_INTERVAL_MS);
+
+    const checkDir = async (dir: string, info: { mtimeMs?: number; ctimeMs?: number; tracks: Track[] }): Promise<boolean> => {
       try {
         const st = await fs.stat(dir);
-        if (st.mtimeMs !== info.mtimeMs || st.ctimeMs !== info.ctimeMs) {
+        if (info.mtimeMs === undefined || info.ctimeMs === undefined) {
+          info.mtimeMs = st.mtimeMs;
+          info.ctimeMs = st.ctimeMs;
+        } else if (st.mtimeMs !== info.mtimeMs || st.ctimeMs !== info.ctimeMs) {
           info.mtimeMs = st.mtimeMs;
           info.ctimeMs = st.ctimeMs;
           for (const t of info.tracks) candidates.set(t.id, t);
         }
+        return false;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
-        if (code !== "ENOENT" && code !== "ENOTDIR") {
-          return true;
-        }
+        return code !== "ENOENT" && code !== "ENOTDIR";
+      }
+    };
+
+    if (shouldSweepAll) {
+      this.localParentDirsInitialized = true;
+      this.lastLocalDirSweepAt = now;
+      for (const [dir, info] of this.localParentDirs) {
+        if (await checkDir(dir, info)) return true;
+      }
+    } else if (focusDirs?.length) {
+      for (const dir of focusDirs) {
+        const info = this.localParentDirs.get(dir);
+        if (info && (await checkDir(dir, info))) return true;
       }
     }
 
@@ -325,7 +353,7 @@ export class PathClaimIndex {
       const byRealKey = await this.ensureRealpaths(options.checkAllRealpaths ? "all" : "local");
       if (this.erroredTracks.size > 0) uncertain = true;
       if (options.refreshAliases) {
-        if (await this.refreshDynamicRealpaths(byRealKey)) uncertain = true;
+        if (await this.refreshDynamicRealpaths(byRealKey, [path.dirname(track.filePath)])) uncertain = true;
       }
       const targetKey = pathKey(track.filePath);
       const targetOutcome = await this.cachedRealKey(track.filePath);
