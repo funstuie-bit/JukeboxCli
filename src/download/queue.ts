@@ -20,7 +20,6 @@ import {
 } from "../ytdlp/ytdlp";
 import {
   currentStageMoveSeq,
-  discardDownloadStage,
   discardStageRecord,
   isValidStageName,
   isValidStageRecord,
@@ -863,7 +862,9 @@ export class DownloadQueue extends EventEmitter {
     for (const rec of owned) {
       const resolved = resolve(rec.dir);
       if (!rec.mergedFiles?.length && completedResolved && resolved === completedResolved) continue;
-      const key = rec.mergedFiles?.length ? `${resolved}\0${rec.mergedFiles.join("\0")}` : resolved;
+      const key = rec.mergedFiles?.length
+        ? `${resolved}\0${rec.mergedFiles.map(f => `${f.path}:${f.dev}:${f.ino}`).join("\0")}`
+        : resolved;
       if (seen.has(key)) continue;
       seen.add(key);
       candidates.push({ ...rec, dir: resolved });
@@ -878,51 +879,32 @@ export class DownloadQueue extends EventEmitter {
     }
   }
 
-  /** Remove partial staging folders for explicitly discarded items unless another item shares them. */
+  /** Remove partial staging folders ONLY for discarded items with verified stage claims.
+   *  Unstarted pending rows never claim or delete an existing partial by name. */
   private discardStagesFor(discarded: readonly QueueItem[]): void {
     if (!discarded.length) return;
-    const keep = this.activeStageDirs();
     const ownedToRemove: StageRecord[] = [];
     const seenOwned = new Set<string>();
-    const unrecorded: QueueItem[] = [];
+    let keep: Set<string> | undefined;
     for (const item of discarded) {
       const owned = this.ownedStageRecordsForItem(item);
       if (owned.length > 0) {
+        keep ??= this.activeStageDirs();
         for (const rec of owned) {
           if (!rec.mergedFiles?.length && keep.has(rec.dir)) continue;
-          const key = rec.mergedFiles?.length ? `${rec.dir}\0${rec.mergedFiles.join("\0")}` : rec.dir;
+          const key = rec.mergedFiles?.length
+            ? `${rec.dir}\0${rec.mergedFiles.map(f => `${f.path}:${f.dev}:${f.ino}`).join("\0")}`
+            : rec.dir;
           if (seenOwned.has(key)) continue;
           seenOwned.add(key);
           ownedToRemove.push(rec);
         }
-      } else {
-        unrecorded.push(item);
       }
       this.forgetStage(item);
     }
-    const configSnapshot = this.config;
-    const destBase = this.currentDestBase(configSnapshot);
-    if (ownedToRemove.length === 0 && unrecorded.length === 0) return;
-    void (async () => {
-      const toRemove: StageRecord[] = [...ownedToRemove];
-      const seenDir = new Set(toRemove.filter(r => !r.mergedFiles?.length).map(r => r.dir));
-      if (unrecorded.length > 0) {
-        // One directory listing skips all unrecorded items in O(1) when no
-        // staging folders exist on disk (e.g. canceling 10,000 restored rows).
-        const entries = await fs.readdir(destBase).catch(() => [] as string[]);
-        const existingStages = new Set(entries.filter(isValidStageName));
-        if (existingStages.size > 0) {
-          for (const item of unrecorded) {
-            const loc = stageLocationFor(this.stageTargetFor(item, item.track.downloadUrl, configSnapshot));
-            if (existingStages.has(loc.stageName) && !keep.has(loc.stageDir) && !seenDir.has(loc.stageDir)) {
-              seenDir.add(loc.stageDir);
-              toRemove.push({ dir: loc.stageDir, name: loc.stageName });
-            }
-          }
-        }
-      }
-      await this.discardStageRecordList(toRemove, destBase);
-    })();
+    if (ownedToRemove.length === 0) return;
+    const destBase = this.currentDestBase(this.config);
+    void this.discardStageRecordList(ownedToRemove, destBase);
   }
 
   /** Cached per-library-version claim index for O(1) duplicate/shared path checks. */
@@ -1415,7 +1397,7 @@ export class DownloadQueue extends EventEmitter {
    * whole-batch auto-pause still fires; aborts (cancel/pause) stop immediately.
    */
   private async downloadWithRetry(
-    params: DownloadParams,
+    buildParams: () => DownloadParams,
     signal: AbortSignal,
     onProgress: (p: DownloadProgress) => void,
     maxRetries = 2,
@@ -1426,7 +1408,7 @@ export class DownloadQueue extends EventEmitter {
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       if (signal.aborted) return { status: "canceled" };
       try {
-        return await downloadTrack(params, onProgress);
+        return await downloadTrack(buildParams(), onProgress);
       } catch (e) {
         if (signal.aborted) return { status: "canceled" };
         lastError = e;
@@ -1579,19 +1561,22 @@ export class DownloadQueue extends EventEmitter {
     }
 
     try {
-      const ownedStages = this.ownedStageRecordsForItem(item);
+      const stageTarget = this.stageTargetFor(item, url);
       let claimedStageDir: string | undefined;
-      const downloadParams: DownloadParams = {
-        ...this.stageTargetFor(item, url),
+      const buildDownloadParams = (): DownloadParams => ({
+        ...stageTarget,
         signal: controller.signal,
-        ownedStages,
+        // Refresh verified stage ownership before every attempt so automatic
+        // retries resume the stage claimed on attempt 0 while still rejecting
+        // unrelated destination conflicts.
+        ownedStages: this.ownedStageRecordsForItem(item),
         onStageClaimed: (rec) => {
           claimedStageDir = rec.dir;
           this.recordStageRecord(item, rec);
         },
-      };
+      });
       const res = await this.downloadWithRetry(
-        downloadParams,
+        buildDownloadParams,
         controller.signal,
         (p) => {
           if (p.percent !== undefined) item.percent = p.percent;
@@ -1619,7 +1604,7 @@ export class DownloadQueue extends EventEmitter {
 
       if (res.status === "ratelimited") {
         // Don't fail it: keep it (with its .part) and pause the whole queue.
-        if (!claimedStageDir) this.rememberStage(item, downloadParams);
+        if (!claimedStageDir) this.rememberStage(item, stageTarget);
         item.status = "paused";
         if (res.error) this.logFailure(item, res.error);
         this.onRateLimited(RATE_LIMITED);
@@ -1628,20 +1613,15 @@ export class DownloadQueue extends EventEmitter {
         item.status = this.suspended ? "paused" : (this.pausing.get(item.id) ?? "canceled");
         if (item.status === "canceled") {
           item.percent = 0;
-          if (!claimedStageDir) {
-            const keep = this.activeStageDirs();
-            const dir = stageLocationFor(downloadParams).stageDir;
-            if (!keep.has(dir)) void discardDownloadStage(downloadParams);
-          }
           this.discardStagesFor([item]);
         } else if (!claimedStageDir) {
-          this.rememberStage(item, downloadParams);
+          this.rememberStage(item, stageTarget);
         }
         item.phase = undefined;
       } else if (res.status === "downloaded" && res.meta) {
         const completedStageDir =
           claimedStageDir ??
-          (this.itemStageDirs.has(item.id) ? stageLocationFor(downloadParams).stageDir : undefined);
+          (this.itemStageDirs.has(item.id) ? stageLocationFor(stageTarget).stageDir : undefined);
         const m = res.meta;
         // Never index a song the player can't open: if the reported file isn't
         // actually on disk, surface it as a failure instead of a dead row. The
@@ -1695,7 +1675,7 @@ export class DownloadQueue extends EventEmitter {
       } else {
         const completedStageDir =
           claimedStageDir ??
-          (this.itemStageDirs.has(item.id) ? stageLocationFor(downloadParams).stageDir : undefined);
+          (this.itemStageDirs.has(item.id) ? stageLocationFor(stageTarget).stageDir : undefined);
         await this.discardObsoleteStages(item, completedStageDir);
         this.forgetStage(item);
         item.percent = 100;

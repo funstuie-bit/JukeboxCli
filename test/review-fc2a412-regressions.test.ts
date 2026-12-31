@@ -790,19 +790,21 @@ describe("Recheck-2ba8c30 regressions: stage locks, retargeted symlinks, lifecyc
     const newStage = stageLocationFor({ ...baseParams, config: { ...defaultConfig, libraryDir: newRoot, audioFormat: "mp3" } }).stageDir;
     expect(path.basename(oldStage)).toBe(path.basename(newStage));
 
-    // Paused item discarded via cancel / cancelAll / clearAll cleans up its staged partial.
+    // Paused item with a verified stage claim discarded via cancel / cancelAll / clearAll cleans up its staged partial.
     for (const action of ["cancel", "cancelAll", "clearAll"] as const) {
       const libDir = path.join(root, `discard-${action}`);
       const cfg = { ...defaultConfig, libraryDir: libDir, audioFormat: "mp3" };
-      const stageDir = stageLocationFor({ ...baseParams, config: cfg }).stageDir;
+      const { stageDir, stageName } = stageLocationFor({ ...baseParams, config: cfg });
       await fs.mkdir(stageDir, { recursive: true });
       await fs.writeFile(path.join(stageDir, "partial.mp3.part"), "part");
+      const st = await fs.lstat(stageDir);
 
       const q = new DownloadQueue(cfg, Library.empty(), 1, () => new Promise(() => {}));
       q.enqueue([{ source: "link", sourceLabel: "Links", track: { id: "1", title: "T", downloadUrl: baseParams.url } }]);
-      const id = q.getItems()[0]!.id;
-      q.pause(id);
-      if (action === "cancel") q.cancel(id);
+      const item = q.getItems()[0]!;
+      Reflect.get(q, "recordStageRecord").call(q, item, { dir: stageDir, name: stageName, dev: st.dev, ino: st.ino });
+      q.pause(item.id);
+      if (action === "cancel") q.cancel(item.id);
       else if (action === "cancelAll") q.cancelAll();
       else q.clearAll();
       await vi.waitFor(async () => {
@@ -1365,5 +1367,165 @@ describe("Recheck-cfd2ee4 regressions: exclusive migration, stage ownership, unc
     expect(second.moved).toBe(0);
     expect(statSpy.mock.calls.length).toBe(0);
     statSpy.mockRestore();
+  });
+});
+
+describe("Recheck-5b16d2a regressions: many-folder symlink swap, publish swap race, unstarted cancel & merge chains", () => {
+  it("catches a regular local file replaced by a symlink mid-migration across >8 local folders", async () => {
+    const { unlinkSync, symlinkSync } = await import("node:fs");
+    const libraryDir = path.join(root, "nine-folders");
+    const source = path.join(libraryDir, "YouTube", "Singles");
+    await fs.mkdir(source, { recursive: true });
+    const A = path.join(source, "A.mp3");
+    const B = path.join(source, "B.mp3");
+    const alias = path.join(libraryDir, "mine.mp3");
+    await Promise.all([fs.writeFile(A, "aaa"), fs.writeFile(B, "bbb"), fs.writeFile(alias, "xxx")]);
+
+    const rows: Track[] = [A, B].map((filePath, i) => ({
+      id: `youtube:${i}`, source: "youtube" as const, sourceTrackId: String(i),
+      title: `Song ${i}`, addedAt: String(2026 - i), fileSize: 3, filePath,
+    }));
+    const locals: Track[] = [{ ...rows[1]!, id: "local:mine", source: "local", sourceTrackId: "mine", filePath: alias }];
+    for (let i = 1; i < 12; i++) {
+      const dir = path.join(libraryDir, `album${i}`);
+      await fs.mkdir(dir);
+      const fp = path.join(dir, "song.mp3");
+      await fs.writeFile(fp, "ddd");
+      locals.push({ ...locals[0]!, id: `local:${i}`, sourceTrackId: String(i), filePath: fp });
+    }
+    const lib = Library.empty();
+    await lib.upsertMany([...rows, ...locals]);
+
+    let swapped = false;
+    lib.onChange(() => {
+      if (swapped) return;
+      swapped = true;
+      unlinkSync(alias);
+      symlinkSync(B, alias);
+    });
+
+    const res = await migrateOwnerLayout(lib, { ...defaultConfig, libraryDir, youtubeHandle: "alice" }, new Map());
+    expect(res.moved).toBe(1);
+    expect(await fs.readFile(alias, "utf8")).toBe("bbb");
+    await reconcileLibrary(lib, new Map(), libraryDir);
+    const wiped = await wipeDownloads(lib, lib.all(), libraryDir);
+    expect(wiped).toEqual({ removed: 1, failed: 0, skipped: 1 });
+    expect(await fs.readFile(alias, "utf8")).toBe("bbb");
+  });
+
+  it("preserves both files when source or destination is replaced right after fs.link during migration", async () => {
+    for (const mode of ["source", "dest"] as const) {
+      const libraryDir = path.join(root, `swap-${mode}`);
+      const source = path.join(libraryDir, "YouTube", "Singles");
+      await fs.mkdir(source, { recursive: true });
+      const filePath = path.join(source, "A.mp3");
+      const replacement = path.join(root, `replacement-${mode}.mp3`);
+      const dest = path.join(libraryDir, "YouTube", "alice", "Singles", "A.mp3");
+      await Promise.all([fs.writeFile(filePath, "abc"), fs.writeFile(replacement, "sync replacement")]);
+
+      const lib = Library.empty();
+      await lib.upsert({
+        id: "youtube:0", source: "youtube", sourceTrackId: "0",
+        title: "Song 0", addedAt: "2025", fileSize: 3, filePath,
+      });
+
+      const origLink = fs.link;
+      const spy = vi.spyOn(fs, "link").mockImplementation(async (src, dst) => {
+        await origLink(src, dst);
+        if (String(src) === filePath && String(dst) === dest) {
+          await fs.rename(replacement, mode === "source" ? filePath : dest);
+        }
+      });
+      try {
+        const res = await migrateOwnerLayout(lib, { ...defaultConfig, libraryDir, youtubeHandle: "alice" }, new Map());
+        expect(res.moved).toBe(0);
+      } finally {
+        spy.mockRestore();
+      }
+      const contents = await Promise.all([fs.readFile(filePath, "utf8"), fs.readFile(dest, "utf8")]);
+      expect(contents.sort()).toEqual(["abc", "sync replacement"]);
+    }
+  });
+
+  it("never deletes another queue's partial when canceling an unstarted pending row, preserves replaced merged files, and follows double moves", async () => {
+    const url = "https://example.invalid/stage-safety.mp3";
+
+    // 1. Unstarted pending row in a second queue must NOT delete first queue's paused stage.
+    const sharedLib = path.join(root, "shared-unstarted");
+    const cfgShared = { ...defaultConfig, libraryDir: sharedLib, audioFormat: "mp3" as const };
+    const { stageDir: sharedStage, stageName: sharedName } = stageLocationFor({ url, sourceLabel: "Links", config: cfgShared });
+    const sharedPart = path.join(sharedStage, "file.mp3.part");
+    await fs.mkdir(sharedStage, { recursive: true });
+    await fs.writeFile(sharedPart, "queue-1-partial");
+
+    const contender = new DownloadQueue(cfgShared, Library.empty(), 1, () => new Promise(() => {}));
+    contender.enqueue([
+      { source: "link", sourceLabel: "Links", track: { id: "0", title: "Other", downloadUrl: url + "?other" } },
+      { source: "link", sourceLabel: "Links", track: { id: "1", title: "Same", downloadUrl: url } },
+    ]);
+    expect(contender.getItems()[1]!.status).toBe("pending");
+    contender.cancelAll();
+    await new Promise(r => setTimeout(r, 100));
+    expect(await fs.readFile(sharedPart, "utf8")).toBe("queue-1-partial");
+    contender.suspend();
+    expect(sharedName).toMatch(/^\.jukebox-stage-/);
+
+    // 2. Replaced merged partial is NOT deleted by cancelAll.
+    const repOld = path.join(root, "rep-old");
+    const repNew = path.join(root, "rep-new");
+    const cfgRep = { ...defaultConfig, libraryDir: repOld, audioFormat: "mp3" as const };
+    const { stageDir: repStage, stageName: repName } = stageLocationFor({ url, sourceLabel: "Links", config: cfgRep });
+    const repOrig = path.join(repStage, "Links", "Singles", "file.mp3.part");
+    const repSibling = path.join(repNew, repName, "Links", "Singles", "earlier.mp3.part");
+    const repMoved = path.join(repNew, repName, "Links", "Singles", "file.mp3.part");
+    await fs.mkdir(path.dirname(repOrig), { recursive: true });
+    await fs.mkdir(path.dirname(repSibling), { recursive: true });
+    await fs.writeFile(repOrig, "ours");
+    await fs.writeFile(repSibling, "unrelated");
+
+    const qRep = new DownloadQueue(cfgRep, Library.empty(), 1, () => new Promise(() => {}));
+    qRep.enqueue([{ source: "link", sourceLabel: "Links", track: { id: "1", title: "T", downloadUrl: url } }]);
+    const repSt = await fs.lstat(repStage);
+    Reflect.get(qRep, "recordStageRecord").call(qRep, qRep.getItems()[0]!, { dir: repStage, name: repName, dev: repSt.dev, ino: repSt.ino });
+    qRep.pauseAll();
+    await moveLibraryDir(repOld, repNew, { indexedTracks: [], overwrite: false });
+    await fs.rename(repMoved, repMoved + ".backup");
+    await fs.writeFile(repMoved, "replacement-file");
+    qRep.updateConfig({ ...cfgRep, libraryDir: repNew });
+    qRep.cancelAll();
+    await new Promise(r => setTimeout(r, 150));
+    expect(await fs.readFile(repMoved, "utf8")).toBe("replacement-file");
+    expect(await fs.readFile(repSibling, "utf8")).toBe("unrelated");
+    qRep.suspend();
+
+    // 3. Double move (old -> new [merge] -> third [move]): cancelAll deletes only our moved file in third.
+    const d1 = path.join(root, "double-1");
+    const d2 = path.join(root, "double-2");
+    const d3 = path.join(root, "double-3");
+    const cfgD = { ...defaultConfig, libraryDir: d1, audioFormat: "mp3" as const };
+    const { stageDir: dStage, stageName: dName } = stageLocationFor({ url, sourceLabel: "Links", config: cfgD });
+    const dOrig = path.join(dStage, "Links", "Singles", "file.mp3.part");
+    const dSibling2 = path.join(d2, dName, "Links", "Singles", "earlier.mp3.part");
+    const dOurs3 = path.join(d3, dName, "Links", "Singles", "file.mp3.part");
+    const dSibling3 = path.join(d3, dName, "Links", "Singles", "earlier.mp3.part");
+    await fs.mkdir(path.dirname(dOrig), { recursive: true });
+    await fs.mkdir(path.dirname(dSibling2), { recursive: true });
+    await fs.writeFile(dOrig, "ours");
+    await fs.writeFile(dSibling2, "unrelated");
+
+    const qD = new DownloadQueue(cfgD, Library.empty(), 1, () => new Promise(() => {}));
+    qD.enqueue([{ source: "link", sourceLabel: "Links", track: { id: "1", title: "T", downloadUrl: url } }]);
+    const dSt = await fs.lstat(dStage);
+    Reflect.get(qD, "recordStageRecord").call(qD, qD.getItems()[0]!, { dir: dStage, name: dName, dev: dSt.dev, ino: dSt.ino });
+    qD.pauseAll();
+    expect((await moveLibraryDir(d1, d2, { indexedTracks: [], overwrite: false })).movedFiles).toBe(1);
+    await moveLibraryDir(d2, d3, { indexedTracks: [], overwrite: false });
+    qD.updateConfig({ ...cfgD, libraryDir: d3 });
+    qD.cancelAll();
+    await vi.waitFor(async () => {
+      await expect(fs.stat(dOurs3)).rejects.toMatchObject({ code: "ENOENT" });
+    }, { timeout: 3000 });
+    expect(await fs.readFile(dSibling3, "utf8")).toBe("unrelated");
+    qD.suspend();
   });
 });

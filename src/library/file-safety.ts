@@ -70,11 +70,10 @@ export class PathClaimIndex {
   private readonly symlinkTracks = new Map<string, Track>();
   /** Tracks whose lstat or realpath hit a non-ENOENT I/O error. */
   private readonly erroredTracks = new Map<string, Track>();
-  /** Parent directories of regular local tracks, lazily stat'd on refresh so
-   *  unchanged startups do zero dir stats and many-folder migrations stay O(N). */
-  private readonly localParentDirs = new Map<string, { mtimeMs?: number; ctimeMs?: number; tracks: Track[] }>();
-  private localParentDirsInitialized = false;
-  private lastLocalDirSweepAt = 0;
+  /** Regular local tracks with their initial lstat identity (dev, ino) so any
+   *  replacement by a symlink or different inode is caught even within the same
+   *  coarse filesystem timestamp tick, in O(local) lstat calls per sweep. */
+  private readonly regularLocalIdentity = new Map<string, { track: Track; dev: number; ino: number }>();
   private readonly trackRealKey = new Map<string, string>();
   private realpathsLocalPromise?: Promise<Map<string, { localCount: number; ids: Set<string> }>>;
   private realpathsAllPromise?: Promise<Map<string, { localCount: number; ids: Set<string> }>>;
@@ -149,16 +148,6 @@ export class PathClaimIndex {
     }
   }
 
-  private recordLocalParentDir(row: Track): void {
-    const parent = path.dirname(row.filePath);
-    let entry = this.localParentDirs.get(parent);
-    if (!entry) {
-      entry = { tracks: [] };
-      this.localParentDirs.set(parent, entry);
-    }
-    entry.tracks.push(row);
-  }
-
   private ensureRealpaths(mode: "local" | "all"): Promise<Map<string, { localCount: number; ids: Set<string> }>> {
     if (this.realpathsAllPromise) return this.realpathsAllPromise;
     if (mode === "local" && this.realpathsLocalPromise) return this.realpathsLocalPromise;
@@ -167,9 +156,11 @@ export class PathClaimIndex {
       const map = new Map<string, { localCount: number; ids: Set<string> }>();
       for (const row of list) {
         let isSymlink = false;
+        let regularStat: Stats | undefined;
         try {
           const st = await fs.lstat(row.filePath);
           isSymlink = st.isSymbolicLink();
+          if (!isSymlink && row.source === "local") regularStat = st;
         } catch (err) {
           const code = (err as NodeJS.ErrnoException).code;
           if (code !== "ENOENT" && code !== "ENOTDIR") {
@@ -178,8 +169,8 @@ export class PathClaimIndex {
         }
         if (isSymlink) {
           this.symlinkTracks.set(row.id, row);
-        } else if (row.source === "local") {
-          this.recordLocalParentDir(row);
+        } else if (regularStat) {
+          this.regularLocalIdentity.set(row.id, { track: row, dev: regularStat.dev, ino: regularStat.ino });
         }
         const outcome = await this.cachedRealKey(row.filePath);
         if (outcome.status === "ok") {
@@ -198,62 +189,45 @@ export class PathClaimIndex {
   }
 
   /**
-   * Re-resolve paths that could plausibly have changed: always checks known
-   * symlinks and previously errored paths, plus parent directories of regular
-   * local tracks (checked on every move for small layouts, or periodically for
-   * many-folder album libraries so first migration stays linear). Keeps prior
-   * protection intact on transient I/O errors and flags uncertainty.
+   * Re-resolve paths that could plausibly have changed: known symlinks,
+   * previously errored paths, and any regular local file whose lstat identity
+   * changed (e.g. replaced with a symlink or different inode, immune to coarse
+   * directory mtime granularity). Keeps prior protection intact on transient
+   * I/O errors and flags uncertainty.
    */
   private async refreshDynamicRealpaths(
     byRealKey: Map<string, { localCount: number; ids: Set<string> }>,
-    focusDirs?: readonly string[],
   ): Promise<boolean> {
     const candidates = new Map<string, Track>();
     for (const [id, t] of this.symlinkTracks) candidates.set(id, t);
     for (const [id, t] of this.erroredTracks) candidates.set(id, t);
 
-    const LOCAL_DIR_ALWAYS_SWEEP_MAX = 8;
-    const LOCAL_DIR_SWEEP_INTERVAL_MS = 250;
-    const now = performance.now();
-    const shouldSweepAll =
-      this.localParentDirs.size > 0 &&
-      (!this.localParentDirsInitialized ||
-        this.localParentDirs.size <= LOCAL_DIR_ALWAYS_SWEEP_MAX ||
-        now - this.lastLocalDirSweepAt >= LOCAL_DIR_SWEEP_INTERVAL_MS);
-
-    const checkDir = async (dir: string, info: { mtimeMs?: number; ctimeMs?: number; tracks: Track[] }): Promise<boolean> => {
+    let uncertain = false;
+    for (const [id, info] of this.regularLocalIdentity) {
       try {
-        const st = await fs.stat(dir);
-        if (info.mtimeMs === undefined || info.ctimeMs === undefined) {
-          info.mtimeMs = st.mtimeMs;
-          info.ctimeMs = st.ctimeMs;
-        } else if (st.mtimeMs !== info.mtimeMs || st.ctimeMs !== info.ctimeMs) {
-          info.mtimeMs = st.mtimeMs;
-          info.ctimeMs = st.ctimeMs;
-          for (const t of info.tracks) candidates.set(t.id, t);
+        const st = await fs.lstat(info.track.filePath);
+        if (st.isSymbolicLink() || st.dev !== info.dev || st.ino !== info.ino) {
+          candidates.set(id, info.track);
+          if (st.isSymbolicLink()) {
+            this.symlinkTracks.set(id, info.track);
+            this.regularLocalIdentity.delete(id);
+          } else {
+            info.dev = st.dev;
+            info.ino = st.ino;
+          }
         }
-        return false;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
-        return code !== "ENOENT" && code !== "ENOTDIR";
-      }
-    };
-
-    if (shouldSweepAll) {
-      this.localParentDirsInitialized = true;
-      this.lastLocalDirSweepAt = now;
-      for (const [dir, info] of this.localParentDirs) {
-        if (await checkDir(dir, info)) return true;
-      }
-    } else if (focusDirs?.length) {
-      for (const dir of focusDirs) {
-        const info = this.localParentDirs.get(dir);
-        if (info && (await checkDir(dir, info))) return true;
+        if (code !== "ENOENT" && code !== "ENOTDIR") {
+          this.erroredTracks.set(id, info.track);
+          uncertain = true;
+        } else {
+          candidates.set(id, info.track);
+        }
       }
     }
 
-    if (candidates.size === 0) return false;
-    let uncertain = false;
+    if (candidates.size === 0) return uncertain;
     for (const row of candidates.values()) {
       const outcome = await resolveRealKey(row.filePath);
       if (outcome.status === "error") {
@@ -281,6 +255,13 @@ export class PathClaimIndex {
       }
     }
     return uncertain;
+  }
+
+  /** Run one full live refresh of symlinks, errored tracks, and all regular local files. */
+  async refreshAllDynamic(): Promise<boolean> {
+    const byRealKey = await this.ensureRealpaths("all");
+    const refreshUncertain = await this.refreshDynamicRealpaths(byRealKey);
+    return refreshUncertain || this.erroredTracks.size > 0;
   }
 
   /**
@@ -353,7 +334,7 @@ export class PathClaimIndex {
       const byRealKey = await this.ensureRealpaths(options.checkAllRealpaths ? "all" : "local");
       if (this.erroredTracks.size > 0) uncertain = true;
       if (options.refreshAliases) {
-        if (await this.refreshDynamicRealpaths(byRealKey, [path.dirname(track.filePath)])) uncertain = true;
+        if (await this.refreshDynamicRealpaths(byRealKey)) uncertain = true;
       }
       const targetKey = pathKey(track.filePath);
       const targetOutcome = await this.cachedRealKey(track.filePath);

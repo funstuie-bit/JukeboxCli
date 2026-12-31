@@ -3,7 +3,7 @@ import { entryAt } from "./file-safety";
 import { constants, promises as fs, realpathSync } from "node:fs";
 import path from "node:path";
 import type { Track } from "./types";
-import { isValidStageName, recordStageFileMerge, recordStageMove } from "../ytdlp/stage";
+import { isValidStageName, recordStageFileMerge, recordStageMove, type StageFileTransfer } from "../ytdlp/stage";
 
 export interface MoveProgress {
   movedFiles: number;
@@ -252,25 +252,40 @@ export async function moveLibraryDir(
     const movedBefore = result.movedFiles;
     const srcStat = isStageDir ? await fs.lstat(src).catch(() => undefined) : undefined;
     const dstExisted = Boolean(await entryAt(dst));
+    const collectStageTransfers = async (): Promise<StageFileTransfer[]> => {
+      const transfers: StageFileTransfer[] = [];
+      for (const [movedSrc, movedDst] of movedPaths) {
+        if (!isWithin(src, movedSrc) || !isWithin(dst, movedDst)) continue;
+        const st = await fs.lstat(movedDst).catch(() => undefined);
+        if (st?.isFile()) {
+          transfers.push({
+            srcPath: movedSrc,
+            path: movedDst,
+            dev: st.dev,
+            ino: st.ino,
+            size: st.size,
+            mtimeMs: st.mtimeMs,
+          });
+        }
+      }
+      return transfers;
+    };
     const recordStageOutcome = async (): Promise<void> => {
       if (!isStageDir || result.movedFiles <= movedBefore) return;
       if (!dstExisted && !(await entryAt(src))) {
         const dstStat = await fs.lstat(dst).catch(() => undefined);
+        const copiedFiles = await collectStageTransfers();
         recordStageMove(src, dst, {
           ...(srcStat ? { oldDev: srcStat.dev, oldIno: srcStat.ino } : {}),
           ...(dstStat ? { newDev: dstStat.dev, newIno: dstStat.ino } : {}),
+          ...(copiedFiles.length ? { copiedFiles } : {}),
         });
         return;
       }
       // Destination stage directory already existed (or conflicts remained in src):
-      // record ONLY the exact files moved by this operation so unrelated partials
-      // in dst are never claimed, resumed, or deleted.
-      const mergedDstFiles: string[] = [];
-      for (const [movedSrc, movedDst] of movedPaths) {
-        if (isWithin(src, movedSrc) && isWithin(dst, movedDst)) {
-          mergedDstFiles.push(movedDst);
-        }
-      }
+      // record ONLY the exact files moved by this operation (with verified file
+      // identities) so unrelated or replaced partials in dst are never touched.
+      const mergedDstFiles = await collectStageTransfers();
       if (mergedDstFiles.length > 0) {
         recordStageFileMerge(src, dst, mergedDstFiles);
       }

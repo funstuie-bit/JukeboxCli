@@ -1,9 +1,9 @@
-import { promises as fs } from "node:fs";
+import { promises as fs, type Stats } from "node:fs";
 import path from "node:path";
 import type { Config } from "../config/config";
 import type { Library } from "./library";
-import { SOURCE_LABELS, libId } from "./types";
-import { entryAt, PathClaimIndex, publishExclusive } from "./file-safety";
+import { SOURCE_LABELS, libId, type Track } from "./types";
+import { entryAt, PathClaimIndex, publishExclusive, sameContents } from "./file-safety";
 import { fileExists } from "./drift";
 import { ownerFromHandle } from "../sources/handle";
 import { sanitizeName } from "../ytdlp/args";
@@ -15,14 +15,70 @@ export interface MigrateResult {
   moved: number;
 }
 
+type RealOutcome =
+  | { status: "ok"; real: string }
+  | { status: "missing" }
+  | { status: "error" };
+
+async function resolveRealOutcome(file: string): Promise<RealOutcome> {
+  try {
+    return { status: "ok", real: (await fs.realpath(file)).normalize().toLowerCase() };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return { status: "missing" };
+    return { status: "error" };
+  }
+}
+
+async function sameIndexedFile(a: string, b: string): Promise<"same" | "different" | "uncertain"> {
+  if (path.resolve(a).normalize().toLowerCase() === path.resolve(b).normalize().toLowerCase()) return "same";
+  const [ra, rb] = await Promise.all([resolveRealOutcome(a), resolveRealOutcome(b)]);
+  if (ra.status === "error" || rb.status === "error") return "uncertain";
+  if (ra.status === "ok" && rb.status === "ok" && ra.real === rb.real) return "same";
+  return "different";
+}
+
+function sameRegularFile(a: Stats, b: Stats): boolean {
+  return (
+    a.isFile() &&
+    b.isFile() &&
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.size === b.size &&
+    a.mtimeMs === b.mtimeMs
+  );
+}
+
+interface MoveCandidate {
+  t: Track;
+  owner: string;
+  newId: string;
+  idChanged: boolean;
+  canonical: string;
+}
+
+interface PublishedMove extends MoveCandidate {
+  srcStatBefore: Stats;
+  dstStatAfter: Stats;
+  wasHardlink: boolean;
+  updated: Track;
+  displaced?: Track;
+}
+
 /**
  * One-time, idempotent layout migration: tracks downloaded before collections
  * were handle-scoped get their owner backfilled from the configured handle,
  * and their files moved into <lib>/<Source>/<owner>/<Set>/. Runs at boot only
  * (before mpv exists, so no file is ever locked by playback) and converges by
  * path comparison: once everything is canonical, every pass is a no-op. A file
- * that can't move (locked, gone, destination taken) keeps its old path and is
- * simply retried next boot.
+ * that can't move (locked, gone, destination taken, replaced concurrently, or
+ * claimed by a local alias) keeps its old path and is retried next boot.
+ *
+ * Uses a two-phase publish-then-verify-then-unlink flow so:
+ *  - Publishing never overwrites an existing destination (`publishExclusive`).
+ *  - Every local folder is verified live before ANY source file is unlinked,
+ *    in O(F) total directory stat calls instead of O(D × F).
+ *  - Concurrent source or destination swaps preserve both files and defer.
  */
 export async function migrateOwnerLayout(
   library: Library,
@@ -42,235 +98,434 @@ export async function migrateOwnerLayout(
     return claims;
   };
 
-  for (const t of library.all()) {
-    // Spotify collections are pasted links, not handles: never owner-scoped.
-    // Hand-added local files aren't ours to relocate at all.
-    if (t.source === "spotify" || t.source === "local") continue;
-
-    // Only legacy tracks and explicitly pending moves need relocating.
-    const needsMove = !t.owner || t.pendingOwnerMove;
-
-    let owner = t.owner;
-    if (!owner) {
-      const handle =
-        t.source === "youtube" ? config.youtubeHandle : config.soundcloudHandle;
-      // No handle to attribute the legacy track to, so leave it untouched.
-      if (!handle) continue;
-      owner = ownerFromHandle(handle);
-    }
-    // Canonical id: also re-keys entries saved before ids were owner-qualified.
-    // Always upsert the new entry before removing the old one: a crash between
-    // the two leaves a duplicate (reconcile collapses it next boot) instead of
-    // dropping the track from the index with its file orphaned on disk.
-    const newId = libId(t.source, t.sourceTrackId, owner);
-    const idChanged = newId !== t.id;
-    const resolveRealOutcome = async (
-      file: string,
-    ): Promise<{ status: "ok"; real: string } | { status: "missing" } | { status: "error" }> => {
-      try {
-        return { status: "ok", real: (await fs.realpath(file)).normalize().toLowerCase() };
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code === "ENOENT" || code === "ENOTDIR") return { status: "missing" };
-        return { status: "error" };
-      }
-    };
-    const sameIndexedFile = async (a: string, b: string): Promise<"same" | "different" | "uncertain"> => {
-      if (path.resolve(a).normalize().toLowerCase() === path.resolve(b).normalize().toLowerCase()) return "same";
-      const [ra, rb] = await Promise.all([resolveRealOutcome(a), resolveRealOutcome(b)]);
-      if (ra.status === "error" || rb.status === "error") return "uncertain";
-      if (ra.status === "ok" && rb.status === "ok" && ra.real === rb.real) return "same";
-      return "different";
-    };
-    const backfillOnly = async (pendingOwnerMove = false, preserveOriginal = t.preserveOriginal): Promise<void> => {
-      const live = library.get(t.id);
-      if (live !== t) return;
-      const displaced = idChanged ? library.get(newId) : undefined;
-      let inheritedPreserve = Boolean(preserveOriginal);
-      if (!inheritedPreserve && displaced?.preserveOriginal) {
-        const identity = await sameIndexedFile(displaced.filePath, t.filePath);
-        if (identity === "uncertain") {
-          // Cannot verify whether the protected canonical row aliases this file:
-          // defer the ID merge so protection is never dropped on EACCES/EIO.
-          if (Boolean(t.pendingOwnerMove) !== pendingOwnerMove) {
-            const deferred = { ...t, pendingOwnerMove: pendingOwnerMove || undefined };
-            await library.upsert(deferred);
-            if (claimsVersion === library.getVersion() - 1) {
-              claims.replaceTrack(t, deferred);
-              claimsVersion = library.getVersion();
-            }
+  const backfillOnly = async (
+    t: Track,
+    owner: string,
+    newId: string,
+    idChanged: boolean,
+    pendingOwnerMove = false,
+    preserveOriginal = t.preserveOriginal,
+  ): Promise<void> => {
+    const live = library.get(t.id);
+    if (live !== t) return;
+    const displaced = idChanged ? library.get(newId) : undefined;
+    let inheritedPreserve = Boolean(preserveOriginal);
+    if (!inheritedPreserve && displaced?.preserveOriginal) {
+      const identity = await sameIndexedFile(displaced.filePath, t.filePath);
+      if (identity === "uncertain") {
+        // Cannot verify whether the protected canonical row aliases this file:
+        // defer the ID merge so protection is never dropped on EACCES/EIO.
+        if (Boolean(t.pendingOwnerMove) !== pendingOwnerMove) {
+          const deferred = { ...t, pendingOwnerMove: pendingOwnerMove || undefined };
+          await library.upsert(deferred);
+          if (claimsVersion === library.getVersion() - 1) {
+            claims.replaceTrack(t, deferred);
+            claimsVersion = library.getVersion();
           }
-          return;
         }
-        if (identity === "same") inheritedPreserve = true;
+        return;
       }
-      if (
-        idChanged ||
-        !t.owner ||
-        Boolean(t.pendingOwnerMove) !== pendingOwnerMove ||
-        Boolean(t.preserveOriginal) !== inheritedPreserve
-      ) {
-        const updated = {
-          ...t,
-          id: newId,
-          owner,
-          preserveOriginal: inheritedPreserve || undefined,
-          pendingOwnerMove: pendingOwnerMove || undefined,
-        };
-        await library.upsert(updated);
-        if (idChanged) {
-          await library.remove(t.id);
-          backfilled++;
-        }
-        // Keep the claim index in sync with our own mutation so later tracks
-        // do not trigger O(N²) full rebuilds. Rebuild on a canonical ID
-        // collision so the displaced row's path claim is never left behind.
-        if (displaced) {
-          claimsVersion = -1;
-        } else if (claimsVersion === library.getVersion() - (idChanged ? 2 : 1)) {
-          claims.replaceTrack(t, updated);
-          claimsVersion = library.getVersion();
-        }
-      }
-    };
-
-    // Don't drag an already-migrated track back to the canonical layout: respect
-    // wherever the user has since moved it (reconcile re-links moves instead).
-    // Reuse the shared claim snapshot for unchanged rows so mixed libraries stay O(N).
-    if (!needsMove) {
-      let preserve = Boolean(t.preserveOriginal);
-      if (!preserve) {
-        const idx = currentClaims();
-        if (idx.hasLocalRows) {
-          const info = await idx.inspect(t);
-          if (info.sharedWithLocal) preserve = true;
-        }
-      }
-      await backfillOnly(false, preserve);
-      continue;
+      if (identity === "same") inheritedPreserve = true;
     }
-
-    // Only relocate files living inside the current music folder; anything
-    // else (changed libraryDir, cross-drive leftovers) gets the owner stamp
-    // but stays where it is.
-    const rel = path.relative(config.libraryDir, t.filePath);
-    const inside = rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
-
-    const canonical = path.join(
-      config.libraryDir,
-      SOURCE_LABELS[t.source],
-      sanitizeName(owner),
-      // "Singles" matches where %(playlist_title|Singles)s placed loose tracks.
-      sanitizeName(t.playlist ?? "Singles"),
-      path.basename(t.filePath),
-    );
-
-    if (!inside || canonical === t.filePath) {
-      let preserve = Boolean(t.preserveOriginal);
-      if (!preserve) {
-        const idx = currentClaims();
-        if (idx.hasLocalRows) {
-          const info = await idx.inspect(t);
-          if (info.sharedWithLocal) preserve = true;
-        }
-      }
-      await backfillOnly(false, preserve);
-      continue;
-    }
-    if (!(await fileExists(t.filePath, existsCache))) {
-      // Dead or unmounted entry; skip realpath scans and let reconcile handle it.
-      await backfillOnly();
-      continue;
-    }
-
-    // Inspect live shared/local claims before creating destination folders.
-    const initialClaims = await currentClaims().inspect(t, { checkAllRealpaths: true });
-    if (initialClaims.uncertain) {
-      await backfillOnly(true, t.preserveOriginal);
-      continue;
-    }
-    if (initialClaims.protectedOrShared) {
-      await backfillOnly(false, Boolean(t.preserveOriginal || initialClaims.sharedWithLocal));
-      continue;
-    }
-    try {
-      await fs.mkdir(path.dirname(canonical), { recursive: true });
-      if (await entryAt(canonical)) {
-        await backfillOnly(true);
-        continue;
-      }
-      // Recheck live claims immediately before relocating on disk, refreshing
-      // symlink aliases and any changed local directories (catches links newly
-      // activated by creating the owner folder or retargeted between moves).
-      const liveNow = library.get(t.id);
-      if (liveNow !== t) continue;
-      const liveClaims = await currentClaims().inspect(liveNow, { checkAllRealpaths: true, refreshAliases: true });
-      if (liveClaims.uncertain) {
-        await backfillOnly(true, liveNow.preserveOriginal);
-        continue;
-      }
-      if (liveClaims.protectedOrShared) {
-        await backfillOnly(false, Boolean(liveNow.preserveOriginal || liveClaims.sharedWithLocal));
-        continue;
-      }
-      // Publish exclusively without ever replacing a destination created by
-      // another writer after the existence check, then unlink the source.
-      const preDisplaced = idChanged ? library.get(newId) : undefined;
-      if (preDisplaced?.preserveOriginal && !liveNow.preserveOriginal) {
-        const identity = await sameIndexedFile(preDisplaced.filePath, liveNow.filePath);
-        if (identity === "uncertain") {
-          await backfillOnly(true, liveNow.preserveOriginal);
-          continue;
-        }
-        if (identity === "same") {
-          await backfillOnly(false, true);
-          continue;
-        }
-      }
-      await publishExclusive(t.filePath, canonical);
-      try {
-        await fs.unlink(t.filePath);
-      } catch (unlinkErr) {
-        if ((unlinkErr as NodeJS.ErrnoException).code !== "ENOENT") {
-          await fs.unlink(canonical).catch(() => {});
-          throw unlinkErr;
-        }
-      }
-      existsCache?.set(t.filePath, false);
-      existsCache?.set(canonical, true);
-      const displaced = idChanged ? library.get(newId) : undefined;
-      let inheritedPreserve = Boolean(t.preserveOriginal);
-      if (!inheritedPreserve && displaced?.preserveOriginal) {
-        const identity = await sameIndexedFile(displaced.filePath, canonical);
-        if (identity !== "different") inheritedPreserve = true;
-      }
+    if (
+      idChanged ||
+      !t.owner ||
+      Boolean(t.pendingOwnerMove) !== pendingOwnerMove ||
+      Boolean(t.preserveOriginal) !== inheritedPreserve
+    ) {
       const updated = {
         ...t,
         id: newId,
         owner,
         preserveOriginal: inheritedPreserve || undefined,
-        pendingOwnerMove: undefined,
-        filePath: canonical,
+        pendingOwnerMove: pendingOwnerMove || undefined,
       };
       await library.upsert(updated);
       if (idChanged) {
         await library.remove(t.id);
         backfilled++;
       }
+      // Keep the claim index in sync with our own mutation so later tracks
+      // do not trigger O(N²) full rebuilds. Rebuild on a canonical ID
+      // collision so the displaced row's path claim is never left behind.
       if (displaced) {
         claimsVersion = -1;
       } else if (claimsVersion === library.getVersion() - (idChanged ? 2 : 1)) {
         claims.replaceTrack(t, updated);
         claimsVersion = library.getVersion();
       }
-      moved++;
-      // Best-effort tidy-up: a non-recursive rmdir only removes the old set
-      // folder if this was its last file.
-      await fs.rmdir(path.dirname(t.filePath)).catch(() => {});
-    } catch {
-      await backfillOnly(true);
     }
+  };
+
+  const runBatch = async (batchRows: readonly Track[]): Promise<void> => {
+    // Phase 1: handle non-moving tracks immediately and collect eligible moves.
+    const candidates: MoveCandidate[] = [];
+    for (const t of batchRows) {
+      // Spotify collections are pasted links, not handles: never owner-scoped.
+      // Hand-added local files aren't ours to relocate at all.
+      if (t.source === "spotify" || t.source === "local") continue;
+
+      // Only legacy tracks and explicitly pending moves need relocating.
+      const needsMove = !t.owner || t.pendingOwnerMove;
+
+      let owner = t.owner;
+      if (!owner) {
+        const handle =
+          t.source === "youtube" ? config.youtubeHandle : config.soundcloudHandle;
+        // No handle to attribute the legacy track to, so leave it untouched.
+        if (!handle) continue;
+        owner = ownerFromHandle(handle);
+      }
+      const newId = libId(t.source, t.sourceTrackId, owner);
+      const idChanged = newId !== t.id;
+
+      // Don't drag an already-migrated track back to the canonical layout: respect
+      // wherever the user has since moved it (reconcile re-links moves instead).
+      // Reuse the shared claim snapshot for unchanged rows so mixed libraries stay O(N).
+      if (!needsMove) {
+        let preserve = Boolean(t.preserveOriginal);
+        if (!preserve) {
+          const idx = currentClaims();
+          if (idx.hasLocalRows) {
+            const info = await idx.inspect(t);
+            if (info.sharedWithLocal) preserve = true;
+          }
+        }
+        await backfillOnly(t, owner, newId, idChanged, false, preserve);
+        continue;
+      }
+
+      // Only relocate files living inside the current music folder; anything
+      // else (changed libraryDir, cross-drive leftovers) gets the owner stamp
+      // but stays where it is.
+      const rel = path.relative(config.libraryDir, t.filePath);
+      const inside = rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+
+      const canonical = path.join(
+        config.libraryDir,
+        SOURCE_LABELS[t.source],
+        sanitizeName(owner),
+        // "Singles" matches where %(playlist_title|Singles)s placed loose tracks.
+        sanitizeName(t.playlist ?? "Singles"),
+        path.basename(t.filePath),
+      );
+
+      if (!inside || canonical === t.filePath) {
+        let preserve = Boolean(t.preserveOriginal);
+        if (!preserve) {
+          const idx = currentClaims();
+          if (idx.hasLocalRows) {
+            const info = await idx.inspect(t);
+            if (info.sharedWithLocal) preserve = true;
+          }
+        }
+        await backfillOnly(t, owner, newId, idChanged, false, preserve);
+        continue;
+      }
+      if (!(await fileExists(t.filePath, existsCache))) {
+        // Dead or unmounted entry; skip realpath scans and let reconcile handle it.
+        await backfillOnly(t, owner, newId, idChanged);
+        continue;
+      }
+
+      const initialClaims = await currentClaims().inspect(t, { checkAllRealpaths: true });
+      if (initialClaims.uncertain) {
+        await backfillOnly(t, owner, newId, idChanged, true, t.preserveOriginal);
+        continue;
+      }
+      if (initialClaims.protectedOrShared) {
+        await backfillOnly(t, owner, newId, idChanged, false, Boolean(t.preserveOriginal || initialClaims.sharedWithLocal));
+        continue;
+      }
+      candidates.push({ t, owner, newId, idChanged, canonical });
+    }
+
+    if (candidates.length === 0) return;
+
+    // Phase 2: create unique destination folders once per directory.
+    const createdDirs = new Set<string>();
+    const ready: MoveCandidate[] = [];
+    for (const c of candidates) {
+      const dir = path.dirname(c.canonical);
+      try {
+        if (!createdDirs.has(dir)) {
+          await fs.mkdir(dir, { recursive: true });
+          createdDirs.add(dir);
+        }
+        ready.push(c);
+      } catch {
+        await backfillOnly(c.t, c.owner, c.newId, c.idChanged, true);
+      }
+    }
+
+    if (ready.length === 0) return;
+
+    // Phase 3: ONE live refresh of all symlinks, errored paths, and regular
+    // local files after creating destination folders (catches links newly
+    // activated by creating the owner folder).
+    const postMkdirUncertain = await currentClaims().refreshAllDynamic();
+    if (postMkdirUncertain) {
+      for (const c of ready) {
+        await backfillOnly(c.t, c.owner, c.newId, c.idChanged, true, c.t.preserveOriginal);
+      }
+      return;
+    }
+
+    // Phase 4: exclusively publish each verified candidate WITHOUT unlinking any
+    // source file yet. Verify source and destination identity immediately after
+    // publish so concurrent swaps preserve both files and defer cleanly.
+    const published: PublishedMove[] = [];
+    for (const c of ready) {
+      const liveNow = library.get(c.t.id);
+      if (liveNow !== c.t) continue;
+      const liveClaims = await currentClaims().inspect(liveNow, { checkAllRealpaths: true });
+      if (liveClaims.uncertain) {
+        await backfillOnly(liveNow, c.owner, c.newId, c.idChanged, true, liveNow.preserveOriginal);
+        continue;
+      }
+      if (liveClaims.protectedOrShared) {
+        await backfillOnly(liveNow, c.owner, c.newId, c.idChanged, false, Boolean(liveNow.preserveOriginal || liveClaims.sharedWithLocal));
+        continue;
+      }
+      const preDisplaced = c.idChanged ? library.get(c.newId) : undefined;
+      if (preDisplaced?.preserveOriginal && !liveNow.preserveOriginal) {
+        const identity = await sameIndexedFile(preDisplaced.filePath, liveNow.filePath);
+        if (identity === "uncertain") {
+          await backfillOnly(liveNow, c.owner, c.newId, c.idChanged, true, liveNow.preserveOriginal);
+          continue;
+        }
+        if (identity === "same") {
+          await backfillOnly(liveNow, c.owner, c.newId, c.idChanged, false, true);
+          continue;
+        }
+      }
+      try {
+        if (await entryAt(c.canonical)) {
+          await backfillOnly(c.t, c.owner, c.newId, c.idChanged, true);
+          continue;
+        }
+        const srcStatBefore = await fs.lstat(c.t.filePath);
+        if (!srcStatBefore.isFile()) {
+          await backfillOnly(c.t, c.owner, c.newId, c.idChanged, true);
+          continue;
+        }
+        await publishExclusive(c.t.filePath, c.canonical);
+        const [srcStatAfter, dstStatAfter] = await Promise.all([
+          fs.lstat(c.t.filePath).catch(() => undefined),
+          fs.lstat(c.canonical).catch(() => undefined),
+        ]);
+        const wasHardlink = Boolean(
+          dstStatAfter &&
+          srcStatBefore.dev === dstStatAfter.dev &&
+          srcStatBefore.ino === dstStatAfter.ino,
+        );
+        const intact = Boolean(
+          srcStatAfter &&
+          dstStatAfter &&
+          sameRegularFile(srcStatBefore, srcStatAfter) &&
+          (wasHardlink
+            ? sameRegularFile(srcStatBefore, dstStatAfter) && srcStatAfter.nlink >= 2
+            : dstStatAfter.isFile() &&
+              dstStatAfter.size === srcStatBefore.size &&
+              (await sameContents(c.t.filePath, c.canonical).catch(() => false))),
+        );
+        if (!intact || !dstStatAfter) {
+          // Either source or destination changed concurrently right after
+          // publishExclusive: preserve BOTH files untouched on disk and defer.
+          await backfillOnly(c.t, c.owner, c.newId, c.idChanged, true);
+          continue;
+        }
+
+        const displaced = c.idChanged ? library.get(c.newId) : undefined;
+        let inheritedPreserve = Boolean(c.t.preserveOriginal);
+        if (!inheritedPreserve && displaced?.preserveOriginal) {
+          const identity = await sameIndexedFile(displaced.filePath, c.canonical);
+          if (identity !== "different") inheritedPreserve = true;
+        }
+        const updated: Track = {
+          ...c.t,
+          id: c.newId,
+          owner: c.owner,
+          preserveOriginal: inheritedPreserve || undefined,
+          pendingOwnerMove: undefined,
+          filePath: c.canonical,
+        };
+        published.push({
+          ...c,
+          srcStatBefore,
+          dstStatAfter,
+          wasHardlink,
+          updated,
+          displaced,
+        });
+      } catch {
+        await backfillOnly(c.t, c.owner, c.newId, c.idChanged, true);
+      }
+    }
+
+    if (published.length === 0) return;
+
+    // Phase 5: commit the updated rows to the library index while EVERY source
+    // file is still present on disk (so any library.onChange observer that
+    // inspects or symlinks an existing source path still sees it intact).
+    const expectedUpserts: Track[] = [];
+    const expectedRemoves: string[] = [];
+    for (const p of published) {
+      expectedUpserts.push(p.updated);
+      if (p.idChanged) expectedRemoves.push(p.t.id);
+    }
+    const versionBeforeCommit = library.getVersion();
+    await library.upsertMany(expectedUpserts);
+    if (expectedRemoves.length > 0) {
+      await library.removeMany(expectedRemoves);
+      backfilled += expectedRemoves.length;
+    }
+    const expectedVersionAfterCommit = versionBeforeCommit + 1 + (expectedRemoves.length > 0 ? 1 : 0);
+    const externalLibraryMutation = library.getVersion() !== expectedVersionAfterCommit;
+
+    // Phase 6: ONE final live verification sweep across ALL symlinks, errored
+    // paths, and regular local files BEFORE unlinking ANY source file.
+    // Keep cached source realpaths intact during this check (avoiding a second
+    // realpath per moved file) and update claims right after.
+    let postIndex: PathClaimIndex;
+    let finalRefreshUncertain = false;
+    const rebuiltPostIndex = externalLibraryMutation || published.some(p => p.displaced);
+    if (rebuiltPostIndex) {
+      postIndex = new PathClaimIndex(library.all());
+      finalRefreshUncertain = await postIndex.refreshAllDynamic();
+    } else {
+      postIndex = claims;
+      finalRefreshUncertain = await postIndex.refreshAllDynamic();
+    }
+
+    const rollbackCanonicalIfUnchanged = async (p: PublishedMove): Promise<void> => {
+      const dstNow = await fs.lstat(p.canonical).catch(() => undefined);
+      const srcNow = await fs.lstat(p.t.filePath).catch(() => undefined);
+      if (!dstNow || !srcNow) return;
+      if (!sameRegularFile(p.dstStatAfter, dstNow)) return;
+      if (p.wasHardlink && (!sameRegularFile(p.srcStatBefore, srcNow) || dstNow.nlink < 2)) return;
+      await fs.unlink(p.canonical).catch(() => {});
+    };
+
+    const restoreRows: Track[] = [];
+    const tidyDirs = new Set<string>();
+
+    for (const p of published) {
+      const checkTrack: Track = rebuiltPostIndex ? { ...p.t, id: p.newId } : p.t;
+      const postClaims = finalRefreshUncertain
+        ? { protectedOrShared: true, sharedWithLocal: false, uncertain: true }
+        : await postIndex.inspect(checkTrack, { checkAllRealpaths: true });
+
+      const [srcNow, dstNow] = await Promise.all([
+        fs.lstat(p.t.filePath).catch(() => undefined),
+        fs.lstat(p.canonical).catch(() => undefined),
+      ]);
+      const stillIntact = Boolean(
+        srcNow &&
+        dstNow &&
+        sameRegularFile(p.srcStatBefore, srcNow) &&
+        sameRegularFile(p.dstStatAfter, dstNow) &&
+        (!p.wasHardlink || (srcNow.dev === dstNow.dev && srcNow.ino === dstNow.ino && srcNow.nlink >= 2)),
+      );
+
+      if (!stillIntact) {
+        // Source or destination changed before unlink: preserve BOTH files
+        // untouched on disk and defer the move.
+        if (library.get(p.newId) === p.updated) {
+          restoreRows.push({
+            ...p.updated,
+            filePath: p.t.filePath,
+            pendingOwnerMove: true,
+          });
+        }
+        continue;
+      }
+
+      if (postClaims.uncertain || postClaims.protectedOrShared) {
+        // A local alias or claim appeared before unlink: roll back our published
+        // destination link (if still ours) and preserve the original source path.
+        await rollbackCanonicalIfUnchanged(p);
+        if (library.get(p.newId) === p.updated) {
+          restoreRows.push({
+            ...p.updated,
+            filePath: p.t.filePath,
+            preserveOriginal: Boolean(p.updated.preserveOriginal || postClaims.sharedWithLocal) || undefined,
+            pendingOwnerMove: postClaims.uncertain ? true : undefined,
+          });
+        }
+        continue;
+      }
+
+      try {
+        await fs.unlink(p.t.filePath);
+        existsCache?.set(p.t.filePath, false);
+        existsCache?.set(p.canonical, true);
+        moved++;
+        tidyDirs.add(path.dirname(p.t.filePath));
+      } catch (unlinkErr) {
+        if ((unlinkErr as NodeJS.ErrnoException).code === "ENOENT") {
+          existsCache?.set(p.t.filePath, false);
+          existsCache?.set(p.canonical, true);
+          moved++;
+          tidyDirs.add(path.dirname(p.t.filePath));
+        } else {
+          await rollbackCanonicalIfUnchanged(p);
+          if (library.get(p.newId) === p.updated) {
+            restoreRows.push({
+              ...p.updated,
+              filePath: p.t.filePath,
+              pendingOwnerMove: true,
+            });
+          }
+        }
+      }
+    }
+
+    if (restoreRows.length > 0) {
+      await library.upsertMany(restoreRows);
+      claimsVersion = -1;
+    } else if (rebuiltPostIndex) {
+      claimsVersion = -1;
+    } else {
+      for (const p of published) {
+        claims.replaceTrack(p.t, p.updated);
+      }
+      claimsVersion = library.getVersion();
+    }
+
+    // Best-effort tidy-up: non-recursive rmdir removes an old set folder only if emptied.
+    for (const dir of tidyDirs) {
+      await fs.rmdir(dir).catch(() => {});
+    }
+  };
+
+  // Run any legacy tracks colliding with an existing canonical ID in a first
+  // micro-batch so displaced path claims clear before sibling legacy tracks
+  // are inspected.
+  const allRows = library.all();
+  const collisionRows: Track[] = [];
+  const regularRows: Track[] = [];
+  for (const t of allRows) {
+    if (t.source !== "spotify" && t.source !== "local" && (!t.owner || t.pendingOwnerMove)) {
+      const owner = t.owner ?? (
+        t.source === "youtube"
+          ? (config.youtubeHandle ? ownerFromHandle(config.youtubeHandle) : undefined)
+          : (config.soundcloudHandle ? ownerFromHandle(config.soundcloudHandle) : undefined)
+      );
+      if (owner) {
+        const newId = libId(t.source, t.sourceTrackId, owner);
+        if (newId !== t.id && library.has(newId)) {
+          collisionRows.push(t);
+          continue;
+        }
+      }
+    }
+    regularRows.push(t);
   }
+  if (collisionRows.length > 0) {
+    await runBatch(collisionRows);
+  }
+  await runBatch(regularRows);
 
   return { backfilled, moved };
 }

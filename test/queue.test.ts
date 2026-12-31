@@ -1551,4 +1551,38 @@ describe("download queue live phase", () => {
     spy.mockRestore();
     q.suspend();
   });
+
+  it("refreshes ownedStages before automatic retries so a dropped attempt resumes its own stage", async () => {
+    const seenOwned: number[] = [];
+    let attempt = 0;
+    vi.mocked(downloadTrack).mockImplementation(async (p) => {
+      seenOwned.push(p.ownedStages?.length ?? 0);
+      attempt++;
+      if (attempt === 1) {
+        p.onStageClaimed?.({
+          dir: "/tmp/stage-retry/.jukebox-stage-0123456789abcdef",
+          name: ".jukebox-stage-0123456789abcdef",
+          dev: 1,
+          ino: 42,
+        });
+        throw new Error("connection reset");
+      }
+      return { status: "already" };
+    });
+    const prevBase = process.env.SOUNDCLI_RETRY_BASE_MS;
+    process.env.SOUNDCLI_RETRY_BASE_MS = "0";
+    try {
+      const q = new DownloadQueue(defaultConfig, fakeLib, 1);
+      q.enqueue([
+        { source: "link", sourceLabel: "Links", track: { id: "r1", title: "Retry", downloadUrl: "https://example.invalid/retry" } },
+      ]);
+      await vi.waitFor(() => expect(q.activeCount).toBe(0), { timeout: 3000 });
+      expect(seenOwned).toEqual([0, 1]);
+      expect(q.stats().skipped).toBe(1);
+      q.suspend();
+    } finally {
+      if (prevBase === undefined) delete process.env.SOUNDCLI_RETRY_BASE_MS;
+      else process.env.SOUNDCLI_RETRY_BASE_MS = prevBase;
+    }
+  });
 });
