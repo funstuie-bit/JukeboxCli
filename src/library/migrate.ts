@@ -49,16 +49,38 @@ function sameRegularFile(a: Stats, b: Stats): boolean {
   );
 }
 
+/** Check only components below the configured root, which may itself be
+ * an alias. Cache directories for one phase, then recheck after mutations. */
+function directoryCheck(root: string) {
+  const checked = new Set<string>();
+  return async (file: string, allowMissing = false): Promise<boolean> => {
+    const relative = path.relative(root, path.dirname(file));
+    if (!relative) return true;
+    if (path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`)) return false;
+    let dir = root;
+    for (const part of relative.split(path.sep)) {
+      dir = path.join(dir, part);
+      if (checked.has(dir)) continue;
+      const entry = await entryAt(dir);
+      if (!entry) return allowMissing;
+      // lstat reports links and junctions as non-directories.
+      if (!entry.isDirectory()) return false;
+      checked.add(dir);
+    }
+    return true;
+  };
+}
+
 interface MoveCandidate {
   t: Track;
   owner: string;
   newId: string;
   idChanged: boolean;
   canonical: string;
+  srcStatBefore: Stats;
 }
 
 interface PublishedMove extends MoveCandidate {
-  srcStatBefore: Stats;
   dstStatAfter: Stats;
   wasHardlink: boolean;
   updated: Track;
@@ -157,6 +179,15 @@ export async function migrateOwnerLayout(
     }
   };
 
+  // Any failure after observing the source can coincide with a replacement,
+  // including an unrelated mkdir or alias refresh failure.
+  const deferMove = async (c: MoveCandidate): Promise<void> => {
+    const current = await fs.lstat(c.t.filePath).catch(() => undefined);
+    const changed = !current || !sameRegularFile(c.srcStatBefore, current) ||
+      c.srcStatBefore.ctimeMs !== current.ctimeMs;
+    await backfillOnly(c.t, c.owner, c.newId, c.idChanged, true, changed);
+  };
+
   const runBatch = async (batchRows: readonly Track[]): Promise<void> => {
     // Phase 1: handle non-moving tracks immediately and collect eligible moves.
     const candidates: MoveCandidate[] = [];
@@ -228,7 +259,8 @@ export async function migrateOwnerLayout(
         continue;
       }
 
-      const initialClaims = await currentClaims().inspect(t, { checkAllRealpaths: true });
+      const index = currentClaims();
+      const initialClaims = await index.inspect(t, { checkAllRealpaths: true });
       if (initialClaims.uncertain) {
         await backfillOnly(t, owner, newId, idChanged, true, t.preserveOriginal);
         continue;
@@ -237,24 +269,42 @@ export async function migrateOwnerLayout(
         await backfillOnly(t, owner, newId, idChanged, false, Boolean(t.preserveOriginal || initialClaims.sharedWithLocal));
         continue;
       }
-      candidates.push({ t, owner, newId, idChanged, canonical });
+      const srcStatBefore = index.initialDownload(t);
+      if (!srcStatBefore?.isFile()) {
+        await backfillOnly(t, owner, newId, idChanged, true);
+        continue;
+      }
+      if (t.fileSize !== undefined && srcStatBefore.size !== t.fileSize) {
+        await backfillOnly(t, owner, newId, idChanged, true, true);
+        continue;
+      }
+      candidates.push({ t, owner, newId, idChanged, canonical, srcStatBefore });
     }
 
     if (candidates.length === 0) return;
 
     // Phase 2: create unique destination folders once per directory.
+    const beforeMkdir = directoryCheck(config.libraryDir);
     const createdDirs = new Set<string>();
     const ready: MoveCandidate[] = [];
     for (const c of candidates) {
       const dir = path.dirname(c.canonical);
       try {
+        if (!(await beforeMkdir(c.t.filePath))) {
+          await backfillOnly(c.t, c.owner, c.newId, c.idChanged, true, true);
+          continue;
+        }
         if (!createdDirs.has(dir)) {
+          if (!(await beforeMkdir(c.canonical, true))) {
+            await deferMove(c);
+            continue;
+          }
           await fs.mkdir(dir, { recursive: true });
           createdDirs.add(dir);
         }
         ready.push(c);
       } catch {
-        await backfillOnly(c.t, c.owner, c.newId, c.idChanged, true);
+        await deferMove(c);
       }
     }
 
@@ -266,7 +316,7 @@ export async function migrateOwnerLayout(
     const postMkdirUncertain = await currentClaims().refreshAllDynamic();
     if (postMkdirUncertain) {
       for (const c of ready) {
-        await backfillOnly(c.t, c.owner, c.newId, c.idChanged, true, c.t.preserveOriginal);
+        await deferMove(c);
       }
       return;
     }
@@ -274,13 +324,14 @@ export async function migrateOwnerLayout(
     // Phase 4: exclusively publish each verified candidate WITHOUT unlinking any
     // source file yet. Verify source and destination identity immediately after
     // publish so concurrent swaps preserve both files and defer cleanly.
+    const beforePublishDirs = directoryCheck(config.libraryDir);
     const published: PublishedMove[] = [];
     for (const c of ready) {
       const liveNow = library.get(c.t.id);
       if (liveNow !== c.t) continue;
       const liveClaims = await currentClaims().inspect(liveNow, { checkAllRealpaths: true });
       if (liveClaims.uncertain) {
-        await backfillOnly(liveNow, c.owner, c.newId, c.idChanged, true, liveNow.preserveOriginal);
+        await deferMove(c);
         continue;
       }
       if (liveClaims.protectedOrShared) {
@@ -291,7 +342,7 @@ export async function migrateOwnerLayout(
       if (preDisplaced?.preserveOriginal && !liveNow.preserveOriginal) {
         const identity = await sameIndexedFile(preDisplaced.filePath, liveNow.filePath);
         if (identity === "uncertain") {
-          await backfillOnly(liveNow, c.owner, c.newId, c.idChanged, true, liveNow.preserveOriginal);
+          await deferMove(c);
           continue;
         }
         if (identity === "same") {
@@ -300,25 +351,30 @@ export async function migrateOwnerLayout(
         }
       }
       try {
-        if (await entryAt(c.canonical)) {
+        if (!(await beforePublishDirs(c.t.filePath))) {
+          await backfillOnly(c.t, c.owner, c.newId, c.idChanged, true, true);
+          continue;
+        }
+        if (!(await beforePublishDirs(c.canonical))) {
+          await deferMove(c);
+          continue;
+        }
+        const occupied = await entryAt(c.canonical);
+        const { srcStatBefore } = c;
+        const beforePublish = await fs.lstat(c.t.filePath);
+        if (!sameRegularFile(srcStatBefore, beforePublish) || srcStatBefore.ctimeMs !== beforePublish.ctimeMs) {
+          await backfillOnly(c.t, c.owner, c.newId, c.idChanged, true, true);
+          continue;
+        }
+        if (occupied) {
           await backfillOnly(c.t, c.owner, c.newId, c.idChanged, true);
           continue;
         }
-        const srcStatBefore = await fs.lstat(c.t.filePath);
-        if (!srcStatBefore.isFile()) {
-          await backfillOnly(c.t, c.owner, c.newId, c.idChanged, true);
-          continue;
-        }
-        await publishExclusive(c.t.filePath, c.canonical);
+        const wasHardlink = (await publishExclusive(c.t.filePath, c.canonical)) === "link";
         const [srcStatAfter, dstStatAfter] = await Promise.all([
           fs.lstat(c.t.filePath).catch(() => undefined),
           fs.lstat(c.canonical).catch(() => undefined),
         ]);
-        const wasHardlink = Boolean(
-          dstStatAfter &&
-          srcStatBefore.dev === dstStatAfter.dev &&
-          srcStatBefore.ino === dstStatAfter.ino,
-        );
         const intact = Boolean(
           srcStatAfter &&
           dstStatAfter &&
@@ -354,14 +410,13 @@ export async function migrateOwnerLayout(
         };
         published.push({
           ...c,
-          srcStatBefore,
           dstStatAfter,
           wasHardlink,
           updated,
           displaced,
         });
       } catch {
-        await backfillOnly(c.t, c.owner, c.newId, c.idChanged, true);
+        await deferMove(c);
       }
     }
 
@@ -400,15 +455,18 @@ export async function migrateOwnerLayout(
       finalRefreshUncertain = await postIndex.refreshAllDynamic();
     }
 
-    const rollbackCanonicalIfUnchanged = async (p: PublishedMove): Promise<void> => {
-      const dstNow = await fs.lstat(p.canonical).catch(() => undefined);
+    // A failed unlink may coincide with a source replacement. In copy mode
+    // the destination may then be the only surviving copy of the original.
+    const rollbackCanonicalIfUnchanged = async (p: PublishedMove): Promise<boolean> => {
       const srcNow = await fs.lstat(p.t.filePath).catch(() => undefined);
-      if (!dstNow || !srcNow) return;
-      if (!sameRegularFile(p.dstStatAfter, dstNow)) return;
-      if (p.wasHardlink && (!sameRegularFile(p.srcStatBefore, srcNow) || dstNow.nlink < 2)) return;
+      const dstNow = await fs.lstat(p.canonical).catch(() => undefined);
+      if (!srcNow || !dstNow || !sameRegularFile(p.srcStatBefore, srcNow) ||
+          !sameRegularFile(p.dstStatAfter, dstNow) || (p.wasHardlink && dstNow.nlink < 2)) return false;
       await fs.unlink(p.canonical).catch(() => {});
+      return true;
     };
 
+    const beforeUnlink = directoryCheck(config.libraryDir);
     const restoreRows: Track[] = [];
     const tidyDirs = new Set<string>();
 
@@ -423,6 +481,8 @@ export async function migrateOwnerLayout(
         fs.lstat(p.canonical).catch(() => undefined),
       ]);
       const stillIntact = Boolean(
+        await beforeUnlink(p.t.filePath).catch(() => false) &&
+        await beforeUnlink(p.canonical).catch(() => false) &&
         srcNow &&
         dstNow &&
         sameRegularFile(p.srcStatBefore, srcNow) &&
@@ -448,12 +508,12 @@ export async function migrateOwnerLayout(
       if (postClaims.uncertain || postClaims.protectedOrShared) {
         // A local alias or claim appeared before unlink: roll back our published
         // destination link (if still ours) and preserve the original source path.
-        await rollbackCanonicalIfUnchanged(p);
+        const unchanged = await rollbackCanonicalIfUnchanged(p);
         if (library.get(p.newId) === p.updated) {
           restoreRows.push({
             ...p.updated,
             filePath: p.t.filePath,
-            preserveOriginal: Boolean(p.updated.preserveOriginal || postClaims.sharedWithLocal) || undefined,
+            preserveOriginal: Boolean(!unchanged || p.updated.preserveOriginal || postClaims.sharedWithLocal) || undefined,
             pendingOwnerMove: postClaims.uncertain ? true : undefined,
           });
         }
@@ -473,11 +533,12 @@ export async function migrateOwnerLayout(
           moved++;
           tidyDirs.add(path.dirname(p.t.filePath));
         } else {
-          await rollbackCanonicalIfUnchanged(p);
+          const unchanged = await rollbackCanonicalIfUnchanged(p);
           if (library.get(p.newId) === p.updated) {
             restoreRows.push({
               ...p.updated,
               filePath: p.t.filePath,
+              preserveOriginal: unchanged ? p.updated.preserveOriginal : true,
               pendingOwnerMove: true,
             });
           }

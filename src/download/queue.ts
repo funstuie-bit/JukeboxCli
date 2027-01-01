@@ -19,15 +19,15 @@ import {
   type DownloadResult,
 } from "../ytdlp/ytdlp";
 import {
+  combineStageRecords,
   currentStageMoveSeq,
   discardStageRecord,
   isValidStageName,
-  isVerifiedStageRecord,
-  resolveMovedStage,
-  splitOutputTemplate,
+  restoreStageRecords,
+  resolveMovedStages,
+  snapshotStage,
   stageLocationFor,
   type StageRecord,
-  type StageTarget,
 } from "../ytdlp/stage";
 import { renameTrack } from "../library/rename";
 import type { DownloadProgress } from "../ytdlp/progress";
@@ -526,14 +526,16 @@ export class DownloadQueue extends EventEmitter {
   clearFinished(): void {
     this.queuedKeys = undefined;
     const kept: QueueItem[] = [];
-    for (const i of this.items) {
-      if (i.status === "pending" || i.status === "downloading" || i.status === "paused") {
-        kept.push(i);
+    const discarded: QueueItem[] = [];
+    for (const item of this.items) {
+      if (item.status === "pending" || item.status === "downloading" || item.status === "paused") {
+        kept.push(item);
       } else {
-        this.forgetStage(i);
+        discarded.push(item);
       }
     }
     this.items = kept;
+    this.discardStagesFor(discarded);
     this.clearedDone = 0;
     this.clearedSkipped = 0;
     this.clearedFailed = 0;
@@ -714,14 +716,7 @@ export class DownloadQueue extends EventEmitter {
   private pathClaims?: PathClaimIndex;
   private pathClaimsVersion = -1;
   private readonly pathLocks = new Map<string, Promise<void>>();
-  /** Exact owned staging records remembered per live item (resolved dir → { record, seq }). */
-  private readonly itemStageDirs = new Map<string, Map<string, { record: StageRecord; seq: number }>>();
-
-  private currentDestBase(config: Config = this.config): string {
-    return config.outputTemplate
-      ? splitOutputTemplate(config.outputTemplate).destBase
-      : resolve(config.libraryDir);
-  }
+  private readonly itemStageDirs = new Map<string, { records: StageRecord[]; seq: number }>();
 
   /** Release remembered stage records once a row finishes or leaves the queue. */
   private forgetStage(item: QueueItem): void {
@@ -777,134 +772,52 @@ export class DownloadQueue extends EventEmitter {
   }
 
   private recordStageRecord(item: QueueItem, record: StageRecord): void {
-    const resolvedDir = resolve(record.dir);
-    let dirs = this.itemStageDirs.get(item.id);
-    if (!dirs) {
-      dirs = new Map();
-      this.itemStageDirs.set(item.id, dirs);
-    }
-    const existing = dirs.get(resolvedDir);
-    const normalized: StageRecord = {
-      ...record,
-      dir: resolvedDir,
-      name: isValidStageName(record.name) ? record.name : basename(resolvedDir),
-    };
-    if (!existing) {
-      dirs.set(resolvedDir, { record: normalized, seq: currentStageMoveSeq() });
-    } else if (
-      (normalized.dev !== undefined && normalized.ino !== undefined &&
-        (existing.record.dev === undefined || existing.record.ino === undefined)) ||
-      (normalized.mergedFiles?.length && !existing.record.mergedFiles?.length)
-    ) {
-      dirs.set(resolvedDir, { record: normalized, seq: existing.seq });
-    }
+    // Live callers can hand off a directory while they own it. Take the file
+    // identities now, never infer them later from whatever is present at cancel.
+    const claimed = record.files || record.mergedFiles ? record : snapshotStage(record) ?? record;
+    const existing = this.ownedStageRecordsForItem(item).filter(r => r.dir !== claimed.dir);
+    this.itemStageDirs.set(item.id, {
+      records: [...existing, claimed],
+      seq: currentStageMoveSeq(),
+    });
     this.syncItemStageFields(item);
   }
 
-  /** Record the exact staging directory owned by an item so later discard or
-   *  format switch cleans it up without touching unowned conflict folders. */
-  private rememberStage(item: QueueItem, params: StageTarget): void {
-    const { stageDir, stageName } = stageLocationFor(params);
-    this.recordStageRecord(item, { dir: stageDir, name: stageName });
-  }
-
-  /** Return all confirmed-owned staging records for an item, following only
-   *  verified moveLibraryDir relocations or file merges recorded after this stage. */
   private ownedStageRecordsForItem(item: QueueItem): StageRecord[] {
-    const recorded = this.itemStageDirs.get(item.id);
-    if (!recorded || recorded.size === 0) return [];
-    const out: StageRecord[] = [];
-    for (const { record, seq } of recorded.values()) {
-      out.push(resolveMovedStage(record, seq));
+    const owner = this.itemStageDirs.get(item.id);
+    if (!owner) return [];
+    if (owner.seq !== currentStageMoveSeq()) {
+      owner.records = combineStageRecords(owner.records.flatMap(r => resolveMovedStages(r, owner.seq)));
+      owner.seq = currentStageMoveSeq();
     }
-    return out;
+    return owner.records;
   }
 
-  /** Collect all stage directories currently referenced by retained active/paused items. */
-  private activeStageDirs(excludeItemId?: string): Set<string> {
-    const keep = new Set<string>();
-    for (const item of this.items) {
-      if (item.id === excludeItemId) continue;
-      if (item.status !== "pending" && item.status !== "downloading" && item.status !== "paused") continue;
-      keep.add(stageLocationFor(this.stageTargetFor(item)).stageDir);
-      for (const rec of this.ownedStageRecordsForItem(item)) keep.add(rec.dir);
-    }
-    return keep;
-  }
-
-  /** Delete owned stage records with bounded concurrency to keep large cancels lightweight. */
-  private async discardStageRecordList(
-    records: readonly StageRecord[],
-    fallbackBase?: string,
-  ): Promise<void> {
-    if (records.length === 0) return;
-    const limit = Math.min(8, records.length);
+  private async discardStageRecordList(records: readonly StageRecord[]): Promise<void> {
+    const seq = currentStageMoveSeq();
     let cursor = 0;
-    const workers = Array.from({ length: limit }, async () => {
+    const workers = Array.from({ length: Math.min(8, records.length) }, async () => {
       while (cursor < records.length) {
-        const rec = records[cursor++]!;
-        await discardStageRecord(rec, fallbackBase);
+        await discardStageRecord(records[cursor++]!, seq).catch(() => {});
       }
     });
     await Promise.all(workers);
   }
 
-  /** Remove obsolete stages previously owned by a job that just finished in a
-   *  different format/target (leaving only the completed output on disk). */
   private async discardObsoleteStages(item: QueueItem, completedStageDir?: string): Promise<void> {
-    const owned = this.ownedStageRecordsForItem(item);
-    if (owned.length === 0) return;
-    const completedResolved = completedStageDir ? resolve(completedStageDir) : undefined;
-    // Exclude the completed directory FIRST so ordinary completions return in
-    // O(1) without scanning every remaining item in the queue.
-    const candidates: StageRecord[] = [];
-    const seen = new Set<string>();
-    for (const rec of owned) {
-      const resolved = resolve(rec.dir);
-      if (!rec.mergedFiles?.length && completedResolved && resolved === completedResolved) continue;
-      const key = rec.mergedFiles?.length
-        ? `${resolved}\0${rec.mergedFiles.map(f => `${f.path}:${f.dev}:${f.ino}`).join("\0")}`
-        : resolved;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      candidates.push({ ...rec, dir: resolved });
-    }
-    if (candidates.length === 0) return;
-    const keep = this.activeStageDirs(item.id);
-    const obsolete = candidates.filter(rec =>
-      rec.mergedFiles?.length ? true : !keep.has(rec.dir),
-    );
-    if (obsolete.length > 0) {
-      await this.discardStageRecordList(obsolete, this.currentDestBase());
-    }
+    // Publication removes only its own files under the stage lock. Other
+    // attempts may still have partials in prior formats or old library roots.
+    const obsolete = this.ownedStageRecordsForItem(item).filter(r => r.dir !== completedStageDir);
+    if (obsolete.length) await this.discardStageRecordList(obsolete);
   }
 
-  /** Remove partial staging folders ONLY for discarded items with verified stage claims.
-   *  Unstarted pending rows never claim or delete an existing partial by name. */
   private discardStagesFor(discarded: readonly QueueItem[]): void {
-    if (!discarded.length) return;
-    const ownedToRemove: StageRecord[] = [];
-    const seenOwned = new Set<string>();
-    let keep: Set<string> | undefined;
-    for (const item of discarded) {
+    const records = discarded.flatMap(item => {
       const owned = this.ownedStageRecordsForItem(item);
-      if (owned.length > 0) {
-        keep ??= this.activeStageDirs();
-        for (const rec of owned) {
-          if (!rec.mergedFiles?.length && keep.has(rec.dir)) continue;
-          const key = rec.mergedFiles?.length
-            ? `${rec.dir}\0${rec.mergedFiles.map(f => `${f.path}:${f.dev}:${f.ino}`).join("\0")}`
-            : rec.dir;
-          if (seenOwned.has(key)) continue;
-          seenOwned.add(key);
-          ownedToRemove.push(rec);
-        }
-      }
       this.forgetStage(item);
-    }
-    if (ownedToRemove.length === 0) return;
-    const destBase = this.currentDestBase(this.config);
-    void this.discardStageRecordList(ownedToRemove, destBase);
+      return owned;
+    });
+    if (records.length) void this.discardStageRecordList(records);
   }
 
   /** Cached per-library-version claim index for O(1) duplicate/shared path checks. */
@@ -1113,11 +1026,14 @@ export class DownloadQueue extends EventEmitter {
   /** Restore a persisted queue from a previous session. */
   restore(persisted: PersistedItem[]): void {
     this.queuedKeys = undefined;
+    const completed: StageRecord[] = [];
     for (const p of restorableItems(persisted, this.library, item => {
       const existing = this.library.get(libId(item.source, item.track.id, item.track.owner));
-      return !!existing && this.needsLocalWork(existing, item);
+      if (existing && this.needsLocalWork(existing, item)) return true;
+      if (existing && item.stageRecords) completed.push(...restoreStageRecords(item.stageRecords));
+      return false;
     })) {
-      const stageRecords = p.stageRecords?.filter(isVerifiedStageRecord);
+      const stageRecords = p.stageRecords && restoreStageRecords(p.stageRecords);
       const stageNames = stageRecords?.length
         ? [...new Set(stageRecords.map(r => r.name).filter(isValidStageName))]
         : undefined;
@@ -1133,14 +1049,15 @@ export class DownloadQueue extends EventEmitter {
         ...(stageRecords?.length ? { stageRecords } : {}),
       };
       if (stageRecords?.length) {
-        const seq = currentStageMoveSeq();
-        this.itemStageDirs.set(
-          restored.id,
-          new Map(stageRecords.map(rec => [resolve(rec.dir), { record: { ...rec, dir: resolve(rec.dir) }, seq }])),
-        );
+        this.itemStageDirs.set(restored.id, {
+          records: stageRecords,
+          seq: currentStageMoveSeq(),
+        });
+        this.syncItemStageFields(restored);
       }
       this.items.push(restored);
     }
+    if (completed.length) void this.discardStageRecordList(completed);
     this.emit("update");
     this.pump();
   }
@@ -1452,6 +1369,16 @@ export class DownloadQueue extends EventEmitter {
     }
   }
 
+  // Existing library work and network transfers can both inherit a paused
+  // job's partials. Only an explicit cancellation releases those files.
+  private finishAbortedItem(item: QueueItem): void {
+    item.status = this.suspended ? "paused" : (this.pausing.get(item.id) ?? "canceled");
+    if (item.status === "canceled") {
+      item.percent = 0;
+      this.discardStagesFor([item]);
+    }
+  }
+
   private async run(item: QueueItem): Promise<void> {
     // Open a fresh ETA run window the moment work resumes from idle.
     if (this.runStartedAt === null) {
@@ -1476,11 +1403,13 @@ export class DownloadQueue extends EventEmitter {
           const healed = await this.healMissingTitle(item, signal);
           const copied = await this.materializeExisting(item, signal);
           if (!copied && !healed) signal.throwIfAborted();
+          await this.discardObsoleteStages(item);
+          this.forgetStage(item);
           item.status = copied ? "done" : "skipped";
           item.percent = 100;
         } catch (error) {
           if (signal.aborted) {
-            item.status = this.pausing.get(item.id) ?? "canceled";
+            this.finishAbortedItem(item);
           } else {
             item.status = "error";
             item.error = error instanceof Error ? error.message : String(error);
@@ -1600,14 +1529,7 @@ export class DownloadQueue extends EventEmitter {
         if (res.error) this.logFailure(item, res.error);
         this.onRateLimited(RATE_LIMITED);
       } else if (res.status === "canceled") {
-        // Distinguish a pause/suspend (keep verified staged .part, resumable) from a real cancel.
-        // Never fabricate an unverified stage claim if paused before downloadTrack claimed one.
-        item.status = this.suspended ? "paused" : (this.pausing.get(item.id) ?? "canceled");
-        if (item.status === "canceled") {
-          item.percent = 0;
-          this.discardStagesFor([item]);
-        }
-        item.phase = undefined;
+        this.finishAbortedItem(item);
       } else if (res.status === "downloaded" && res.meta) {
         const completedStageDir =
           claimedStageDir ??

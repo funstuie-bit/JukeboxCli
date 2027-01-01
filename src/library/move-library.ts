@@ -1,13 +1,24 @@
 import { randomUUID } from "node:crypto";
 import { entryAt } from "./file-safety";
-import { constants, promises as fs, realpathSync } from "node:fs";
+import { constants, promises as fs, realpathSync, type Stats } from "node:fs";
 import path from "node:path";
 import type { Track } from "./types";
-import { isValidStageName, recordStageFileMerge, recordStageMove, type StageFileTransfer } from "../ytdlp/stage";
+import { isValidStageName, withStageLock, recordStageFileMerge, recordStageMove, type StageFileTransfer } from "../ytdlp/stage";
 
 export interface MoveProgress {
   movedFiles: number;
   totalFiles: number;
+}
+
+type FileIdentity = Pick<Stats, "dev" | "ino" | "size" | "mtimeMs">;
+
+function identity({ dev, ino, size, mtimeMs }: Stats): FileIdentity {
+  return { dev, ino, size, mtimeMs };
+}
+
+function matches(current: Stats | undefined, expected: FileIdentity): boolean {
+  return current?.dev === expected.dev && current.ino === expected.ino &&
+    current.size === expected.size && current.mtimeMs === expected.mtimeMs;
 }
 
 export interface MoveResult {
@@ -15,6 +26,8 @@ export interface MoveResult {
   totalFiles: number;
   /** Successful regular-file transfers, keyed by normalized source path. */
   movedPaths: ReadonlyMap<string, string>;
+  /** Identity of each published file at its destination, before the index update. */
+  published?: ReadonlyMap<string, FileIdentity>;
   /** Paths that could not be moved; they stay behind in the old folder. */
   failures: string[];
 }
@@ -96,9 +109,9 @@ function checkRoots(oldRoot: string, newRoot: string): string | null {
 }
 
 /** Count the files under `p` (a file counts as 1, dirs recurse). */
-async function countFiles(p: string, files: string[]): Promise<number> {
+async function countFiles(p: string, files: Map<string, FileIdentity>): Promise<number> {
   const stat = await fs.lstat(p);
-  if (stat.isFile()) files.push(p);
+  if (stat.isFile()) files.set(p, identity(stat));
   if (!stat.isDirectory()) return 1;
   const entries = await fs.readdir(p, { withFileTypes: true });
   let n = 0;
@@ -122,7 +135,7 @@ export async function moveLibraryDir(
 ): Promise<MoveResult> {
   const rename = opts.rename ?? ((from: string, to: string) => fs.rename(from, to));
   const movedPaths = new Map<string, string>();
-  const movedSourceStats = new Map<string, { dev: number; ino: number; size: number; mtimeMs: number }>();
+  const published = new Map<string, FileIdentity>();
   const result: MoveResult = { movedFiles: 0, totalFiles: 0, movedPaths, failures: [] };
   const tick = (): void =>
     opts.onProgress?.({
@@ -135,7 +148,8 @@ export async function moveLibraryDir(
   await fs.mkdir(newRoot, { recursive: true });
   let entries;
   try {
-    entries = await fs.readdir(oldRoot, { withFileTypes: true });
+    entries = (await fs.readdir(oldRoot, { withFileTypes: true }))
+      .filter(e => !(e.name.endsWith(".lock") && isValidStageName(e.name.slice(0, -5))));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT" && !opts.indexedTracks?.length) {
       opts.onReady?.(); // First use, before any music has been saved.
@@ -147,21 +161,21 @@ export async function moveLibraryDir(
 
   // Snapshot actual regular files for whole-directory renames. Destination
   // existence alone cannot distinguish our moves from unrelated recordings.
-  const trees = new Map<string, { count: number; files: string[] }>();
+  const trees = new Map<string, { count: number; files: Map<string, FileIdentity> }>();
   const pending = new Set(opts.indexedTracks?.filter(t => isWithin(oldRoot, t.filePath))
     .map(t => path.resolve(t.filePath)));
   for (const e of entries) {
-    const files: string[] = [];
+    const files = new Map<string, FileIdentity>();
     const count = await countFiles(path.join(oldRoot, e.name), files).catch(() => 0);
     trees.set(e.name, { count, files });
-    for (const file of files) pending.delete(path.resolve(file));
+    for (const file of files.keys()) pending.delete(path.resolve(file));
     result.totalFiles += count;
   }
   // Only accept a case variant if the volume itself resolves it to an
   // observed file. A case-sensitive Mac volume can hold both A.mp3 and a.mp3.
   const aliases = new Map<string, string>();
   if (foldsCase && pending.size) {
-    const observed = new Set(Array.from(trees.values()).flatMap(tree => tree.files));
+    const observed = new Set(Array.from(trees.values()).flatMap(tree => [...tree.files.keys()]));
     const root = await fs.realpath(oldRoot);
     for (const file of pending) {
       const resolved = await fs.realpath(file).catch(() => null);
@@ -181,11 +195,23 @@ export async function moveLibraryDir(
   opts.onReady?.();
   tick();
 
+  async function unchanged(file: string, expected: Stats): Promise<boolean> {
+    const current = await entryAt(file);
+    return matches(current, expected) && current?.isFile() === expected.isFile();
+  }
+
   /** Copy+delete one file or dir, recursing; the slow but universal path. */
-  async function moveTree(src: string, dst: string): Promise<void> {
+  async function moveTree(
+    src: string, dst: string, originals: ReadonlyMap<string, FileIdentity>, transfers?: StageFileTransfer[],
+  ): Promise<void> {
     let stat, existing;
     try {
       stat = await fs.lstat(src);
+      const original = originals.get(src);
+      if (original && (!stat.isFile() || !matches(stat, original))) {
+        result.failures.push(src);
+        return;
+      }
       existing = await entryAt(dst);
       if (existing && (stat.isDirectory() ? !existing.isDirectory() :
           !opts.overwrite || !existing.isFile())) {
@@ -212,7 +238,7 @@ export async function moveLibraryDir(
         return;
       }
       for (const name of kids) {
-        await moveTree(path.join(src, name), path.join(dst, name));
+        await moveTree(path.join(src, name), path.join(dst, name), originals, transfers);
       }
       await fs.rmdir(src).catch(() => {}); // only removes if emptied
       return;
@@ -224,30 +250,32 @@ export async function moveLibraryDir(
       if (stat.isSymbolicLink()) await fs.symlink(await fs.readlink(src), output);
       else if (stat.isFile()) await fs.copyFile(src, output, constants.COPYFILE_EXCL);
       else throw new Error("Unsupported file type");
+      const copied = await fs.lstat(output);
       if (existing) {
         try {
+          if (!await unchanged(src, stat) || !await unchanged(dst, existing)) {
+            throw new Error("File changed during copy");
+          }
           await fs.rename(output, dst);
-        } finally {
-          await fs.rm(output, { force: true });
+        } catch (error) {
+          if (await unchanged(output, copied)) await fs.unlink(output);
+          throw error;
         }
       }
-    } catch {
-      result.failures.push(src);
-      return;
-    }
-    result.movedFiles++;
-    tick();
-    // The copy landed; a stuck source file is a leftover, not a lost move.
-    try {
-      await fs.rm(src);
+      result.movedFiles++;
+      tick();
+      if (!await unchanged(dst, copied) || !await unchanged(src, stat)) {
+        result.failures.push(src);
+        return;
+      }
+      await fs.unlink(src);
       if (stat.isFile()) {
-        const resolvedSrc = path.resolve(src);
-        movedPaths.set(resolvedSrc, dst);
-        movedSourceStats.set(resolvedSrc, {
-          dev: stat.dev,
-          ino: stat.ino,
-          size: stat.size,
-          mtimeMs: stat.mtimeMs,
+        const srcPath = path.resolve(src);
+        movedPaths.set(srcPath, dst);
+        published.set(dst, identity(copied));
+        transfers?.push({
+          srcPath, srcDev: stat.dev, srcIno: stat.ino, srcSize: stat.size, srcMtimeMs: stat.mtimeMs,
+          path: dst, dev: copied.dev, ino: copied.ino, size: copied.size, mtimeMs: copied.mtimeMs,
         });
       }
     } catch {
@@ -258,85 +286,61 @@ export async function moveLibraryDir(
   for (const e of entries) {
     const src = path.join(oldRoot, e.name);
     const dst = path.join(newRoot, e.name);
-    const isStageDir = e.isDirectory() && isValidStageName(e.name);
-    const movedBefore = result.movedFiles;
-    const srcStat = isStageDir ? await fs.lstat(src).catch(() => undefined) : undefined;
-    const dstExisted = Boolean(await entryAt(dst));
-    const collectStageTransfers = async (): Promise<StageFileTransfer[]> => {
-      const transfers: StageFileTransfer[] = [];
-      for (const [movedSrc, movedDst] of movedPaths) {
-        if (!isWithin(src, movedSrc) || !isWithin(dst, movedDst)) continue;
-        const st = await fs.lstat(movedDst).catch(() => undefined);
-        const srcInfo = movedSourceStats.get(movedSrc);
-        if (st?.isFile()) {
-          transfers.push({
-            srcPath: movedSrc,
-            ...(srcInfo
-              ? {
-                  srcDev: srcInfo.dev,
-                  srcIno: srcInfo.ino,
-                  srcSize: srcInfo.size,
-                  srcMtimeMs: srcInfo.mtimeMs,
-                }
-              : {}),
-            path: movedDst,
-            dev: st.dev,
-            ino: st.ino,
-            size: st.size,
-            mtimeMs: st.mtimeMs,
-          });
-        }
-      }
-      return transfers;
-    };
-    const recordStageOutcome = async (): Promise<void> => {
-      if (!isStageDir || result.movedFiles <= movedBefore) return;
-      if (!dstExisted && !(await entryAt(src))) {
-        const dstStat = await fs.lstat(dst).catch(() => undefined);
-        const copiedFiles = await collectStageTransfers();
-        recordStageMove(src, dst, {
-          ...(srcStat ? { oldDev: srcStat.dev, oldIno: srcStat.ino } : {}),
-          ...(dstStat ? { newDev: dstStat.dev, newIno: dstStat.ino } : {}),
-          ...(copiedFiles.length ? { copiedFiles } : {}),
-        });
+    const stage = e.isDirectory() && isValidStageName(e.name);
+    const moveEntry = async () => {
+      const before = stage ? await entryAt(src) : undefined;
+      if (stage && !before?.isDirectory()) {
+        // A writer may have completed while we waited for the lock.
+        if (before) result.failures.push(src);
         return;
       }
-      // Destination stage directory already existed (or conflicts remained in src):
-      // record ONLY the exact files moved by this operation (with verified file
-      // identities) so unrelated or replaced partials in dst are never touched.
-      const mergedDstFiles = await collectStageTransfers();
-      if (mergedDstFiles.length > 0) {
-        recordStageFileMerge(src, dst, mergedDstFiles);
+      const existing = await entryAt(dst);
+      if (e.isDirectory() && !existing) {
+        // A successful whole-directory rename preserves every file identity.
+        const renamed = await rename(src, dst).then(() => true, () => false);
+        if (renamed) {
+          if (before) {
+            recordStageMove(src, dst, {
+              oldDev: before.dev, oldIno: before.ino, newDev: before.dev, newIno: before.ino,
+            });
+          }
+          const tree = trees.get(e.name)!;
+          for (const [file, original] of tree.files) {
+            const target = path.join(dst, path.relative(src, file));
+            movedPaths.set(path.resolve(file), target);
+            published.set(target, original);
+          }
+          result.movedFiles += tree.count;
+          tick();
+          return;
+        }
+      }
+      const transfers: StageFileTransfer[] = [];
+      await moveTree(src, dst, trees.get(e.name)!.files, stage ? transfers : undefined);
+      if (!before || !transfers.length) return;
+      const after = await fs.lstat(dst);
+      const meta = { oldDev: before.dev, oldIno: before.ino, newDev: after.dev, newIno: after.ino };
+      if (!existing && !(await entryAt(src))) {
+        recordStageMove(src, dst, { ...meta, copiedFiles: transfers });
+      } else {
+        recordStageFileMerge(src, dst, transfers, meta);
       }
     };
     try {
-      // Only rename a new directory wholesale. Individual files use
-      // exclusive creation, even if another process races the move.
-      if (!e.isDirectory() || dstExisted) {
-        await moveTree(src, dst);
-        await recordStageOutcome();
-        continue;
+      if (!stage) await moveEntry();
+      else {
+        // Acquire both locks in the same order for moves in either direction.
+        const key = (dir: string) => path.resolve(dir).normalize().toLowerCase();
+        const [first, second] = key(src) < key(dst) ? [src, dst] : [dst, src];
+        if (key(first) === key(second)) result.failures.push(src);
+        else await withStageLock(first, () => withStageLock(second, moveEntry));
       }
-      await rename(src, dst);
-      if (isStageDir) {
-        const dstStat = await fs.lstat(dst).catch(() => undefined);
-        recordStageMove(src, dst, {
-          ...(srcStat ? { oldDev: srcStat.dev, oldIno: srcStat.ino } : {}),
-          ...(dstStat ? { newDev: dstStat.dev, newIno: dstStat.ino } : {}),
-        });
-      }
-      const tree = trees.get(e.name)!;
-      for (const file of tree.files) {
-        movedPaths.set(path.resolve(file), path.join(dst, path.relative(src, file)));
-      }
-      result.movedFiles += tree.count;
-      tick();
     } catch {
-      await moveTree(src, dst);
-      await recordStageOutcome();
+      result.failures.push(src);
     }
   }
 
+  if (published.size) result.published = published;
   for (const [alias, source] of aliases) {
     const moved = movedPaths.get(source);
     if (moved) movedPaths.set(alias, moved);
@@ -353,9 +357,12 @@ export async function retargetTracks(
   const changed: Track[] = [];
   for (const t of tracks) {
     const candidate = result.movedPaths.get(path.resolve(t.filePath));
-    if (!candidate) continue;
+    const expected = candidate && result.published?.get(candidate);
+    if (!candidate || !expected) continue;
     try {
-      if (await entryAt(t.filePath) || !(await entryAt(candidate))?.isFile()) continue;
+      if (await entryAt(t.filePath)) continue;
+      const current = await entryAt(candidate);
+      if (!current?.isFile() || !matches(current, expected)) continue;
     } catch {
       continue;
     }

@@ -21,8 +21,10 @@ import {
 } from "./args";
 import { publishExclusive, sameContents } from "../library/file-safety";
 import { parseProgress, type DownloadProgress } from "./progress";
-import { allocateExclusiveStageDir, stageLocationFor, withStageLock, type StageRecord } from "./stage";
-export { discardDownloadStage } from "./stage";
+import {
+  allocateExclusiveStageDir, canResumeStage, discardStageRecord, removeClaimedFiles,
+  snapshotStage, stageLocationFor, withStageLock, type StageRecord, type StageTarget,
+} from "./stage";
 
 const META_FIELDS = [
   "id",
@@ -239,109 +241,98 @@ async function publishStagedDownload(
   throw new Error("A different file already exists at the download destination");
 }
 
-async function resolveDownloadStageDir(
-  params: DownloadParams,
-  destBase: string,
-  defaultStageDir: string,
-  defaultStageName: string,
-): Promise<string> {
-  const ownedStages = params.ownedStages;
-  if (!ownedStages) {
-    await fs.mkdir(defaultStageDir, { recursive: true });
-    const st = await fs.lstat(defaultStageDir).catch(() => undefined);
-    if (st?.isDirectory()) {
-      params.onStageClaimed?.({ dir: defaultStageDir, name: defaultStageName, dev: st.dev, ino: st.ino });
-    }
-    return defaultStageDir;
+// Direct callers don't have a queue to carry the checkpoint between attempts.
+const directStages = new Map<string, StageRecord>();
+
+export async function discardDownloadStage(params: StageTarget): Promise<void> {
+  const { stageDir } = stageLocationFor(params);
+  const owned = directStages.get(stageDir);
+  if (owned) {
+    directStages.delete(stageDir);
+    await discardStageRecord(owned);
   }
-
-  const resolvedBase = path.resolve(destBase);
-  const resolvedDefault = path.resolve(defaultStageDir);
-
-  // 1. Reuse an exclusively owned stage directory already living in destBase
-  //    (including a fallback exclusive dir allocated after a prior move conflict).
-  for (const rec of ownedStages) {
-    if (rec.mergedFiles?.length || rec.dev === undefined || rec.ino === undefined) continue;
-    if (path.resolve(path.dirname(rec.dir)) !== resolvedBase) continue;
-    const st = await fs.lstat(rec.dir).catch(() => undefined);
-    if (st?.isDirectory() && st.dev === rec.dev && st.ino === rec.ino) {
-      params.onStageClaimed?.({ dir: rec.dir, name: rec.name, dev: st.dev, ino: st.ino });
-      return rec.dir;
-    }
-  }
-
-  // 2. Try to create the deterministic stage directory exclusively.
-  await fs.mkdir(resolvedBase, { recursive: true });
-  try {
-    await fs.mkdir(resolvedDefault);
-    const st = await fs.lstat(resolvedDefault);
-    params.onStageClaimed?.({ dir: resolvedDefault, name: defaultStageName, dev: st.dev, ino: st.ino });
-    return resolvedDefault;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-  }
-
-  // 3. Deterministic stage already exists: reuse ONLY if proven exclusively
-  //    owned by this job via verified filesystem (dev, ino) identity.
-  const existing = await fs.lstat(resolvedDefault).catch(() => undefined);
-  if (existing?.isDirectory()) {
-    const proven = ownedStages.some(rec =>
-      !rec.mergedFiles?.length &&
-      rec.dev !== undefined &&
-      rec.ino !== undefined &&
-      existing.dev === rec.dev &&
-      existing.ino === rec.ino,
-    );
-    if (proven) {
-      params.onStageClaimed?.({ dir: resolvedDefault, name: defaultStageName, dev: existing.dev, ino: existing.ino });
-      return resolvedDefault;
-    }
-  }
-
-  // 4. Occupied by an unowned or merged stage directory (e.g. another profile's
-  //    partial after a skipped move conflict): allocate a fresh exclusive stage
-  //    directory so this job downloads cleanly from byte 0 without touching it.
-  const fresh = await allocateExclusiveStageDir(resolvedBase);
-  params.onStageClaimed?.(fresh);
-  return fresh.dir;
 }
 
-/** Download a single track with yt-dlp, streaming progress as it runs. */
+/** Download inside an exclusive workspace. Selection and validation happen
+ * under the same lock as the writer, publication and final checkpoint. */
 export async function downloadTrack(
   params: DownloadParams,
   onProgress?: (p: DownloadProgress) => void,
 ): Promise<DownloadResult> {
-  if (params.signal?.aborted) return { status: "canceled" };
+  const { signal } = params;
+  if (signal?.aborted) return { status: "canceled" };
+  const { destBase, stageDir, stageName, custom } = stageLocationFor(params);
+  const direct = params.ownedStages === undefined;
+  const claimed = params.ownedStages ?? [];
+  const candidates = new Set(claimed
+    .filter(r => r.transfer === stageName && path.dirname(r.dir) === destBase)
+    .map(r => r.dir));
+  if (direct) {
+    const prior = directStages.get(stageDir);
+    if (prior) candidates.add(prior.dir);
+  }
+  candidates.add(stageDir);
 
-  // Stage every download and post-process inside an exclusively job-owned
-  // directory protected by a per-stage lock so concurrent jobs or skipped move
-  // conflicts can never append to an unrelated .part file.
-  const { destBase, stageDir: defaultStageDir, stageName: defaultStageName, custom } = stageLocationFor(params);
-  let outcome: DownloadResult;
+  async function run(owner: StageRecord): Promise<DownloadResult> {
+    const report = (record: StageRecord) => {
+      if (direct) directStages.set(stageDir, record);
+      params.onStageClaimed?.(record);
+    };
+    // suspend() persists synchronously while the writer is still winding down.
+    const checkpoint = () => {
+      const current = snapshotStage(owner);
+      if (current) report(current);
+    };
+    let cleanup = false;
+    report(owner);
+    signal?.addEventListener("abort", checkpoint, { once: true });
+    try {
+      if (signal?.aborted) return { status: "canceled" };
+      return await runStagedDownload(params, destBase, owner.dir, custom, onProgress, () => {
+        cleanup = true;
+      });
+    } finally {
+      signal?.removeEventListener("abort", checkpoint);
+      // Successful publication may have hard-linked the output into the library.
+      const current = snapshotStage(owner, cleanup);
+      if (cleanup) {
+        if (direct) directStages.delete(stageDir);
+        if (current) await removeClaimedFiles(current);
+      } else if (current) {
+        report(current);
+      }
+    }
+  }
+
   try {
-    const stageDir = await resolveDownloadStageDir(params, destBase, defaultStageDir, defaultStageName);
-    outcome = await withStageLock(stageDir, async () => {
-      if (params.signal?.aborted) {
-        await fs.rmdir(stageDir).catch(() => {});
-        return { status: "canceled" } as DownloadResult;
-      }
-      await fs.mkdir(stageDir, { recursive: true });
-      let cleanupStage = false;
-      try {
-        return await runStagedDownload(params, destBase, stageDir, custom, onProgress, () => {
-          cleanupStage = true;
-        });
-      } finally {
-        if (cleanupStage) {
-          await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    for (const dir of candidates) {
+      const result = await withStageLock(dir, async () => {
+        const prior = direct ? directStages.get(stageDir) : claimed.find(r => r.dir === dir);
+        if (prior?.dir === dir && canResumeStage(prior, stageName)) return run(prior);
+        if (dir !== stageDir) return;
+        try {
+          await fs.mkdir(dir);
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code === "EEXIST") return;
+          throw e;
         }
-      }
-    }, params.signal);
+        const { dev, ino } = await fs.lstat(dir);
+        return run({ dir, dev, ino, name: stageName, transfer: stageName, files: [] });
+      }, signal);
+      if (result) return result;
+    }
+
+    // The deterministic path contains changed or unverifiable data.
+    const fresh = await allocateExclusiveStageDir(destBase);
+    return await withStageLock(fresh.dir, async () => {
+      const current = snapshotStage(fresh);
+      if (current?.files?.length !== 0) throw new Error("Download staging directory changed");
+      return run({ ...current, transfer: stageName });
+    }, signal);
   } catch (error) {
-    if (params.signal?.aborted) return { status: "canceled" };
+    if (signal?.aborted) return { status: "canceled" };
     throw error;
   }
-  return outcome;
 }
 
 async function runStagedDownload(

@@ -127,10 +127,14 @@ function validCoreItem(item: PersistedItem): boolean {
 /** Validate a persisted queue item while gracefully dropping legacy/unverified
  *  stage ownership records (e.g. string mergedFiles from earlier versions) so
  *  paused jobs survive upgrades without ever claiming files by name. */
-function sanitizePersistedItem(item: PersistedItem): PersistedItem | null {
+function sanitizePersistedItem(item: PersistedItem, fromDisk = false): PersistedItem | null {
   if (!validCoreItem(item)) return null;
   if (item.stageRecords !== undefined && !Array.isArray(item.stageRecords)) return null;
-  const verifiedRecords = item.stageRecords?.filter(isVerifiedStageRecord);
+  // A legacy directory inode alone cannot prove which partials still belong
+  // to the job after a restart. Restore the row without those deletion rights.
+  const verifiedRecords = item.stageRecords?.filter(r =>
+    isVerifiedStageRecord(r) && (!fromDisk || r.files !== undefined || r.mergedFiles?.length),
+  );
   const stageRecords = verifiedRecords?.length ? verifiedRecords : undefined;
   const stageNames = stageRecords
     ? [...new Set(stageRecords.map(r => r.name).filter(isValidStageName))]
@@ -154,7 +158,7 @@ export async function loadQueue(): Promise<PersistedItem[]> {
     if (parsed && parsed.version === 1 && Array.isArray(parsed.items)) {
       const out: PersistedItem[] = [];
       for (const item of parsed.items) {
-        const clean = sanitizePersistedItem(item);
+        const clean = sanitizePersistedItem(item, true);
         if (clean) out.push(clean);
       }
       return out;

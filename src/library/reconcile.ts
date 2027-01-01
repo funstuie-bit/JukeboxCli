@@ -1,7 +1,7 @@
 import { promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
 import type { Library } from "./library";
-import { sameContents } from "./file-safety";
+import { PathClaimIndex, sameContents } from "./file-safety";
 import { localTrackId, type Track } from "./types";
 import {
   fileExists,
@@ -220,35 +220,29 @@ export async function reconcileLibrary(
   // 2) Collapse duplicate songs among the survivors (all still on disk).
   //    Hand-added files never take part: the app manages what it downloaded,
   //    but it must never delete a file the user put there themselves.
-  // Keep the local ownership evidence even after removing a shadow row.
-  const pathKey = (p: string) => path.resolve(p).normalize().toLowerCase();
-  const localPaths = new Set<string>();
-  for (const t of library.all()) {
-    if (t.source !== "local") continue;
-    localPaths.add(pathKey(t.filePath));
-    const real = await fs.realpath(t.filePath).catch(() => undefined);
-    if (real) localPaths.add(pathKey(real));
-  }
-  if (signal?.aborted) return result();
-  const shared: Track[] = [];
-  for (const t of library.all()) {
-    if (t.source === "local" || t.preserveOriginal) continue;
-    let matches = localPaths.has(pathKey(t.filePath));
-    if (!matches && localPaths.size > 0) {
-      const real = await fs.realpath(t.filePath).catch(() => undefined);
-      if (real && localPaths.has(pathKey(real))) matches = true;
+  // Retain local ownership evidence when removing a shadow row. Use one
+  // snapshot for all lookups, including aliases of non-local, protected rows.
+  let claimsVersion = library.getVersion();
+  const rows = library.all();
+  const claims = new PathClaimIndex(rows, { requirePresent: true });
+  if (claims.hasLocalRows) {
+    const shared: Track[] = [];
+    for (const t of rows) {
+      if (t.source === "local" || t.preserveOriginal) continue;
+      const claim = await claims.inspect(t);
+      if (signal?.aborted || library.getVersion() !== claimsVersion) return result();
+      if (claim.sharedWithLocal) shared.push({ ...t, preserveOriginal: true });
     }
-    if (matches) shared.push(t);
-  }
-  if (signal?.aborted) return result();
-  if (shared.length) await library.upsertMany(shared.map(t => ({ ...t, preserveOriginal: true })));
-  const groups = findDuplicates(library.all().filter(t => t.source !== "local" && !t.preserveOriginal));
-  const claims = new Map<string, number>();
-  if (groups.length) {
-    for (const t of library.all()) {
-      claims.set(t.filePath, (claims.get(t.filePath) ?? 0) + 1);
+    if (shared.length) {
+      await library.upsertMany(shared);
+      claimsVersion++;
+      if (library.getVersion() !== claimsVersion) return result();
     }
   }
+  const groups = findDuplicates(library.all().filter(
+    t => t.source !== "local" && !t.preserveOriginal && !t.pendingOwnerMove,
+  ));
+  const candidates: { kept: Track; dup: Track; sameAsKept: boolean }[] = [];
   for (const group of groups) {
     const sorted = [...group.tracks].sort((a, b) =>
       a.addedAt.localeCompare(b.addedAt),
@@ -258,7 +252,7 @@ export async function reconcileLibrary(
     for (const dup of sorted.slice(1)) {
       // A cached directory listing can age. Recheck the survivor before
       // removing anything, and never overwrite a concurrent replacement.
-      const beforeCheck = library.getVersion();
+      if (signal?.aborted || library.getVersion() !== claimsVersion) return result();
       if (!(await fileExists(keptPath)) || library.get(kept.id) !== kept) return result();
       if (library.get(dup.id) !== dup) continue;
       // Don't delete a file the kept copy also points to. Windows paths are
@@ -270,33 +264,61 @@ export async function reconcileLibrary(
           : dup.filePath === keptPath;
       // Listing hits are only for discovery. Recheck both filesystem objects
       // before unlinking, including aliases on case-insensitive volumes.
-      if (!sameAsKept && claims.get(dup.filePath) !== 1) continue;
+      if (!sameAsKept) {
+        const claim = await claims.inspect(dup, { checkAllRealpaths: true });
+        if (claim.protectedOrShared) continue;
+      }
       if (byBasename && !byBasename.get(path.basename(dup.filePath))?.includes(dup.filePath)) continue;
       try {
-        const [survivor, candidate] = await Promise.all([fs.lstat(keptPath), fs.lstat(dup.filePath)]);
-        if (library.getVersion() !== beforeCheck) return result();
-        if (!survivor.isFile() || !candidate.isFile() || !survivor.size ||
+        const survivor = sameAsKept ? await fs.lstat(keptPath) : claims.initialDownload(kept);
+        const candidate = sameAsKept ? survivor : claims.initialDownload(dup);
+        if (signal?.aborted || library.getVersion() !== claimsVersion) return result();
+        if (!survivor?.isFile() || !candidate?.isFile() || !survivor.size ||
             (kept.fileSize !== undefined && kept.fileSize !== survivor.size) ||
             (dup.fileSize !== undefined && dup.fileSize !== candidate.size) ||
             (!sameAsKept && survivor.dev === candidate.dev && survivor.ino === candidate.ino)) continue;
-        if (!sameAsKept && !(await sameContents(keptPath, dup.filePath))) continue;
-        if (library.getVersion() !== beforeCheck) return result();
+        if (!sameAsKept && !(await sameContents(keptPath, dup.filePath, signal))) continue;
+        candidates.push({ kept, dup, sameAsKept });
       } catch {
         return result();
       }
-      if (dup.filePath && !sameAsKept) {
-        try {
-          await fs.unlink(dup.filePath);
-          existsCache.set(dup.filePath, false);
-          deletedFiles++;
-        } catch {
-          return result(); // leave both entries intact on storage failure
-        }
-      }
-      if (library.get(dup.id) !== dup) continue;
-      await library.remove(dup.id);
-      mergedDuplicates++;
     }
+  }
+
+  // Comparing large files can take time. Refresh aliases once for the batch,
+  // then check both file identities immediately before each deletion.
+  if (candidates.some(c => !c.sameAsKept) && await claims.refreshAllDynamic()) return result();
+  for (const { kept, dup, sameAsKept } of candidates) {
+    if (signal?.aborted || library.getVersion() !== claimsVersion) return result();
+    if (!sameAsKept) {
+      const claim = await claims.inspect(dup, { checkAllRealpaths: true });
+      if (claim.protectedOrShared) continue;
+      try {
+        const current = await Promise.all([fs.lstat(kept.filePath), fs.lstat(dup.filePath)]);
+        if (signal?.aborted || library.getVersion() !== claimsVersion) return result();
+        // Equal bytes do not prove ownership of a replacement on later scans.
+        const changed = [kept, dup].filter((t, i) => {
+          const prior = claims.initialDownload(t);
+          const now = current[i]!;
+          return !prior || prior.dev !== now.dev || prior.ino !== now.ino ||
+            prior.size !== now.size || prior.ctimeMs !== now.ctimeMs;
+        });
+        if (changed.length) {
+          await library.upsertMany(changed.map(t => ({ ...t, preserveOriginal: true })));
+          return result();
+        }
+        await fs.unlink(dup.filePath);
+        existsCache.set(dup.filePath, false);
+        deletedFiles++;
+      } catch {
+        return result(); // leave both entries intact on storage failure
+      }
+    }
+    if (library.get(dup.id) !== dup) return result();
+    await library.remove(dup.id);
+    mergedDuplicates++;
+    claimsVersion++;
+    if (library.getVersion() !== claimsVersion) return result();
   }
 
   // 3) Adopt hand-added audio: any file in the library folder that no entry
@@ -309,7 +331,7 @@ export async function reconcileLibrary(
     const downloadPaths = new Set(
       library
         .all()
-        .filter((t) => t.source !== "local")
+        .filter((t) => t.source !== "local" && t.preserveOriginal)
         .map((t) => t.filePath),
     );
     for (const t of library.all()) {

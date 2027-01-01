@@ -2,7 +2,7 @@ import { constants, promises as fs, type Stats } from "node:fs";
 import path from "node:path";
 import type { Track } from "./types";
 
-/** Both wipe and conversion replace indexed paths. A local alias, an inferred
+/** Conversion replaces indexed paths. A local alias, an inferred
  * match, or a second claim makes the original unsafe to remove. */
 export async function exclusiveDownloads(rows: readonly Track[]) {
   const key = (file: string) => path.resolve(file).normalize().toLowerCase();
@@ -65,21 +65,26 @@ async function resolveRealKey(file: string): Promise<RealKeyOutcome> {
 export class PathClaimIndex {
   private readonly byKey = new Map<string, { localCount: number; ids: Set<string> }>();
   private readonly localTracks: Track[] = [];
-  /** Tracks verified as symlinks via lstat — the only paths whose realpath can
-   *  change when an owner folder is created or a link is retargeted. */
-  private readonly symlinkTracks = new Map<string, Track>();
+  /** Missing local entries can also become aliases between sweeps. */
+  private readonly dynamicTracks = new Map<string, Track>();
   /** Tracks whose lstat or realpath hit a non-ENOENT I/O error. */
   private readonly erroredTracks = new Map<string, Track>();
   /** Regular local tracks with their initial lstat identity (dev, ino) so any
    *  replacement by a symlink or different inode is caught even within the same
    *  coarse filesystem timestamp tick, in O(local) lstat calls per sweep. */
   private readonly regularLocalIdentity = new Map<string, { track: Track; dev: number; ino: number }>();
+  private readonly initialDownloads = new Map<Track, Stats>();
   private readonly trackRealKey = new Map<string, string>();
   private realpathsLocalPromise?: Promise<Map<string, { localCount: number; ids: Set<string> }>>;
   private realpathsAllPromise?: Promise<Map<string, { localCount: number; ids: Set<string> }>>;
   private readonly realCache = new Map<string, Promise<RealKeyOutcome>>();
 
-  constructor(private readonly rows: readonly Track[]) {
+  constructor(
+    private readonly rows: readonly Track[],
+    // Reconcile has already verified presence. A subsequent disappearance
+    // invalidates that snapshot, including any aliases we can no longer see.
+    private readonly options: { requirePresent?: boolean } = {},
+  ) {
     for (const row of rows) {
       const k = pathKey(row.filePath);
       let entry = this.byKey.get(k);
@@ -95,6 +100,11 @@ export class PathClaimIndex {
         }
       }
     }
+  }
+
+  /** Source identity observed while indexing the initial claims. */
+  initialDownload(track: Track): Stats | undefined {
+    return this.initialDownloads.get(track);
   }
 
   /** True when the library contains at least one local track. */
@@ -159,6 +169,7 @@ export class PathClaimIndex {
         let regularStat: Stats | undefined;
         try {
           const st = await fs.lstat(row.filePath);
+          if (row.source !== "local") this.initialDownloads.set(row, st);
           isSymlink = st.isSymbolicLink();
           if (!isSymlink && row.source === "local") regularStat = st;
         } catch (err) {
@@ -167,8 +178,8 @@ export class PathClaimIndex {
             this.erroredTracks.set(row.id, row);
           }
         }
-        if (isSymlink) {
-          this.symlinkTracks.set(row.id, row);
+        if (isSymlink || (row.source === "local" && !regularStat)) {
+          this.dynamicTracks.set(row.id, row);
         } else if (regularStat) {
           this.regularLocalIdentity.set(row.id, { track: row, dev: regularStat.dev, ino: regularStat.ino });
         }
@@ -177,7 +188,7 @@ export class PathClaimIndex {
           this.erroredTracks.delete(row.id);
           this.trackRealKey.set(row.id, outcome.key);
           PathClaimIndex.addTo(map, outcome.key, row);
-        } else if (outcome.status === "error") {
+        } else if (outcome.status === "error" || this.options.requirePresent) {
           this.erroredTracks.set(row.id, row);
         }
       }
@@ -199,7 +210,7 @@ export class PathClaimIndex {
     byRealKey: Map<string, { localCount: number; ids: Set<string> }>,
   ): Promise<boolean> {
     const candidates = new Map<string, Track>();
-    for (const [id, t] of this.symlinkTracks) candidates.set(id, t);
+    for (const [id, t] of this.dynamicTracks) candidates.set(id, t);
     for (const [id, t] of this.erroredTracks) candidates.set(id, t);
 
     let uncertain = false;
@@ -209,7 +220,7 @@ export class PathClaimIndex {
         if (st.isSymbolicLink() || st.dev !== info.dev || st.ino !== info.ino) {
           candidates.set(id, info.track);
           if (st.isSymbolicLink()) {
-            this.symlinkTracks.set(id, info.track);
+            this.dynamicTracks.set(id, info.track);
             this.regularLocalIdentity.delete(id);
           } else {
             info.dev = st.dev;
@@ -230,7 +241,7 @@ export class PathClaimIndex {
     if (candidates.size === 0) return uncertain;
     for (const row of candidates.values()) {
       const outcome = await resolveRealKey(row.filePath);
-      if (outcome.status === "error") {
+      if (outcome.status === "error" || (this.options.requirePresent && outcome.status === "missing")) {
         // Temporary I/O failure: NEVER drop an existing claim; mark uncertain
         // so destructive moves defer until ownership can be verified.
         this.erroredTracks.set(row.id, row);
@@ -274,7 +285,7 @@ export class PathClaimIndex {
     PathClaimIndex.removeFrom(this.byKey, oldKey, oldTrack);
     PathClaimIndex.addTo(this.byKey, newKey, newTrack);
     this.erroredTracks.delete(oldTrack.id);
-    this.symlinkTracks.delete(oldTrack.id);
+    this.dynamicTracks.delete(oldTrack.id);
 
     const moved = oldTrack.filePath !== newTrack.filePath;
     if (moved) {
@@ -338,7 +349,7 @@ export class PathClaimIndex {
       }
       const targetKey = pathKey(track.filePath);
       const targetOutcome = await this.cachedRealKey(track.filePath);
-      if (targetOutcome.status === "error") uncertain = true;
+      if (targetOutcome.status === "error" || (this.options.requirePresent && targetOutcome.status === "missing")) uncertain = true;
       const targetRealKey = targetOutcome.status === "ok" ? targetOutcome.key : undefined;
       const keys = targetRealKey && targetRealKey !== targetKey ? [targetKey, targetRealKey] : [targetKey];
       for (const k of keys) {
@@ -380,14 +391,16 @@ export async function inspectPathClaims(
 }
 
 /** Publish a finished file without ever replacing an occupied destination. */
-export async function publishExclusive(tmp: string, target: string): Promise<void> {
+export async function publishExclusive(tmp: string, target: string): Promise<"link" | "copy"> {
   try {
     await fs.link(tmp, target);
+    return "link";
   } catch (error) {
     // Removable media such as FAT (or cross-device staging) may not allow hard
     // links. Keep the original until an exclusive copy has completed.
     if (!["ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EPERM", "EXDEV"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
     await fs.copyFile(tmp, target, constants.COPYFILE_EXCL);
+    return "copy";
   }
 }
 
