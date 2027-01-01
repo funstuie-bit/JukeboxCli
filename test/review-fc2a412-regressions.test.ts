@@ -906,12 +906,13 @@ describe("Recheck-68ce0ac regressions: cross-process lock, migration alias refre
     const movedStage = path.join(newLib, stageName);
     await fs.mkdir(origStage, { recursive: true });
     await fs.writeFile(path.join(origStage, "file.part"), "partial");
+    const origSt = await fs.lstat(origStage);
 
     const q = new DownloadQueue(cfgMp3, Library.empty(), 1, () => new Promise(() => {}));
     q.enqueue([{ source: "link", sourceLabel: "Links", track: { id: "1", title: "T", downloadUrl: url } }]);
     const item = q.getItems()[0]!;
-    // Simulate stage recorded before pause, then confirmed move + format switch + cancelAll.
-    Reflect.get(q, "rememberStage").call(q, item, { url, sourceLabel: "Links", config: cfgMp3 });
+    // Simulate verified stage claimed before pause, then confirmed move + format switch + cancelAll.
+    Reflect.get(q, "recordStageRecord").call(q, item, { dir: origStage, name: stageName, dev: origSt.dev, ino: origSt.ino });
     q.pauseAll();
     const persisted = snapshotItems([...q.getItems()]);
     expect(persisted[0]?.stageNames).toEqual([stageName]);
@@ -925,13 +926,20 @@ describe("Recheck-68ce0ac regressions: cross-process lock, migration alias refre
     }, { timeout: 3000 });
     q.suspend();
 
-    // 2. Restart with different format and cancelAll from persisted queue.
+    // 2. Restart with different format and cancelAll from persisted queue with verified identity.
     const restartStage = path.join(oldLib, stageName);
     await fs.mkdir(restartStage, { recursive: true });
     await fs.writeFile(path.join(restartStage, "file.part"), "partial");
+    const restartSt = await fs.lstat(restartStage);
+    const restartPersisted = [
+      {
+        ...persisted[0]!,
+        stageRecords: [{ dir: restartStage, name: stageName, dev: restartSt.dev, ino: restartSt.ino }],
+      },
+    ];
     const valid = restorableItems([
-      ...persisted,
-      { ...persisted[0]!, track: { ...persisted[0]!.track, id: "bad" }, stageNames: ["../evil"] },
+      ...restartPersisted,
+      { ...restartPersisted[0]!, track: { ...restartPersisted[0]!.track, id: "bad" }, stageNames: ["../evil"] },
     ], Library.empty());
     expect(valid.map(p => p.track.id)).toEqual(["1"]);
 
@@ -1093,10 +1101,16 @@ describe("Recheck-c2c8122 regressions: EIO protection, rekey preserveOriginal, l
     await fs.mkdir(path.dirname(newPart), { recursive: true });
     await fs.writeFile(oldPart, "my-partial");
     await fs.writeFile(newPart, "unrelated-profile-partial");
+    const oldSt = await fs.lstat(path.dirname(oldPart));
 
     const q = new DownloadQueue(cfg, Library.empty(), 1, () => new Promise(() => {}));
     q.enqueue([{ source: "link", sourceLabel: "Links", track: { id: "1", title: "T", downloadUrl: url } }]);
-    Reflect.get(q, "rememberStage").call(q, q.getItems()[0]!, { url, sourceLabel: "Links", config: cfg });
+    Reflect.get(q, "recordStageRecord").call(q, q.getItems()[0]!, {
+      dir: path.dirname(oldPart),
+      name: stageName,
+      dev: oldSt.dev,
+      ino: oldSt.ino,
+    });
     q.pauseAll();
 
     const moveRes = await moveLibraryDir(oldLib, newLib, { indexedTracks: [], overwrite: false });
@@ -1527,5 +1541,144 @@ describe("Recheck-5b16d2a regressions: many-folder symlink swap, publish swap ra
     }, { timeout: 3000 });
     expect(await fs.readFile(dSibling3, "utf8")).toBe("unrelated");
     qD.suspend();
+  });
+});
+
+describe("Deferred swap wipe protection, pause-during-setup isolation, second-merge identity, and legacy queue upgrade", () => {
+  it("protects a same-size replacement from wipeDownloads after migration detects a concurrent swap", async () => {
+    const { renameSync, existsSync } = await import("node:fs");
+    const libraryDir = path.join(root, "swap-wipe-same");
+    const source = path.join(libraryDir, "YouTube", "Singles");
+    const dest = path.join(libraryDir, "YouTube", "alice", "Singles", "A.mp3");
+    await fs.mkdir(source, { recursive: true });
+    const filePath = path.join(source, "A.mp3");
+    const replacement = path.join(root, "same-size-other.mp3");
+    await fs.writeFile(filePath, "1111111111");
+    await fs.writeFile(replacement, "2222222222");
+
+    const lib = Library.empty();
+    await lib.upsert({
+      id: "youtube:0",
+      source: "youtube",
+      sourceTrackId: "0",
+      title: "Song 0",
+      addedAt: "2025",
+      fileSize: 10,
+      filePath,
+    });
+
+    let swapped = false;
+    lib.onChange(() => {
+      if (!swapped && existsSync(dest) && existsSync(filePath)) {
+        renameSync(replacement, filePath);
+        swapped = true;
+      }
+    });
+
+    const res = await migrateOwnerLayout(lib, { ...defaultConfig, libraryDir, youtubeHandle: "alice" }, new Map());
+    expect(swapped).toBe(true);
+    expect(res.moved).toBe(0);
+    expect(lib.get("youtube:alice:0")?.preserveOriginal).toBe(true);
+
+    await reconcileLibrary(lib, new Map(), libraryDir);
+    const wiped = await wipeDownloads(lib, lib.all(), libraryDir);
+    expect(wiped.removed).toBe(0);
+    expect(await fs.readFile(filePath, "utf8")).toBe("2222222222");
+    expect(await fs.readFile(dest, "utf8")).toBe("1111111111");
+  });
+
+  it("never claims or deletes another queue's partial when paused during ensureTools setup", async () => {
+    const sharedLib = path.join(root, "pause-setup-shared");
+    const url = "https://example.invalid/pause-setup.mp3";
+    const cfg = { ...defaultConfig, libraryDir: sharedLib, audioFormat: "mp3" as const };
+    const { stageDir } = stageLocationFor({ url, sourceLabel: "Links", config: cfg });
+    const otherPart = path.join(stageDir, "file.mp3.part");
+    await fs.mkdir(stageDir, { recursive: true });
+    await fs.writeFile(otherPart, "other-queue-partial");
+
+    const q = new DownloadQueue(cfg, Library.empty(), 1, async () => {
+      await new Promise(r => setTimeout(r, 1500));
+    });
+    q.enqueue([{ source: "link", sourceLabel: "Links", track: { id: "1", title: "T", downloadUrl: url } }]);
+    await new Promise(r => setTimeout(r, 40));
+    q.pauseAll();
+    await vi.waitFor(() => expect(q.activeCount).toBe(0), { timeout: 3000 });
+    expect(q.getItems()[0]?.status).toBe("paused");
+    expect(q.getItems()[0]?.stageRecords).toBeUndefined();
+    expect(q.getItems()[0]?.stageNames).toBeUndefined();
+
+    q.cancelAll();
+    await new Promise(r => setTimeout(r, 120));
+    expect(await fs.readFile(otherPart, "utf8")).toBe("other-queue-partial");
+    q.suspend();
+  });
+
+  it("drops merged file ownership when a replacement file is merged a second time", async () => {
+    const url = "https://example.invalid/double-merge-replace.mp3";
+    const d1 = path.join(root, "dmr-1");
+    const d2 = path.join(root, "dmr-2");
+    const d3 = path.join(root, "dmr-3");
+    const cfg = { ...defaultConfig, libraryDir: d1, audioFormat: "mp3" as const };
+    const { stageDir: stage1, stageName } = stageLocationFor({ url, sourceLabel: "Links", config: cfg });
+    const orig1 = path.join(stage1, "Links", "Singles", "file.mp3.part");
+    const sibling2 = path.join(d2, stageName, "Links", "Singles", "earlier.mp3.part");
+    const merged2 = path.join(d2, stageName, "Links", "Singles", "file.mp3.part");
+    const target3 = path.join(d3, stageName, "Links", "Singles", "file.mp3.part");
+    await fs.mkdir(path.dirname(orig1), { recursive: true });
+    await fs.mkdir(path.dirname(sibling2), { recursive: true });
+    await fs.mkdir(path.dirname(target3), { recursive: true });
+    await fs.writeFile(orig1, "ours");
+    await fs.writeFile(sibling2, "unrelated");
+
+    const q = new DownloadQueue(cfg, Library.empty(), 1, () => new Promise(() => {}));
+    q.enqueue([{ source: "link", sourceLabel: "Links", track: { id: "1", title: "T", downloadUrl: url } }]);
+    const st1 = await fs.lstat(stage1);
+    Reflect.get(q, "recordStageRecord").call(q, q.getItems()[0]!, { dir: stage1, name: stageName, dev: st1.dev, ino: st1.ino });
+    q.pauseAll();
+
+    await moveLibraryDir(d1, d2, { indexedTracks: [], overwrite: false });
+    await fs.rename(merged2, merged2 + ".backup");
+    await fs.writeFile(merged2, "different-file-replaced");
+    await moveLibraryDir(d2, d3, { indexedTracks: [], overwrite: false });
+
+    q.updateConfig({ ...cfg, libraryDir: d3 });
+    q.cancelAll();
+    await new Promise(r => setTimeout(r, 150));
+    expect(await fs.readFile(target3, "utf8")).toBe("different-file-replaced");
+    q.suspend();
+  });
+
+  it("preserves paused jobs when upgrading legacy string mergedFiles while discarding unverified claims", async () => {
+    const libDir = path.join(root, "upgrade-legacy");
+    const stageName = ".jukebox-stage-1234567890abcdef";
+    const stageDir = path.join(libDir, stageName);
+    const part = path.join(stageDir, "file.mp3.part");
+    await fs.mkdir(stageDir, { recursive: true });
+    await fs.writeFile(part, "other-partial");
+
+    // Simulate a legacy 5b16d2a persisted item with string[] mergedFiles.
+    const legacyRow = {
+      source: "link",
+      sourceLabel: "Links",
+      status: "paused",
+      track: { id: "1", title: "Legacy", downloadUrl: "https://example.invalid/legacy.mp3" },
+      stageNames: [stageName],
+      stageRecords: [{ dir: stageDir, name: stageName, mergedFiles: [part] }],
+    } as unknown as Parameters<typeof restorableItems>[0][number];
+
+    const restoredRows = restorableItems([legacyRow], Library.empty());
+    expect(restoredRows).toHaveLength(1);
+    expect(restoredRows[0]?.track.id).toBe("1");
+    expect(restoredRows[0]?.stageRecords).toBeUndefined();
+    expect(restoredRows[0]?.stageNames).toBeUndefined();
+
+    // Restoring and canceling must NOT delete the unverified partial by name.
+    const q = new DownloadQueue({ ...defaultConfig, libraryDir: libDir }, Library.empty(), 1, () => new Promise(() => {}));
+    q.restore(restoredRows);
+    expect(q.getItems()).toHaveLength(1);
+    q.cancelAll();
+    await new Promise(r => setTimeout(r, 120));
+    expect(await fs.readFile(part, "utf8")).toBe("other-partial");
+    q.suspend();
   });
 });

@@ -67,6 +67,16 @@ export function isValidStageRecord(value: unknown): value is StageRecord {
   return true;
 }
 
+/** True when a StageRecord carries verified filesystem ownership (dir dev/ino
+ *  or verified per-file merged identities) — never a bare path-only claim. */
+export function isVerifiedStageRecord(value: unknown): value is StageRecord {
+  if (!isValidStageRecord(value)) return false;
+  return Boolean(
+    (value.dev !== undefined && value.ino !== undefined) ||
+    (value.mergedFiles && value.mergedFiles.length > 0),
+  );
+}
+
 export interface StageTarget {
   url: string;
   config: Pick<Config, "libraryDir" | "outputTemplate" | "audioFormat" | "audioQuality" | "reencodeAudio">;
@@ -140,6 +150,10 @@ export function stageLocationFor(params: StageTarget): {
 
 export interface StageFileTransfer extends MergedStageFile {
   srcPath: string;
+  srcDev?: number;
+  srcIno?: number;
+  srcSize?: number;
+  srcMtimeMs?: number;
 }
 
 type StageMoveEntry =
@@ -152,7 +166,7 @@ type StageMoveEntry =
       newDev?: number;
       newIno?: number;
       /** Updated per-file identities when a cross-device fallback copied files. */
-      copiedFiles?: ReadonlyMap<string, MergedStageFile>;
+      copiedFiles?: ReadonlyMap<string, StageFileTransfer>;
     }
   | {
       kind: "merge";
@@ -206,7 +220,18 @@ export function recordStageMove(
           .filter(f => isStrictlyInside(toResolved, f.path))
           .map(f => [
             stagePathKey(f.srcPath),
-            { path: path.resolve(f.path), dev: f.dev, ino: f.ino, size: f.size, mtimeMs: f.mtimeMs },
+            {
+              srcPath: path.resolve(f.srcPath),
+              srcDev: f.srcDev,
+              srcIno: f.srcIno,
+              srcSize: f.srcSize,
+              srcMtimeMs: f.srcMtimeMs,
+              path: path.resolve(f.path),
+              dev: f.dev,
+              ino: f.ino,
+              size: f.size,
+              mtimeMs: f.mtimeMs,
+            },
           ]),
       )
     : undefined;
@@ -236,6 +261,10 @@ export function recordStageFileMerge(
   const safeFiles = mergedFiles
     .map(f => ({
       srcPath: path.resolve(f.srcPath),
+      srcDev: f.srcDev,
+      srcIno: f.srcIno,
+      srcSize: f.srcSize,
+      srcMtimeMs: f.srcMtimeMs,
       path: path.resolve(f.path),
       dev: f.dev,
       ino: f.ino,
@@ -285,33 +314,58 @@ export function resolveMovedStage(record: StageRecord, sinceSeq = 0): StageRecor
     if (!next || next.seq <= cursorSeq) break;
 
     if (currentMerged) {
+      const sourceMatches = (mf: MergedStageFile, transfer: StageFileTransfer): boolean =>
+        transfer.srcDev !== undefined &&
+        transfer.srcIno !== undefined &&
+        transfer.srcSize !== undefined &&
+        transfer.srcMtimeMs !== undefined &&
+        transfer.srcDev === mf.dev &&
+        transfer.srcIno === mf.ino &&
+        transfer.srcSize === mf.size &&
+        transfer.srcMtimeMs === mf.mtimeMs;
+
       if (next.kind === "move") {
         // Whole-directory move of the merged folder (e.g. old -> new [merge] -> third [move]).
-        currentMerged = currentMerged.map(mf => {
-          const copied = next.copiedFiles?.get(stagePathKey(mf.path));
-          if (copied) return { ...copied };
-          const rel = path.relative(currentDir, mf.path);
-          return { ...mf, path: path.join(next.to, rel) };
-        });
+        const remapped: MergedStageFile[] = [];
+        for (const mf of currentMerged) {
+          if (next.copiedFiles) {
+            const copied = next.copiedFiles.get(stagePathKey(mf.path));
+            if (copied && sourceMatches(mf, copied)) {
+              remapped.push({
+                path: copied.path,
+                dev: copied.dev,
+                ino: copied.ino,
+                size: copied.size,
+                mtimeMs: copied.mtimeMs,
+              });
+            }
+          } else {
+            const rel = path.relative(currentDir, mf.path);
+            remapped.push({ ...mf, path: path.join(next.to, rel) });
+          }
+        }
+        currentMerged = remapped;
         currentDir = next.to;
         currentName = path.basename(next.to);
         cursorSeq = next.seq;
+        if (currentMerged.length === 0) break;
         continue;
       }
-      // Subsequent merge into another pre-existing folder: follow ONLY our files that moved.
+      // Subsequent merge into another pre-existing folder: transfer ownership
+      // ONLY when the moved source file matches our exact prior identity.
       const bySrc = new Map(next.mergedFiles.map(f => [stagePathKey(f.srcPath), f]));
       const remapped: MergedStageFile[] = [];
       for (const mf of currentMerged) {
         const hit = bySrc.get(stagePathKey(mf.path));
-        if (hit) {
+        if (hit && sourceMatches(mf, hit)) {
           remapped.push({ path: hit.path, dev: hit.dev, ino: hit.ino, size: hit.size, mtimeMs: hit.mtimeMs });
         }
       }
-      if (remapped.length === 0) break;
       currentMerged = remapped;
       currentDir = next.to;
       currentName = path.basename(next.to);
       cursorSeq = next.seq;
+      if (currentMerged.length === 0) break;
       continue;
     }
 
@@ -649,5 +703,5 @@ export async function discardStageRecord(
     return;
   }
 
-  await discardStageDir(resolvedDir);
+  // Never delete an unverified path-only record lacking dev/ino or mergedFiles.
 }

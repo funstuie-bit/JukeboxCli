@@ -8,7 +8,7 @@ import {
   SOUNDCLOUD_LIKED_TITLE,
 } from "../sources/soundcloud";
 import type { SourceTrack } from "../sources/types";
-import { isValidStageName, isValidStageRecord, type StageRecord } from "../ytdlp/stage";
+import { isValidStageName, isVerifiedStageRecord, type StageRecord } from "../ytdlp/stage";
 import type { QueueItem } from "./queue";
 
 /** The unfinished part of a download we save to disk so it survives a restart. */
@@ -40,8 +40,10 @@ export function snapshotItems(items: QueueItem[]): PersistedItem[] {
   const out: PersistedItem[] = [];
   for (const i of items) {
     if (i.status === "pending" || i.status === "downloading" || i.status === "paused") {
-      const stageNames = i.stageNames?.filter(isValidStageName);
-      const stageRecords = i.stageRecords?.filter(isValidStageRecord);
+      const stageRecords = i.stageRecords?.filter(isVerifiedStageRecord);
+      const stageNames = stageRecords?.length
+        ? [...new Set(stageRecords.map(r => r.name).filter(isValidStageName))]
+        : undefined;
       out.push({
         source: i.source,
         sourceLabel: i.sourceLabel,
@@ -69,9 +71,11 @@ export function restorableItems(
   library: Library,
   needsWork: (item: PersistedItem) => boolean = () => false,
 ): PersistedItem[] {
-  return persisted.filter(
-    (p) =>
-      validItem(p) &&
+  const out: PersistedItem[] = [];
+  for (const raw of persisted) {
+    const p = sanitizePersistedItem(raw);
+    if (!p) continue;
+    if (
       (!library.has(libId(p.source, p.track.id, p.track.owner)) || needsWork(p)) &&
       !(
         p.source === "soundcloud" &&
@@ -80,8 +84,12 @@ export function restorableItems(
           url: p.track.downloadUrl,
           title: p.track.title,
         })
-      ),
-  );
+      )
+    ) {
+      out.push(p);
+    }
+  }
+  return out;
 }
 
 const writer = new SnapshotWriter(queueFile);
@@ -99,7 +107,7 @@ export function saveQueueSync(items: QueueItem[]): void {
   writer.saveSync(serialize(items));
 }
 
-function validItem(item: PersistedItem): boolean {
+function validCoreItem(item: PersistedItem): boolean {
   const track = item?.track;
   return !!track && typeof item.source === "string" && Object.hasOwn(SOURCE_LABELS, item.source) &&
     typeof item.sourceLabel === "string" && !!item.sourceLabel &&
@@ -113,9 +121,30 @@ function validItem(item: PersistedItem): boolean {
     [track.duration, track.position].every(value => value === undefined || Number.isFinite(value)) &&
     (item.unverifiedMatch === undefined || typeof item.unverifiedMatch === "boolean") &&
     (item.stageNames === undefined ||
-      (Array.isArray(item.stageNames) && item.stageNames.every(isValidStageName))) &&
-    (item.stageRecords === undefined ||
-      (Array.isArray(item.stageRecords) && item.stageRecords.every(isValidStageRecord)));
+      (Array.isArray(item.stageNames) && item.stageNames.every(isValidStageName)));
+}
+
+/** Validate a persisted queue item while gracefully dropping legacy/unverified
+ *  stage ownership records (e.g. string mergedFiles from earlier versions) so
+ *  paused jobs survive upgrades without ever claiming files by name. */
+function sanitizePersistedItem(item: PersistedItem): PersistedItem | null {
+  if (!validCoreItem(item)) return null;
+  if (item.stageRecords !== undefined && !Array.isArray(item.stageRecords)) return null;
+  const verifiedRecords = item.stageRecords?.filter(isVerifiedStageRecord);
+  const stageRecords = verifiedRecords?.length ? verifiedRecords : undefined;
+  const stageNames = stageRecords
+    ? [...new Set(stageRecords.map(r => r.name).filter(isValidStageName))]
+    : undefined;
+  const clean: PersistedItem = {
+    source: item.source,
+    sourceLabel: item.sourceLabel,
+    track: item.track,
+    status: item.status,
+    ...(item.unverifiedMatch !== undefined ? { unverifiedMatch: item.unverifiedMatch } : {}),
+    ...(stageNames?.length ? { stageNames } : {}),
+    ...(stageRecords?.length ? { stageRecords } : {}),
+  };
+  return clean;
 }
 
 export async function loadQueue(): Promise<PersistedItem[]> {
@@ -123,7 +152,12 @@ export async function loadQueue(): Promise<PersistedItem[]> {
     const raw = await fs.readFile(queueFile, "utf8");
     const parsed = JSON.parse(raw) as QueueSnapshot;
     if (parsed && parsed.version === 1 && Array.isArray(parsed.items)) {
-      return parsed.items.filter(validItem);
+      const out: PersistedItem[] = [];
+      for (const item of parsed.items) {
+        const clean = sanitizePersistedItem(item);
+        if (clean) out.push(clean);
+      }
+      return out;
     }
   } catch {
     // missing or invalid: nothing to restore

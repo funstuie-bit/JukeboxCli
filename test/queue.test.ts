@@ -1493,6 +1493,7 @@ describe("download queue live phase", () => {
       const oldStage = stageLocationFor({ url, sourceLabel: "Links", config: cfgMp3 }).stageDir;
       await fs.mkdir(oldStage, { recursive: true });
       await fs.writeFile(path.join(oldStage, "old.part"), "mp3-partial");
+      const oldSt = await fs.lstat(oldStage);
 
       const outFile = path.join(dir, "Links", "Singles", "Song.flac");
       await fs.mkdir(path.dirname(outFile), { recursive: true });
@@ -1500,9 +1501,10 @@ describe("download queue live phase", () => {
       findDownloadedFileMock.mockResolvedValue(outFile);
 
       let attempt = 0;
-      vi.mocked(downloadTrack).mockImplementation(async ({ signal }) => {
+      vi.mocked(downloadTrack).mockImplementation(async ({ signal, onStageClaimed }) => {
         attempt++;
         if (attempt === 1) {
+          onStageClaimed?.({ dir: oldStage, name: path.basename(oldStage), dev: oldSt.dev, ino: oldSt.ino });
           return new Promise(resolve => {
             signal!.addEventListener("abort", () => resolve({ status: "canceled" }), { once: true });
           });

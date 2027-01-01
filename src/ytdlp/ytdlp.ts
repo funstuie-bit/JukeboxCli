@@ -282,16 +282,16 @@ async function resolveDownloadStageDir(
   }
 
   // 3. Deterministic stage already exists: reuse ONLY if proven exclusively
-  //    owned by this job (matching verified dev/ino, or legacy record at same dir).
+  //    owned by this job via verified filesystem (dev, ino) identity.
   const existing = await fs.lstat(resolvedDefault).catch(() => undefined);
   if (existing?.isDirectory()) {
-    const proven = ownedStages.some(rec => {
-      if (rec.mergedFiles?.length) return false;
-      if (rec.dev !== undefined && rec.ino !== undefined) {
-        return existing.dev === rec.dev && existing.ino === rec.ino;
-      }
-      return path.resolve(rec.dir) === resolvedDefault;
-    });
+    const proven = ownedStages.some(rec =>
+      !rec.mergedFiles?.length &&
+      rec.dev !== undefined &&
+      rec.ino !== undefined &&
+      existing.dev === rec.dev &&
+      existing.ino === rec.ino,
+    );
     if (proven) {
       params.onStageClaimed?.({ dir: resolvedDefault, name: defaultStageName, dev: existing.dev, ino: existing.ino });
       return resolvedDefault;

@@ -22,7 +22,7 @@ import {
   currentStageMoveSeq,
   discardStageRecord,
   isValidStageName,
-  isValidStageRecord,
+  isVerifiedStageRecord,
   resolveMovedStage,
   splitOutputTemplate,
   stageLocationFor,
@@ -1117,8 +1117,10 @@ export class DownloadQueue extends EventEmitter {
       const existing = this.library.get(libId(item.source, item.track.id, item.track.owner));
       return !!existing && this.needsLocalWork(existing, item);
     })) {
-      const stageNames = p.stageNames?.filter(isValidStageName);
-      const stageRecords = p.stageRecords?.filter(isValidStageRecord);
+      const stageRecords = p.stageRecords?.filter(isVerifiedStageRecord);
+      const stageNames = stageRecords?.length
+        ? [...new Set(stageRecords.map(r => r.name).filter(isValidStageName))]
+        : undefined;
       const restored: QueueItem = {
         id: `q${++counter}`,
         source: p.source,
@@ -1135,16 +1137,6 @@ export class DownloadQueue extends EventEmitter {
         this.itemStageDirs.set(
           restored.id,
           new Map(stageRecords.map(rec => [resolve(rec.dir), { record: { ...rec, dir: resolve(rec.dir) }, seq }])),
-        );
-      } else if (stageNames?.length) {
-        const base = this.currentDestBase();
-        const seq = currentStageMoveSeq();
-        this.itemStageDirs.set(
-          restored.id,
-          new Map(stageNames.map(name => {
-            const dir = join(base, name);
-            return [resolve(dir), { record: { dir: resolve(dir), name }, seq }];
-          })),
         );
       }
       this.items.push(restored);
@@ -1603,19 +1595,17 @@ export class DownloadQueue extends EventEmitter {
       );
 
       if (res.status === "ratelimited") {
-        // Don't fail it: keep it (with its .part) and pause the whole queue.
-        if (!claimedStageDir) this.rememberStage(item, stageTarget);
+        // Don't fail it: keep it (with any verified claimed .part) and pause the whole queue.
         item.status = "paused";
         if (res.error) this.logFailure(item, res.error);
         this.onRateLimited(RATE_LIMITED);
       } else if (res.status === "canceled") {
-        // Distinguish a pause/suspend (keep staged .part, resumable) from a real cancel.
+        // Distinguish a pause/suspend (keep verified staged .part, resumable) from a real cancel.
+        // Never fabricate an unverified stage claim if paused before downloadTrack claimed one.
         item.status = this.suspended ? "paused" : (this.pausing.get(item.id) ?? "canceled");
         if (item.status === "canceled") {
           item.percent = 0;
           this.discardStagesFor([item]);
-        } else if (!claimedStageDir) {
-          this.rememberStage(item, stageTarget);
         }
         item.phase = undefined;
       } else if (res.status === "downloaded" && res.meta) {

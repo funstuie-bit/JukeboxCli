@@ -331,8 +331,10 @@ export async function migrateOwnerLayout(
         );
         if (!intact || !dstStatAfter) {
           // Either source or destination changed concurrently right after
-          // publishExclusive: preserve BOTH files untouched on disk and defer.
-          await backfillOnly(c.t, c.owner, c.newId, c.idChanged, true);
+          // publishExclusive: preserve BOTH files untouched on disk, mark the
+          // deferred row protected so a same-size replacement is never wiped,
+          // and defer.
+          await backfillOnly(c.t, c.owner, c.newId, c.idChanged, true, true);
           continue;
         }
 
@@ -430,11 +432,13 @@ export async function migrateOwnerLayout(
 
       if (!stillIntact) {
         // Source or destination changed before unlink: preserve BOTH files
-        // untouched on disk and defer the move.
+        // untouched on disk, mark protected so a same-size replacement is
+        // never treated as a deletable download by wipe, and defer the move.
         if (library.get(p.newId) === p.updated) {
           restoreRows.push({
             ...p.updated,
             filePath: p.t.filePath,
+            preserveOriginal: true,
             pendingOwnerMove: true,
           });
         }

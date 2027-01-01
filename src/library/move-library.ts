@@ -122,6 +122,7 @@ export async function moveLibraryDir(
 ): Promise<MoveResult> {
   const rename = opts.rename ?? ((from: string, to: string) => fs.rename(from, to));
   const movedPaths = new Map<string, string>();
+  const movedSourceStats = new Map<string, { dev: number; ino: number; size: number; mtimeMs: number }>();
   const result: MoveResult = { movedFiles: 0, totalFiles: 0, movedPaths, failures: [] };
   const tick = (): void =>
     opts.onProgress?.({
@@ -239,7 +240,16 @@ export async function moveLibraryDir(
     // The copy landed; a stuck source file is a leftover, not a lost move.
     try {
       await fs.rm(src);
-      if (stat.isFile()) movedPaths.set(path.resolve(src), dst);
+      if (stat.isFile()) {
+        const resolvedSrc = path.resolve(src);
+        movedPaths.set(resolvedSrc, dst);
+        movedSourceStats.set(resolvedSrc, {
+          dev: stat.dev,
+          ino: stat.ino,
+          size: stat.size,
+          mtimeMs: stat.mtimeMs,
+        });
+      }
     } catch {
       result.failures.push(src);
     }
@@ -257,9 +267,18 @@ export async function moveLibraryDir(
       for (const [movedSrc, movedDst] of movedPaths) {
         if (!isWithin(src, movedSrc) || !isWithin(dst, movedDst)) continue;
         const st = await fs.lstat(movedDst).catch(() => undefined);
+        const srcInfo = movedSourceStats.get(movedSrc);
         if (st?.isFile()) {
           transfers.push({
             srcPath: movedSrc,
+            ...(srcInfo
+              ? {
+                  srcDev: srcInfo.dev,
+                  srcIno: srcInfo.ino,
+                  srcSize: srcInfo.size,
+                  srcMtimeMs: srcInfo.mtimeMs,
+                }
+              : {}),
             path: movedDst,
             dev: st.dev,
             ino: st.ino,
