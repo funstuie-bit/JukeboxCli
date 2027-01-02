@@ -21,6 +21,13 @@ keeps the lot in one editable queue. Streams stay streams unless you choose to s
 them. There are lyrics, cover artwork and live visualisers too, with optional
 fullscreen MilkDrop effects on Mac and Linux.
 
+**New in 2.0.4:** comprehensive library and download lifecycle hardening —
+writer-locked staging ownership with file-identity verification on resume and
+cleanup, unified pause/cancel/shutdown handling, ordered locking and verified
+copies during library moves, linear two-phase exclusive migration protecting
+local aliases and concurrent replacements, safer reconcile/conversion/wipe, and
+installer/media-server reliability fixes.
+
 **New in 2.0.3:** major performance pass across startup, playback, and large
 libraries — lightweight 9 KB CLI fast-path (`--bar` / `--ctl` / `--version`),
 2-minute cached native system `yt-dlp` probes, async local session restore,

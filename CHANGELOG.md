@@ -3,6 +3,27 @@
 Release notes describe what changed in each build. For what works now and the
 remaining limits, see [feature status](FEATURES.md).
 
+## 2.0.4 — Library & download lifecycle safety, staging ownership & reliability hardening
+
+- **Download staging & queue lifecycle:** bind staged partial files to their
+  transfer and verify directory, device, inode, size, and modification time under
+  the writer lock before resuming or cleaning up; fall back to a fresh stage
+  folder when verification fails; track split and reunited library moves across
+  restarts; unify pause, shutdown, cancel, and existing-track abort handling; and
+  preserve paused jobs when upgrading from older queue snapshots.
+- **Library moves, migration, conversion & wipe:** lock sending and receiving
+  staging folders in a consistent order during library moves, verify copies
+  before removing sources, and re-verify destination identities before updating
+  the index; use two-phase verified exclusive migration that scales linearly
+  across large multi-folder libraries while protecting local aliases, symlinked
+  paths, and concurrently replaced files; respect local aliases, pending moves,
+  and observed replacements during reconcile, conversion, and explicit download
+  wipe; and keep navigation locked while library file operations are active.
+- **Reliability & installer fixes:** validate media server identities and surface
+  failed credential or subscription writes, probe both media tools before
+  adoption, honour the selected install prefix when reading npm packaging config,
+  and expand regression coverage across macOS and Linux.
+
 ## 2.0.3 — Performance & responsiveness across startup, playback, large queues & servers
 
 - **Startup & CLI (`#7`, `#10`, `#16`):** split `dist/application.js` lazily so

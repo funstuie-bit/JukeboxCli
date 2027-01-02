@@ -3,7 +3,16 @@
 These features are in the app now. That doesn't mean every station, terminal
 or online service will cooperate. The limits are listed below.
 
-## Current release — 2.0.3
+## Current release — 2.0.4
+
+- **Library & download lifecycle safety:** writer-locked staging ownership with
+  directory/device/inode/size/mtime verification on resume and cleanup, unified
+  abort handling across pause/shutdown/cancel/existing-track work, ordered locking
+  and verified copies on library moves, linear two-phase exclusive migration with
+  local-alias and symlink protection, replacement-safe reconcile/conversion/wipe,
+  and backward-compatible queue upgrades.
+
+## Also included from 2.0.3
 
 - **Performance & responsiveness:** lazy UI bundle split (`dist/app.js` 9 KB for
   `--bar`/`--ctl`/`--version`), cached native system `yt-dlp` probe, async parallel
